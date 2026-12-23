@@ -2567,8 +2567,11 @@ impl Node {
         // Our durable Kind 9106 reveal (the request below is ephemeral and
         // a relay that drops ephemerals never returns it).
         let our_member = hex::encode(self.node_id.serialize());
-        let us = [self.node_id.x_only_public_key().0.serialize()];
-        if let Ok(reveals) = self.nostr.fetch_custody_lottery_reveals(ledger_id, &us).await {
+        // (ours, by our name: what anyone heaps under the ledger's tag does not hide it)
+        let us: Vec<nostr_sdk::PublicKey> =
+            nostr_sdk::PublicKey::from_slice(&self.node_id.x_only_public_key().0.serialize()).into_iter().collect();
+        {
+            let (reveals, _) = self.nostr.read_custody_lottery_reveals(ledger_id, &us).await;
             if reveals.iter().any(|r| {
                 r.member_pubkey == our_member
                     && this_dispute.as_ref().is_none_or(|p| {

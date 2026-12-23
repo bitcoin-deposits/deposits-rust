@@ -4240,20 +4240,35 @@ impl NostrTransport {
     /// participant's commitment hash, before passing the preimages to
     /// `LotteryOutput::calculate_winner`.
     ///
-    /// `disputants` (x-only: whoever entered or armed, known from the dispute's updates) are each
-    /// read by name, and those reads decide: a disputant's reveal is found whatever anyone else
-    /// published under the ledger's tag, and what a disputant heaps under its own key hides only its
-    /// own. The read of everyone's is then best effort (it finds a reveal somebody else published
-    /// for a member), and nothing waits for it: read alone it was held for good by one burst of a
-    /// stranger's (600 events of the kind dated into one second on a relay that gives 500: a
-    /// relay's pages are by time, and no page gets past such a second; review 2026-12-23,
-    /// `one_second_of_a_strangers_events_does_not_hold_the_reveals`). With no disputant named the
-    /// read of everyone's is all there is, and `Err` when it did not reach the end.
+    /// Everyone's, as far as it goes: best effort, never `Err`. Whoever needs to know whether a
+    /// disputant revealed asks [`Self::read_custody_lottery_reveals`] with the disputants.
     pub async fn fetch_custody_lottery_reveals(
         &self,
         ledger_id: &str,
-        disputants: &[[u8; 32]],
     ) -> Result<Vec<CustodyLotteryReveal>, Error> {
+        Ok(self.read_custody_lottery_reveals(ledger_id, &[]).await.0)
+    }
+
+    /// The reveals of `ledger_id`, and whether nothing of `authors` (the disputants' keys: whoever
+    /// signed a `DisputeEnter` or `DisputeArmed` of the dispute) can be hidden from us.
+    ///
+    /// Each author is read by name, under the `d` tag and under the `l` tag (cl-deposits' reveals
+    /// carry only `l`, and a reveal may carry only `d`), then everyone's under the tags, best
+    /// effort. A relay's pages are by time and none gets past one second that holds more events
+    /// than the relay gives at once: read of everyone alone, 600 of a stranger's events of the kind
+    /// dated into one second left the read "not whole" for as long as the relay kept them (review
+    /// 2026-12-23). An author's own heap hides only its own.
+    ///
+    /// Second value, `finished`: every named author's own reveal is in hand (an event of the kind
+    /// under its key), or the read of everyone's reached the end. Otherwise an author whose reveal
+    /// is not in hand is *unheard*, never "did not reveal": its by-name read may have been cut, or
+    /// its reveal may be under another key behind what the read of everyone's did not get past.
+    /// With nobody named it says whether the read of everyone's reached the end.
+    pub async fn read_custody_lottery_reveals(
+        &self,
+        ledger_id: &str,
+        authors: &[nostr_sdk::PublicKey],
+    ) -> (Vec<CustodyLotteryReveal>, bool) {
         let filters = vec![
             Filter::new()
                 .kind(Kind::Custom(KIND_CUSTODY_LOTTERY_REVEAL))
@@ -4262,34 +4277,39 @@ impl NostrTransport {
                 .kind(Kind::Custom(KIND_CUSTODY_LOTTERY_REVEAL))
                 .custom_tag(TAG_LEDGER_REQ, [ledger_id]),
         ];
-
+        let of_ledger = |e: &Event| {
+            serde_json::from_str::<CustodyLotteryReveal>(&e.content).is_ok_and(|r| r.ledger_id == ledger_id)
+        };
         let mut events: Vec<Event> = Vec::new();
         let mut seen = std::collections::HashSet::new();
-        // Each disputant's own, by name. A cut read is no answer; one that is full is its
-        // publisher's own heap, and at its own loss.
-        for d in disputants {
-            let Ok(key) = nostr_sdk::PublicKey::from_slice(d) else { continue };
+        let mut in_hand = 0;
+        for a in authors {
+            let mut has = false;
             for f in &filters {
-                let own = f.clone().author(key);
-                let got = read_whole(&self.history_client, &own, ANSWERS_PER_MEMBER, ANSWER_BYTES_PER_MEMBER).await?;
-                events.extend(got.events.into_iter().filter(|e| seen.insert(e.id)));
+                let own = f.clone().author(*a);
+                match read_whole(&self.history_client, &own, ANSWERS_PER_MEMBER, ANSWER_BYTES_PER_MEMBER).await {
+                    Ok(got) => {
+                        has |= got.events.iter().any(|e| e.pubkey == *a && of_ledger(e));
+                        events.extend(got.events.into_iter().filter(|e| seen.insert(e.id)));
+                    }
+                    // a cut read is no answer for this author: it is unheard unless its reveal
+                    // is in hand or everyone's read reaches the end
+                    Err(e) => tracing::debug!("reveals of {} by {a}: {e}", &ledger_id[..16.min(ledger_id.len())]),
+                }
             }
+            in_hand += usize::from(has);
         }
-        // Everyone's, page by page (read_whole): one capped answer (a relay's default 500) behind
-        // a stranger's events under the tag left a member's reveal unread, and an unread reveal
-        // counts against the member (review 2026-12-23).
+        let mut wide = true;
         for f in filters {
             match read_whole(&self.history_client, &f, 20_000, 64 << 20).await {
                 Ok(got) => {
-                    if !got.finished && disputants.is_empty() {
-                        return Err(Error::Nostr("reveals: the read did not reach the end".into()));
-                    }
+                    wide &= got.finished;
                     events.extend(got.events.into_iter().filter(|e| seen.insert(e.id)));
                 }
-                Err(e) if disputants.is_empty() => return Err(e),
-                Err(_) => {}
+                Err(_) => wide = false,
             }
         }
+        let finished = wide || (!authors.is_empty() && in_hand == authors.len());
 
         let mut reveals = Vec::new();
         for event in events.iter() {
@@ -4303,7 +4323,7 @@ impl NostrTransport {
             }
         }
 
-        Ok(reveals)
+        (reveals, finished)
     }
 
     /// The signed rotations published for `ledger_id` (Kind 9107, DEP-03

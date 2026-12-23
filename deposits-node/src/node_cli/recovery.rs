@@ -3959,19 +3959,19 @@ pub async fn recovery_lottery_claim(args: &[String]) -> Result<(), Box<dyn std::
         .build()
         .await?;
     // Whoever entered or armed, off the updates just read: their reveals are read by name.
-    let mut disputants: Vec<[u8; 32]> = {
+    let mut disputants: Vec<nostr_sdk::PublicKey> = {
         use base64::Engine;
         let contents = update_events.iter().filter_map(|e| base64::engine::general_purpose::STANDARD.decode(&e.content).ok());
         let updates = contents.filter_map(|b| SignedLedgerUpdate::decode_authentic(&b).ok());
         let acts = updates.filter(|u| u.message.get(2).is_some_and(|op| crate::nostr::DISPUTE_ACTS.contains(op)));
-        acts.map(|u| u.operator_id.x_only_public_key().0.serialize()).collect()
+        acts.filter_map(|u| nostr_sdk::PublicKey::from_slice(&u.operator_id.x_only_public_key().0.serialize()).ok()).collect()
     };
     disputants.sort_unstable();
     disputants.dedup();
-    let reveals = reveal_transport
-        .fetch_custody_lottery_reveals(&ledger_id, &disputants)
-        .await
-        .map_err(|e| format!("Failed to fetch reveals: {:?}", e))?;
+    let (reveals, finished) = reveal_transport.read_custody_lottery_reveals(&ledger_id, &disputants).await;
+    if !finished {
+        return Err("the reveals were not all read: a disputant may have revealed where the relay did not let us see".into());
+    }
 
     // Extract DisputeArmed participants. Also keep the per-participant
     // `replacement_collateral` declaration so the winner can build a

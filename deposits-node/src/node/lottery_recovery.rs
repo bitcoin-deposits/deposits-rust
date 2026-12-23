@@ -771,25 +771,16 @@ impl Node {
 
         // Durable Kind 9106 reveals.
         // Whoever entered or armed: their reveals are read by name.
-        let mut disputants: Vec<[u8; 32]> = (updates.iter())
+        let mut disputants: Vec<nostr_sdk::PublicKey> = (updates.iter())
             .filter(|u| u.message.get(2).is_some_and(|op| crate::nostr::DISPUTE_ACTS.contains(op)))
-            .map(|u| u.operator_id.x_only_public_key().0.serialize())
+            .filter_map(|u| nostr_sdk::PublicKey::from_slice(&u.operator_id.x_only_public_key().0.serialize()).ok())
             .collect();
         disputants.sort_unstable();
         disputants.dedup();
-        match self.nostr.fetch_custody_lottery_reveals(ledger_id, &disputants).await {
-            Ok(reveals) => {
-                for r in reveals {
-                    if let Ok(p) = hex::decode(&r.preimage_hex) {
-                        add(p, &mut revealed);
-                    }
-                }
-            }
-            // Not read to the end: no answer. An unread reveal would count against its member
-            // (review 2026-12-23).
-            Err(e) => {
-                tracing::warn!("Kind 9106 reveals of {} not all read: {}", &ledger_id[..16.min(ledger_id.len())], e);
-                return None;
+        let (reveals, finished) = self.nostr.read_custody_lottery_reveals(ledger_id, &disputants).await;
+        for r in reveals {
+            if let Ok(p) = hex::decode(&r.preimage_hex) {
+                add(p, &mut revealed);
             }
         }
 
@@ -842,6 +833,29 @@ impl Node {
             }
         }
 
+        // Every armer's reveal is in hand (a preimage that hashes to the commitment of its arm is
+        // that armer's, whoever carried it): whatever the reads did, nothing is missing. Else, when
+        // the reveals were not read to the end, an armer without one is unheard: no answer, never
+        // "did not reveal" (an unread reveal would count against its member: review 2026-12-23).
+        // deposits-rust publishes its reveal under its messaging key, which no record binds, so a
+        // read by the armer's name finds only reveals published under the armer's own key.
+        {
+            use bitcoin::hashes::{hash160, Hash as _};
+            let missing = (updates.iter())
+                .filter_map(|u| match deposits_core::TlvDecode::tlv_decode(&u.message) {
+                    Ok(deposits_core::messages::LedgerOperation::DisputeArmed { commitment_hash, .. }) => Some(commitment_hash),
+                    _ => None,
+                })
+                .filter(|c| !revealed.iter().any(|r| hash160::Hash::hash(r).to_byte_array() == *c))
+                .count();
+            if missing > 0 && !finished {
+                tracing::warn!(
+                    "Kind 9106 reveals of {} not all read, and {missing} armer(s) have none in hand: unheard",
+                    &ledger_id[..16.min(ledger_id.len())]
+                );
+                return None;
+            }
+        }
         Some(revealed)
     }
 

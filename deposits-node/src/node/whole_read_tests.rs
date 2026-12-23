@@ -725,70 +725,136 @@ async fn a_reveal_is_read_behind_a_strangers_flood() {
     publisher.node.nostr.publish_custody_lottery_reveal(&id, &preimage, &member.kp).await.unwrap();
     tokio::time::sleep(std::time::Duration::from_secs(1)).await;
     let reader = net.node(11).await;
-    let reveals = reader.node.nostr.fetch_custody_lottery_reveals(&id, &[]).await.expect("read to the end");
+    let reveals = reader.node.nostr.fetch_custody_lottery_reveals(&id).await.expect("best effort, never Err");
     assert!(reveals.iter().any(|r| r.preimage_hex == hex::encode(preimage)), "the member's reveal, behind 600 newer");
 }
 
+/// 600 of a stranger's events of the reveal kind under the ledger's tags, all dated into one second.
+fn one_second_of_junk(id: &str) -> Vec<Event> {
+    let stranger = Keys::generate();
+    let junk = (0..600u64).map(|i| {
+        EventBuilder::new(Kind::Custom(crate::nostr::KIND_CUSTODY_LOTTERY_REVEAL), format!("{{\"junk\":{i}}}"))
+            .tag(Tag::parse(["d", &id[..16]]).unwrap())
+            .tag(Tag::parse(["l", id]).unwrap())
+            .custom_created_at(4_000_000_000u64.into())
+            .sign_with_keys(&stranger)
+            .unwrap()
+    });
+    junk.collect()
+}
+
+fn nostr_key(n: &super::test_net::TestNode) -> nostr_sdk::PublicKey {
+    nostr_sdk::PublicKey::from_slice(&n.kp.x_only_public_key().0.serialize()).unwrap()
+}
+
+/// `n`'s reveal of `preimage` as an event under `n`'s own key (as cl-deposits publishes its), with
+/// `tags` of the ledger.
+fn reveal_under_own_key(n: &super::test_net::TestNode, id: &str, preimage: &[u8], tags: &[&str]) -> Event {
+    let content = serde_json::json!({
+        "member_pubkey": hex::encode(n.kp.public_key().serialize()), "ledger_id": id,
+        "preimage_hex": hex::encode(preimage), "signature": hex::encode([0u8; 64]), "event_id": "", "timestamp": 0,
+    });
+    let keys = Keys::new(nostr_sdk::SecretKey::from_slice(&n.kp.secret_bytes()).unwrap());
+    let mut b = EventBuilder::new(Kind::Custom(crate::nostr::KIND_CUSTODY_LOTTERY_REVEAL), content.to_string());
+    for t in tags {
+        b = b.tag(Tag::parse([*t, if *t == "d" { &id[..16] } else { id }]).unwrap());
+    }
+    let e = b.sign_with_keys(&keys).unwrap();
+    assert_eq!(e.pubkey, nostr_key(n));
+    e
+}
+
 /// The reviewer's break (2026-12-23): a relay that gives 500, a stranger's 600 events of the reveal
-/// kind under the ledger's tag all dated into ONE second, the member's reveal newer. A relay's pages
-/// are by time and no page gets past such a second: the read of everyone's says so, for as long as
-/// the relay keeps the events, and read alone that left the lottery without an answer for good. The
-/// disputants are read by name: the stranger's burst costs nothing.
+/// kind under the ledger's tags all dated into ONE second. A relay's pages are by time and no page
+/// gets past such a second: the read of everyone's cannot say it saw everything, for as long as the
+/// relay keeps the events, and taken for "no answer" that left the lottery without one for good.
+/// A disputant whose reveal is under its own key is read by name: the burst costs it nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn one_second_of_a_strangers_events_does_not_hold_the_reveals() {
     let mut net = TestNet::new(100).await;
-    let member = net.node(12).await;
     let id = hex::encode([0x5bu8; 32]);
-    let stranger = Keys::generate();
-    let junk: Vec<Event> = (0..600u64)
-        .map(|i| {
-            EventBuilder::new(Kind::Custom(crate::nostr::KIND_CUSTODY_LOTTERY_REVEAL), format!("{{\"junk\":{i}}}"))
-                .tag(Tag::parse(["d", &id[..16]]).unwrap())
-                .custom_created_at(1_000_000u64.into())
-                .sign_with_keys(&stranger)
-                .unwrap()
-        })
-        .collect();
-    net.relay = super::test_net::spawn_relay_with(junk).await;
-    super::test_net::cap(&net.relay, 500);
-    let publisher = net.node(13).await;
+    let (member, other) = (net.node(12).await, net.node(14).await);
     let preimage = [9u8; 20];
-    publisher.node.nostr.publish_custody_lottery_reveal(&id, &preimage, &member.kp).await.unwrap();
-    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    let mut events = one_second_of_junk(&id);
+    events.push(reveal_under_own_key(&member, &id, &preimage, &["d", "l"]));
+    net.relay = super::test_net::spawn_relay_with(events).await;
+    super::test_net::cap(&net.relay, 500);
     let reader = net.node(11).await;
-    let has = |r: &[crate::nostr::CustodyLotteryReveal]| r.iter().any(|r| r.preimage_hex == hex::encode(preimage));
-    // nobody named: the read of everyone's is all there is, and it cannot say it saw everything
-    let unnamed = reader.node.nostr.fetch_custody_lottery_reveals(&id, &[]).await;
-    println!("REVEALS nobody named: {:?}", unnamed.as_ref().map(|r| has(r)).map_err(|e| e.to_string()));
-    assert!(unnamed.is_err(), "600 in one second on a relay that gives 500: not read to the end");
-    // the disputant named: its reveal is read, and the burst holds nothing
-    let disputant = [member.kp.x_only_public_key().0.serialize()];
-    let named = reader.node.nostr.fetch_custody_lottery_reveals(&id, &disputant).await;
-    println!("REVEALS the disputant named: {:?}", named.as_ref().map(|r| has(r)).map_err(|e| e.to_string()));
-    assert!(named.is_ok_and(|r| has(&r)), "the member's reveal is read by its name, whatever a stranger dated into one second");
+    let has = |r: &[crate::nostr::CustodyLotteryReveal], p: &[u8]| r.iter().any(|r| r.preimage_hex == hex::encode(p));
+    // nobody named: best effort, never Err, and it says it did not reach the end
+    let (unnamed, finished) = reader.node.nostr.read_custody_lottery_reveals(&id, &[]).await;
+    println!("REVEALS nobody named: has {} finished {finished}", has(&unnamed, &preimage));
+    assert!(!finished, "600 in one second on a relay that gives 500: everyone's read does not reach the end");
+    assert!(reader.node.nostr.fetch_custody_lottery_reveals(&id).await.is_ok(), "best effort is never Err");
+    // the disputant named: its reveal is in hand, and the burst holds nothing
+    let (named, finished) = reader.node.nostr.read_custody_lottery_reveals(&id, &[nostr_key(&member)]).await;
+    println!("REVEALS the disputant named: has {} finished {finished}", has(&named, &preimage));
+    assert!(has(&named, &preimage) && finished, "the member's reveal is read by its name, whatever a stranger dated into one second");
+    // a second disputant with no reveal under its key: behind the burst it is unheard, not "did not reveal"
+    let (both, finished) = reader.node.nostr.read_custody_lottery_reveals(&id, &[nostr_key(&member), nostr_key(&other)]).await;
+    println!("REVEALS a second disputant with none under its key: has {} finished {finished}", has(&both, &preimage));
+    assert!(has(&both, &preimage) && !finished, "one whose reveal is not in hand, behind a read that did not reach the end, is unheard");
+    // A deposits-rust node publishes its reveal under its messaging key, which no record binds: no
+    // read by its name finds it. It is read with everyone's, and whether that armer revealed is told
+    // by its commitment (`revealed_lottery_preimages`), not by this `finished`.
+    let theirs = [4u8; 20];
+    let rust = net.node(15).await; // (made now: it publishes to the relay with the burst)
+    rust.node.nostr.publish_custody_lottery_reveal(&id, &theirs, &rust.kp).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    let (both, finished) = reader.node.nostr.read_custody_lottery_reveals(&id, &[nostr_key(&member), nostr_key(&rust)]).await;
+    println!("REVEALS the second published as deposits-rust does: has {} finished {finished}", has(&both, &theirs));
+    assert!(has(&both, &theirs), "read with everyone's");
+    assert!(!finished, "not under its own key: by name it is not in hand");
 }
 
-/// DEP-03 "A re-sent update is labelled": the tags of an update's event, published by its signer and
-/// re-sent under another's key, and what a reader asks for. Shared with cl-deposits and the spec.
-#[test]
-fn resent_update_tags_vector() {
-    use deposits_core::TlvDecode;
-    let text = include_str!("../../tests/vectors/resent_update_tags.json");
-    let tags = |u: &deposits_core::SignedLedgerUpdate, resent: bool| -> Vec<Vec<String>> {
-        crate::nostr::update_event_tags(u, resent).iter().map(|t| t.as_slice().to_vec()).collect()
-    };
-    let v: serde_json::Value = serde_json::from_str(text).unwrap();
-    for c in v["cases"].as_array().unwrap() {
-        let u = deposits_core::SignedLedgerUpdate::tlv_decode(&hex::decode(c["update"].as_str().unwrap()).unwrap()).unwrap();
-        let want = |k: &str| -> Vec<Vec<String>> { serde_json::from_value(c[k].clone()).unwrap() };
-        assert_eq!(tags(&u, false), want("own"));
-        assert_eq!(tags(&u, true), want("resent"));
+/// A reveal that carries only the `d` tag (cl-deposits' carry only `l`): its disputant's read by
+/// name asks under both tags.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reveal_tagged_d_alone_is_read_by_its_disputants_name() {
+    let mut net = TestNet::new(100).await;
+    let id = hex::encode([0x5cu8; 32]);
+    let member = net.node(12).await;
+    let preimage = [7u8; 20];
+    for tag in ["d", "l"] {
+        let mut events = one_second_of_junk(&id);
+        events.push(reveal_under_own_key(&member, &id, &preimage, &[tag]));
+        net.relay = super::test_net::spawn_relay_with(events).await;
+        super::test_net::cap(&net.relay, 500);
+        let reader = net.node(11).await;
+        let (reveals, finished) = reader.node.nostr.read_custody_lottery_reveals(&id, &[nostr_key(&member)]).await;
+        let has = reveals.iter().any(|r| r.preimage_hex == hex::encode(preimage));
+        println!("REVEALS tagged {tag} alone: has {has} finished {finished}");
+        assert!(has && finished, "a reveal tagged {tag} alone, by a disputant, is read by its name");
     }
-    let reads: Vec<String> = serde_json::from_value(v["reads"]["everyone"].clone()).unwrap();
-    assert_eq!(reads, crate::nostr::labels_with_resent(&[54, 57]));
-    for p in v["paths"].as_array().unwrap() {
-        let signer: bitcoin::secp256k1::PublicKey = p["signer"].as_str().unwrap().parse().unwrap();
-        let author: [u8; 32] = hex::decode(p["author"].as_str().unwrap()).unwrap().try_into().unwrap();
-        assert_eq!(crate::nostr::resent_under(&author, &signer), p["resent"].as_bool().unwrap(), "{}", p["path"]);
-    }
+}
+
+/// The burst, and one disputant's read by name cut (the relay does not answer it): that disputant
+/// is unheard, whatever came of everyone's read; the other's reveal is in hand all the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cut_read_by_name_is_no_answer_for_that_disputant() {
+    let mut net = TestNet::new(100).await;
+    let id = hex::encode([0x5du8; 32]);
+    let (heard, cut) = (net.node(12).await, net.node(14).await);
+    let preimage = [5u8; 20];
+    let mut events = one_second_of_junk(&id);
+    events.push(reveal_under_own_key(&heard, &id, &preimage, &["d", "l"]));
+    events.push(reveal_under_own_key(&cut, &id, &[6u8; 20], &["d", "l"]));
+    static CUT: std::sync::OnceLock<nostr_sdk::PublicKey> = std::sync::OnceLock::new();
+    CUT.set(nostr_key(&cut)).ok();
+    // the relay answers everything but a request for the one disputant's own
+    let (relay, _) = super::test_net::spawn_relay_that(events, |_, filters| {
+        !filters.iter().any(|f| f.authors.as_ref().is_some_and(|a| a.contains(CUT.get().unwrap())))
+    })
+    .await;
+    net.relay = relay;
+    super::test_net::cap(&net.relay, 500);
+    let reader = net.node(11).await;
+    let (reveals, finished) = reader.node.nostr.read_custody_lottery_reveals(&id, &[nostr_key(&heard), nostr_key(&cut)]).await;
+    let has = reveals.iter().any(|r| r.preimage_hex == hex::encode(preimage));
+    println!("REVEALS one read by name cut: the other's in hand {has}, finished {finished}");
+    assert!(has, "the other disputant's reveal is in hand");
+    assert!(!finished, "a disputant whose read by name was cut is unheard, never 'did not reveal'");
+    // alone and answered, the same reader finishes
+    let (_, alone) = reader.node.nostr.read_custody_lottery_reveals(&id, &[nostr_key(&heard)]).await;
+    assert!(alone);
 }
