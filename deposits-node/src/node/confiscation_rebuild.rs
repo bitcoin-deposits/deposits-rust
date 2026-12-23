@@ -458,9 +458,9 @@ pub(super) fn rebuild_set_in(
             "nLockTime {lock_time} is no confiscation tier's CLTV"
         ));
     };
-    // Decision 17 (option 3b): a manifest read by its own entries only excuses where two signers or
-    // more were needed. Where one is enough, a guilty member could leave out the entry that convicts
-    // it and take the vault alone.
+    // Decision 17 (the middle form): a manifest whose accused are read from its own entries only
+    // excuses where two signers or more were needed. Where one is enough, a guilty member could leave
+    // out the entry that convicts it and take the vault alone.
     if grounds.manifest_only && tier.threshold < 2 {
         return Err(format!(
             "read by its manifest's own entries only, it excuses only at a tier of two signers or \
@@ -649,14 +649,14 @@ impl NamedDispute {
     }
 
     /// A reading's manifest judged with every entry of the dispute beside it, and then, where that
-    /// differs, by its own entries only (decision 17, option 3b).
+    /// differs, with the accused from its own entries only (decision 17, the middle form).
     fn both(
         manifest: &[NamedArm],
         r: deposits_core::fork_support::Reading,
         counted: crate::node::armers::GroundsVerdicts,
         only: crate::node::armers::GroundsVerdicts,
     ) -> Vec<Self> {
-        let differs = only.others.len() != counted.others.len();
+        let differs = (only.others.iter().map(|o| &o.2)).ne(counted.others.iter().map(|o| &o.2));
         let of = |grounds| Self {
             manifest: manifest.to_vec(),
             grounds,
@@ -1779,6 +1779,15 @@ mod tests {
         authorised_confiscation_cases(text, 2);
     }
 
+    /// Decision 17, the middle form: a proof against an armer that turns up later, of the dispute's
+    /// own shape, cuts that armer from no draw where two sign (shared with cl-deposits).
+    #[test]
+    fn confiscation_late_accused_vector() {
+        let text = include_str!("../../tests/vectors/confiscation_late_accused.txt");
+        assert_eq!(text.lines().filter(|l| l.starts_with("late ")).count(), 1);
+        authorised_confiscation_cases(text, 1);
+    }
+
     /// A stranger's entry on a proof about a ledger nobody holds (DEP-03 "Only a member's entry
     /// counts"): no judge has a verdict on it, ever, and every verdict on the confiscation holds.
     #[test]
@@ -2200,8 +2209,10 @@ mod tests {
         #[allow(clippy::type_complexity)]
         let mut entries: Vec<(&str, u64, Option<(u64, bool)>, Vec<SignedLedgerUpdate>)> =
             Vec::new();
-        // the same where an open hole is pinned: no case is excused
-        let mut holes: Vec<(&str, Vec<SignedLedgerUpdate>)> = Vec::new();
+        // an entry turned up later: `open`, of another shape (no case is excused); `late`, of the
+        // dispute's shape, convicting an armer (excused by its manifest where two sign; decision 17,
+        // the middle form)
+        let mut holes: Vec<(&str, bool, Vec<SignedLedgerUpdate>)> = Vec::new();
         for line in text
             .lines()
             .filter(|l| !l.starts_with('#') && !l.is_empty())
@@ -2226,8 +2237,9 @@ mod tests {
                 "arms" => {
                     manifests.insert(w[1], vector_manifest(w[2]));
                 }
-                "open" => holes.push((
+                "open" | "late" => holes.push((
                     w[1],
+                    w[0] == "late",
                     w[2].split(',')
                         .map(|u| SignedLedgerUpdate::tlv_decode(&hex::decode(u).unwrap()).unwrap())
                         .collect(),
@@ -2313,9 +2325,9 @@ mod tests {
                 let t = tx.lock_time.to_consensus_u32();
                 tiers.iter().find(|(cltv, _)| *cltv == t).map_or(0, |(_, n)| *n)
             };
-            for (which, late) in &holes {
+            for (which, accuses, late) in &holes {
                 let with: Vec<SignedLedgerUpdate> = updates.iter().chain(late).cloned().collect();
-                judged(&with, None, which, excused && needed(&tx) >= 2);
+                judged(&with, None, which, excused && *accuses && needed(&tx) >= 2);
                 // the same spend at each other tier: a judge that holds the late entry and one that
                 // does not agree wherever two signers are needed
                 if excused && !manifests.is_empty() {
@@ -2331,12 +2343,13 @@ mod tests {
                             rebuild_matching_manifest(&chain, &lid, net, &at, Some(h), &d).is_ok()
                         };
                         assert!(by(&updates), "{name} at the tier of {n}, holding nothing more");
-                        // OPEN COST of option 3b (review 2026-12-22): at the tier of 2 or more the
-                        // respectful spend is excused over a grounded punitive entry, whether it
-                        // turned up later or was left out on purpose: `exact` pays 8,000 sats to the
-                        // lottery and 30,314 of the vault's 38,314 back to the operator's P2WPKH
-                        assert_eq!(by(&with), *n >= 2, "{name} at the tier of {n}, with {which}");
-                        if *n >= 2 {
+                        // The reviewer's case (2026-12-22), refused under the middle form: at no tier
+                        // is the respectful spend excused over a grounded punitive entry (`exact` pays
+                        // 8,000 sats to the lottery and 30,314 of the vault's 38,314 back to the
+                        // operator's P2WPKH). A proof against an armer that turned up later (`late`)
+                        // cuts it from no draw where two sign.
+                        assert_eq!(by(&with), *accuses && *n >= 2, "{name} at the tier of {n}, with {which}");
+                        if !*accuses {
                             assert_eq!(at.output[1].value.to_sat(), 30_314, "the operator's share");
                         }
                     }

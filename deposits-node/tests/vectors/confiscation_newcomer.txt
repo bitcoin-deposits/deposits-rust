@@ -9,13 +9,13 @@
 # the cases hold as written (w 1) or none is excused (w 0: that member's latest entry is below the
 # fork point, so its arm no longer counts); `-`: not stated, since then the answer depends on which
 # of two arms at one sequence a judge takes. `open <name> <update,...>`: an entry nobody built the
-# confiscation from, turned up later. With it no case is excused without a manifest; by its
-# manifest a case holds as written where its tier needs two signers or more, and none is excused
-# where one is enough (decision 17, DEP-03 §Arm manifests; docs/ADVERSARIAL.md).
+# confiscation from, turned up later, of another shape. With it no case is excused, by its manifest
+# or without, at any tier: every counted entry gives the shape (decision 17, the middle form;
+# DEP-03 §Arm manifests; docs/ADVERSARIAL.md).
 #   late_punitive_unproven: it enters for a fault it does not prove.
 #   late_punitive (open): the same with a proof, of an update the accused signs for it, and an arm
 #     pledging a coin confirmed long before the window closed. Every grounded entry gives the
-#     shape, so without its manifest the respectful confiscation is not the rebuild.
+#     shape, so the respectful confiscation is not the rebuild, by its manifest or without.
 network signet
 ledger 0ccb6b44aa56e27519b8c20e08fc12d80ad636a751ef4a3874cd1b74c3b2cbbd
 spend_height 1105

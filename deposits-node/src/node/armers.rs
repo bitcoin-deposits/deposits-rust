@@ -1349,8 +1349,9 @@ pub struct GroundsVerdicts {
     /// each one's reason, verdict and the keys its proof convicts. They still give the shape and
     /// the accused, so a manifest cannot leave out the proof against its own signers.
     pub others: Vec<(String, Verdict, Vec<XOnlyPublicKey>)>,
-    /// Decision 17 (option 3b): the reading of a manifest by its own entries only, which leaves out
-    /// the shape and the accused the others give. It excuses only at a tier of two signers or more.
+    /// Decision 17, the middle form (the user, 2026-12-22): the reading of a manifest by its own
+    /// entries, which leaves out the accused the others give, not their shape. It excuses only at a
+    /// tier of two signers or more.
     pub manifest_only: bool,
 }
 
@@ -1402,31 +1403,35 @@ impl GroundsVerdicts {
         v
     }
 
-    /// Decision 17 (option 3b): these verdicts on a manifest's own entries, with beside them only the
-    /// other entries of the dispute that its armers signed themselves (`counted`, judged in `all`):
-    /// an entry of its own an armer leaves out still gives the shape and the accused, since it
-    /// plainly held it. Another's entry plays no part, whenever it was signed.
+    /// Decision 17, the middle form (the user, 2026-12-22): these verdicts on a manifest's own
+    /// entries, with every other entry of the dispute beside them (`counted`, judged in `all`) for the
+    /// shape, as before option 3b, but the accused only from those its armers signed: a proof against
+    /// an armer that turned up later does not cut it from the draw. An entry of its own an armer
+    /// leaves out still accuses, since it plainly held it. As cl's `manifest-only-accusers`.
     pub fn manifest_only(
         self,
         counted: &[SignedLedgerUpdate],
         all: &GroundsVerdicts,
         armers: &[PublicKey],
     ) -> Self {
-        let theirs: Vec<SignedLedgerUpdate> = (counted.iter())
-            .filter(|u| {
-                !deposits_core::vault_spend::op_is(&u.message, deposits_core::vault_spend::DISPUTE_ENTER)
-                    || armers.contains(&u.operator_id)
-            })
-            .cloned()
-            .collect();
-        let mut v = self.with_counted(&theirs, all);
+        let mut v = self.with_counted_accusing(counted, all, |k| armers.contains(k));
         v.manifest_only = true;
         v
     }
 
     /// These verdicts, on the updates a manifest names, with the entries of the whole dispute
     /// (`counted`, judged in `all`) beside them.
-    pub fn with_counted(mut self, counted: &[SignedLedgerUpdate], all: &GroundsVerdicts) -> Self {
+    pub fn with_counted(self, counted: &[SignedLedgerUpdate], all: &GroundsVerdicts) -> Self {
+        self.with_counted_accusing(counted, all, |_| true)
+    }
+
+    /// [`Self::with_counted`], the keys an entry's proof convicts kept only where `accuses` its signer.
+    fn with_counted_accusing(
+        mut self,
+        counted: &[SignedLedgerUpdate],
+        all: &GroundsVerdicts,
+        accuses: impl Fn(&PublicKey) -> bool,
+    ) -> Self {
         let members = entrants(counted);
         self.others = dispute_enter_grounds(counted)
             .into_iter()
@@ -1437,7 +1442,7 @@ impl GroundsVerdicts {
                     .get(&k)
                     .map_or(Verdict::Unknown, |(verdict, _)| *verdict);
                 let keys = match class {
-                    GroundsClass::Verify(b, _) => b.proof.accused_keys(),
+                    GroundsClass::Verify(b, _) if accuses(&k) => b.proof.accused_keys(),
                     _ => Vec::new(),
                 };
                 (reason, verdict, keys)

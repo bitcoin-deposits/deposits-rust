@@ -9,9 +9,9 @@
 # the cases hold as written (w 1) or none is excused (w 0: that member's latest entry is below the
 # fork point, so its arm no longer counts); `-`: not stated, since then the answer depends on which
 # of two arms at one sequence a judge takes. `open <name> <update,...>`: an entry nobody built the
-# confiscation from, turned up later. With it no case is excused without a manifest; by its
-# manifest a case holds as written where its tier needs two signers or more, and none is excused
-# where one is enough (decision 17, DEP-03 §Arm manifests; docs/ADVERSARIAL.md).
+# confiscation from, turned up later, of another shape. With it no case is excused, by its manifest
+# or without, at any tier: every counted entry gives the shape (decision 17, the middle form;
+# DEP-03 §Arm manifests; docs/ADVERSARIAL.md).
 #   lower_before_own: a further DisputeEnter naming 5, at sequence 6, below its own. Its latest counts.
 #   lower_after_own: the same above everything it signed. Read without a manifest it counts, its
 #     arm does not, and the confiscation is not the rebuild; the manifest's arm chains to the first.
