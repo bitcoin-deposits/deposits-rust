@@ -4550,6 +4550,63 @@ impl DepositsHandler {
     ///   (with one, we sign, and `true` is returned: the ledger is to be sent to the relays again);
     /// - they hold an update of ours beyond our tip, or another update of ours than the one we
     ///   hold at a sequence (same parent, other content).
+    /// Our ledger `ledger_id` is exactly one update behind the signer's mark, and the mark keeps
+    /// the digest signed there: we asked for that signature and died before the update was kept
+    /// (or this data dir is a copy one short of it). The draft as it was signed is in the data
+    /// dir (`write_ahead::write_draft`, fsynced before the signer was asked): the signer signs
+    /// that digest again and no other, and the very update is applied and kept. `Ok(Some)`: it
+    /// is to be published. `Err`: the draft is not here, or is not what the mark names; nothing
+    /// may be signed at that sequence, and the words say what to restore.
+    pub fn complete_signed_draft(&self, ledger_id: &str) -> Result<Option<SignedLedgerUpdate>, String> {
+        // only before this process signs on the ledger: later, one behind the mark is a commit
+        // of our own between its signature and its keeping
+        if !self.own_unread.lock().unwrap().contains_key(ledger_id) {
+            return Ok(None);
+        }
+        let (lid, tip, tail) = {
+            let ledgers = self.ledgers.lock().unwrap();
+            let Some(l) = ledgers.get(ledger_id) else { return Ok(None) };
+            let l = l.read().unwrap();
+            (l.ledger_id(), l.state.sequence, l.tail_hash())
+        };
+        let (Ok(Some(n)), Ok(Some(marked))) =
+            (self.signer.operator_mark(&lid), self.signer.operator_mark_digest(&lid))
+        else {
+            return Ok(None);
+        };
+        if tip + 1 != n {
+            return Ok(None);
+        }
+        let at = crate::node::write_ahead::draft_path(&self.data_dir, ledger_id);
+        let draft = crate::node::write_ahead::read_draft(&self.data_dir, ledger_id);
+        let fits = |u: &SignedLedgerUpdate| {
+            u.sequence_number == n && u.operator_digest() == marked && u.previous_hash == tail
+        };
+        let Some(mut update) = draft.clone().filter(fits) else {
+            return Err(format!(
+                "this data dir (seq {tip}) is one behind its signed mark (seq {n}), and the update signed there is {} ({}): nothing else may be signed at seq {n}; restore the data dir that holds seq {n}, or that draft as it was when the update was signed, or relays that hold the update",
+                if draft.is_some() { "another than the draft kept here" } else { "not kept here" },
+                at.display()
+            ));
+        };
+        let ctx = SignContext::operator_update(lid, n);
+        update.operator_signature = self.signer.bip340_sign(&ctx, &marked).map_err(|e| {
+            format!("this data dir (seq {tip}) is one behind its signed mark (seq {n}) and the signer did not sign the update kept for it again: {e}")
+        })?;
+        if self.adopt_owned_updates(ledger_id, vec![update.clone()]) != 1 {
+            return Err(format!(
+                "this data dir (seq {tip}) is one behind its signed mark (seq {n}) and the update kept for it ({}) does not apply here: restore the data dir that holds seq {n}",
+                at.display()
+            ));
+        }
+        tracing::warn!(
+            "our ledger {}: seq {n} was signed and never kept (a crash before the write); completed from {}, the very update",
+            &ledger_id[..16.min(ledger_id.len())],
+            at.display()
+        );
+        Ok(Some(update))
+    }
+
     pub fn own_ledger_read(&self, ledger_id: &str, fetched: &[SignedLedgerUpdate]) -> bool {
         if !self.own_unread.lock().unwrap().contains_key(ledger_id) {
             return false;
@@ -4570,20 +4627,12 @@ impl DepositsHandler {
             // what was signed at the mark, where the record keeps it
             let marked = self.signer.operator_mark_digest(&l.ledger_id()).ok().flatten();
             if let Ok(Some(n)) = mark {
-                // One behind a mark that keeps its digest: the signature may never have left
-                // (a crash between signing and publishing). We draft again, and the signer
-                // signs at the mark the update it signed there and no other.
-                let retry = tip + 1 == n && marked.is_some() && !fetched.is_empty();
-                if tip < n && !retry {
+                // (One behind a mark that keeps its digest, with the draft signed there in the
+                // data dir, was completed before this: `complete_signed_draft`.)
+                if tip < n {
                     return Some(format!(
                         "this data dir (seq {tip}) is behind its signed mark (seq {n}): not signing"
                     ));
-                }
-                if retry {
-                    tracing::warn!(
-                        "our ledger {}: this data dir (seq {tip}) is one behind its signed mark (seq {n}); only the update signed there will be signed again",
-                        &ledger_id[..16.min(ledger_id.len())]
-                    );
                 }
             }
             if fetched.is_empty() && tip == 0 && self.opened_here.lock().unwrap().contains(ledger_id) {

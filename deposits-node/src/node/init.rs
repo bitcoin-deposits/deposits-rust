@@ -628,6 +628,12 @@ impl Node {
             let digest = update.operator_digest();
             let ctx = SignContext::operator_update(ledger_id_bytes, update.sequence_number);
             // a dispute fork is another's ledger at our fork's sequences (signed_marks)
+            if ours {
+                // before the signer's mark can move (write_ahead::write_draft)
+                crate::node::write_ahead::write_draft(&self.handler.data_dir, ledger_id, update).map_err(|e| {
+                    Error::Protocol(format!("operator sign failed: the draft could not be kept ({e}); nothing was signed"))
+                })?;
+            }
             let sig = match ours {
                 true => self.handler.signer.bip340_sign(&ctx, &digest),
                 false => self.handler.signer.bip340_sign_on_fork(&ctx, &digest),

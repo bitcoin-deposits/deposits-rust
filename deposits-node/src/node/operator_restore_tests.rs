@@ -522,7 +522,7 @@ async fn with_relays_that_hold_nothing_the_signers_mark_says_whether_the_dir_is_
     let _ = op2.node.catch_up_owned_ledger(&id).await;
     let said = remove(&net, &op2, &id, 4, 10).await;
     eprintln!("RELAYS HOLD NOTHING, dir behind the mark: {said:?}");
-    assert!(!said.0 && said.1.contains("is behind its signed mark (seq 3)"), "{said:?}");
+    assert!(!said.0 && said.1.contains("is one behind its signed mark (seq 3)") && said.1.contains("restore"), "{said:?}");
     assert!(signed_twice(&id, &full, &op2.ledger(&id).history).is_empty());
 
     // no mark
@@ -570,7 +570,8 @@ async fn a_read_cut_short_is_caught_by_the_signers_mark_and_by_nothing_else() {
         eprintln!("A READ CUT SHORT, kept {kept:?}: {said:?}; signed twice {twice:?}");
         super::test_net::stall(&net.relay, None, false);
         if signer {
-            assert!(!said.0 && said.1.contains("requested seq=3, last signed=3"), "{said:?}");
+            // one behind the mark, and this data dir (a backup) does not hold the draft signed there
+            assert!(!said.0 && said.1.contains("is one behind its signed mark (seq 3)"), "{said:?}");
             assert!(twice.is_empty(), "{twice:?}");
         } else {
             assert!(said.0, "{said:?}");
@@ -624,9 +625,9 @@ async fn kept_marks_refuse_what_an_older_backup_would_sign_again() {
     let _ = op2.node.catch_up_owned_ledger(&id).await;
     let said = remove(&net, &op2, &id, 4, 10).await;
     eprintln!("KEPT MARKS, an older backup: {said:?}");
-    // one behind a mark that keeps its digest: it may draft, and only the update signed at the
-    // mark would be signed again; this is another
-    assert!(!said.0 && said.1.contains("requested seq=3, last signed=3"), "{said:?}");
+    // one behind a mark that keeps its digest, and no draft of what was signed there in this
+    // data dir (a backup): nothing is drafted at 3
+    assert!(!said.0 && said.1.contains("is one behind its signed mark (seq 3)") && said.1.contains("signing_drafts"), "{said:?}");
     assert!(signed_twice(&id, &full, &op2.ledger(&id).history).is_empty());
     // the signature itself, asked for directly
     let ctx = deposits_signer_api::SignContext::operator_update(hex::decode(&id).unwrap().try_into().unwrap(), 3);
@@ -739,16 +740,16 @@ async fn the_update_signed_at_the_mark_may_be_signed_again_and_no_other() {
             same.as_ref().map(|_| "signed").map_err(|e| e.to_string())
         );
         assert!(other.is_err(), "another update at the mark");
-        // the node: another request first, then the one it was serving when it died
+        assert!(same.is_ok(), "the identical update: {:?}", same.err().map(|e| e.to_string()));
+        // the node: this data dir is a backup, and the draft signed at 3 is not in it. It drafts
+        // nothing at 3, not even the request it was serving (the completion of a kept draft is
+        // `the_update_signed_and_never_kept_is_completed_after_a_restart_a_block_later`)
         let no = remove(&net, &op2, &id, 4, 10).await;
         let yes = remove(&net, &op2, &id, 3, 10).await;
-        eprintln!("AT THE MARK, kept {kept:?}: the node asked for another update {no:?}; for the same {yes:?}");
-        assert!(!no.0, "{no:?}");
-        assert!(same.is_ok(), "the identical update: {:?}", same.err().map(|e| e.to_string()));
-        assert!(yes.0, "{yes:?}");
-        let now = op2.ledger(&id).history;
-        assert_eq!(now[3].content_hash, full[3].content_hash, "the same update");
-        assert!(signed_twice(&id, &full, &now).is_empty());
+        eprintln!("AT THE MARK, kept {kept:?}, no draft in the data dir: the node asked for another update {no:?}; for the same {yes:?}");
+        assert!(!no.0 && !yes.0, "{no:?} {yes:?}");
+        assert!(yes.1.contains("restore") && yes.1.contains("signing_drafts"), "{yes:?}");
+        assert!(signed_twice(&id, &full, &op2.ledger(&id).history).is_empty());
     }
 }
 
@@ -910,10 +911,10 @@ async fn the_update_signed_and_never_kept_is_completed_after_a_restart_a_block_l
     ] {
         let (net, op, id, full) = alone(kept == Kept::Signer).await;
         let name = format!("{id}.json");
-        let left = std::fs::read(op.node.data_dir.join("signing_drafts").join(&name)).ok();
+        let left = std::fs::read(op.node.handler.data_dir.join("signing_drafts").join(&name)).ok();
         super::test_net::lose(&net.relay, is_the_third);
         let (net2, mut op2) = from_backup(&net, op, &id, &full, 1, kept).await;
-        let drafts = op2.node.data_dir.join("signing_drafts");
+        let drafts = op2.node.handler.data_dir.join("signing_drafts");
         std::fs::create_dir_all(&drafts).unwrap();
         match (draft, &left) {
             (Draft::Kept, Some(d)) => std::fs::write(drafts.join(&name), d).unwrap(),

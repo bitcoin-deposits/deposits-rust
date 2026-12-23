@@ -672,6 +672,11 @@ impl LedgerActor {
                     &self.ledger.read().unwrap().operator_key(),
                     &self.signer.pubkey(),
                 );
+            if ours {
+                // before the signer's mark can move: what is signed, where a restart finds it
+                super::write_ahead::write_draft(&self.handler.data_dir, &self.ledger_id, &staged.update)
+                    .map_err(|e| format!("operator sign failed: the draft could not be kept ({e}); nothing was signed"))?;
+            }
             let sig = match ours {
                 true => self.signer.bip340_sign(&ctx, &digest),
                 false => self.signer.bip340_sign_on_fork(&ctx, &digest),
