@@ -62,9 +62,10 @@ fn continues_chain(
     use crate::messages::LedgerOperation;
     use crate::TlvDecode;
     let Some(parent) = parent else {
-        return genesis_operator.is_none_or(|op| child.operator_id == *op);
+        return genesis_operator
+            .is_none_or(|op| crate::acceptance::same_party(&child.operator_id, op));
     };
-    if child.operator_id == parent.operator_id {
+    if crate::acceptance::same_party(&child.operator_id, &parent.operator_id) {
         return true;
     }
     if matches!(
@@ -256,6 +257,8 @@ pub(crate) fn valid_steps(
     struct Step<'a> {
         /// `None`: where the walk starts.
         u: Option<&'a U>,
+        /// It with its keys as the state below seats them, where it was given otherwise.
+        seated: Option<U>,
         below: usize,
         /// The state after `u`, until the last branch on it takes it over.
         ledger: Option<Box<Ledger>>,
@@ -322,6 +325,7 @@ pub(crate) fn valid_steps(
     };
     let mut steps = vec![Step {
         u: None,
+        seated: None,
         below: 0,
         todo: next(&base, last, &last.map_or([0; 32], |u| u.chain_hash())),
         ledger: Some(base),
@@ -339,6 +343,7 @@ pub(crate) fn valid_steps(
                 step.ledger.clone()
             };
             let Some(mut ledger) = ledger else { continue };
+            let seated = crate::acceptance::as_seated(&ledger.state, u);
             let op = match take_step(&mut ledger, u, rules) {
                 Ok(op) => op,
                 Err(why) => {
@@ -361,6 +366,7 @@ pub(crate) fn valid_steps(
             }
             steps.push(Step {
                 u: Some(u),
+                seated,
                 below: at,
                 todo: next(&ledger, Some(u), &u.chain_hash()),
                 ledger: Some(ledger),
@@ -394,7 +400,8 @@ pub(crate) fn valid_steps(
     let mut chain = Vec::new();
     let mut at = 0;
     while let Some((_, next, _)) = steps[at].best {
-        chain.extend(steps[next].u.cloned());
+        let seated = steps[next].seated.take();
+        chain.extend(seated.or(steps[next].u.cloned()));
         at = next;
     }
     let end = steps[at].ledger.take();
@@ -435,7 +442,7 @@ pub(crate) fn may_be_next(
     use crate::TlvDecode;
     match u {
         None => {
-            c.operator_id == ledger.state.operator_key
+            crate::acceptance::same_party(&c.operator_id, &ledger.state.operator_key)
                 && ledger_open_of(std::slice::from_ref(c), id).is_some()
         }
         Some(u) => {

@@ -56,7 +56,7 @@ impl Span {
     }
 
     fn holds(&self, u: &SignedLedgerUpdate) -> bool {
-        u.operator_id == self.custodian
+        crate::acceptance::same_party(&u.operator_id, &self.custodian)
             && self.end.is_none_or(|e| u.sequence_number <= e)
             && match self.acquired {
                 None => true,
@@ -203,7 +203,9 @@ impl Custody {
             let cur = custody.spans.last().expect("the first operator's");
             let mut next = None;
             for a in &acquires {
-                if a.sequence_number <= cur.start() || a.operator_id == cur.custodian {
+                if a.sequence_number <= cur.start()
+                    || crate::acceptance::same_party(&a.operator_id, &cur.custodian)
+                {
                     continue;
                 }
                 let Some((fork, lvs)) = fork_to_acquire(updates, a) else {
@@ -352,7 +354,7 @@ impl Custody {
     /// Whether `u` was signed by a disputant of the latest custodian: not on the chain, and not
     /// another fork of the custodian's own (the losing disputes it entered before it won).
     pub fn disputant(&self, u: &SignedLedgerUpdate) -> bool {
-        u.operator_id != self.operator() && !self.on_chain(u)
+        !crate::acceptance::same_party(&u.operator_id, &self.operator()) && !self.on_chain(u)
     }
 
     /// The last_valid_sequence of `u` when it is a `DisputeEnter` that may name the current
@@ -369,7 +371,7 @@ impl Custody {
             .iter()
             .filter(|u| {
                 !self.changed()
-                    || u.operator_id != self.operator()
+                    || !crate::acceptance::same_party(&u.operator_id, &self.operator())
                     || u.sequence_number > self.start()
                     || self.on_chain(u)
             })
@@ -420,7 +422,9 @@ impl Custody {
             .and_then(|q| LedgerOperation::tlv_decode(&q.message).ok())
             .is_some_and(|op| match op {
                 LedgerOperation::QuorumBegin { quorum_members, .. } => {
-                    quorum_members.iter().any(|m| m.pubkey == u.operator_id)
+                    quorum_members
+                        .iter()
+                        .any(|m| crate::acceptance::same_party(&m.pubkey, &u.operator_id))
                 }
                 _ => false,
             })
@@ -1092,7 +1096,8 @@ impl Custody {
         };
         let acquired = next.start();
         let later = |u: &SignedLedgerUpdate| {
-            (u.sequence_number > acquired && u.operator_id == next.custodian)
+            (u.sequence_number > acquired
+                && crate::acceptance::same_party(&u.operator_id, &next.custodian))
                 || self.spans[k + 2..].iter().any(|s| s.holds(u))
         };
         // The disputes of a later custodian: a DisputeEnter off its part of the chain, and what its

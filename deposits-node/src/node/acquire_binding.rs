@@ -139,7 +139,10 @@ pub(crate) fn judge_own_acquire(
     };
     match claim_claimant(&witness) {
         None => (AcquireVerdict::NotAClaim, 0),
-        Some(k) if k == claim.author.x_only_public_key().0 && claim.author == claim.custodian => {
+        Some(k)
+            if k == claim.author.x_only_public_key().0
+                && k == claim.custodian.x_only_public_key().0 =>
+        {
             (AcquireVerdict::Binds, round)
         }
         Some(_) => (AcquireVerdict::OthersClaim, 0),

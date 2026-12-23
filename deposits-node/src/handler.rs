@@ -260,7 +260,10 @@ fn custody_chain(ledger_id: &str, rows: Vec<SignedLedgerUpdate>) -> Vec<SignedLe
             continue;
         }
         let here = &at[&seq];
-        if let Some(u) = here.iter().find(|u| u.operator_id == custodian) {
+        if let Some(u) = here
+            .iter()
+            .find(|u| deposits_core::acceptance::same_party(&u.operator_id, &custodian))
+        {
             kept.push(u.clone());
             continue;
         }
@@ -2336,7 +2339,7 @@ impl DepositsHandler {
         };
         // A custodian that has seated no quorum yet is not among them: it wrote what is in memory.
         let tip = all.last().map(|u| u.operator_id);
-        let unseated = tip.filter(|by| *by != custody.operator());
+        let unseated = tip.filter(|by| !deposits_core::acceptance::same_party(by, &custody.operator()));
         let mut at = 0;
         all.retain(|u| {
             at += 1;

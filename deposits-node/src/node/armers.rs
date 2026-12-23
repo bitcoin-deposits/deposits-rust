@@ -292,7 +292,7 @@ pub fn collect_manifest_armers(
                 continue;
             };
             rows.push(ArmRow {
-                armer: u.operator_id,
+                armer: u.operator_id.x_only_public_key().0,
                 seq: u.sequence_number,
                 height: u.block_height,
                 round: rearm_round.unwrap_or(1),
@@ -311,7 +311,11 @@ pub fn collect_manifest_armers(
             });
         }
     }
-    let manifest: Vec<(PublicKey, u64)> = manifest.iter().map(|m| (m.0, m.1)).collect();
+    // by party (DEP-02): the manifest may name an armer in another form than its header is restored to
+    let manifest: Vec<_> = manifest
+        .iter()
+        .map(|m| (m.0.x_only_public_key().0, m.1))
+        .collect();
     let idx = manifest_arms(&rows, &manifest, round, opens, closes)?;
     let mut out: Vec<Armer> = idx.into_iter().map(|i| armed[i].clone()).collect();
     out.sort_by_key(|a| a.xonly().serialize());

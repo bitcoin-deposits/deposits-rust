@@ -2939,7 +2939,9 @@ impl LedgerState {
 
         // 3. Custody. Genesis exempted because `self.parent_pubkey`
         //    isn't yet meaningful — the LedgerOpen establishes it.
-        if update.sequence_number != 0 && update.operator_id != self.parent_pubkey {
+        if update.sequence_number != 0
+            && update.operator_id.x_only_public_key().0 != self.parent_pubkey.x_only_public_key().0
+        {
             return Err(crate::DepositsError::ProtocolViolation {
                 violation_type: "operator_id_mismatch".to_string(),
                 details: format!(

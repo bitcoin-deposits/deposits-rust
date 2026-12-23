@@ -379,7 +379,9 @@ fn supported_forks(
             .and_then(op_of)
             .is_some_and(|op| match op {
                 LedgerOperation::QuorumBegin { quorum_members, .. } => {
-                    quorum_members.iter().any(|m| m.pubkey == who)
+                    quorum_members
+                        .iter()
+                        .any(|m| crate::acceptance::same_party(&m.pubkey, &who))
                 }
                 _ => false,
             });
@@ -490,7 +492,7 @@ pub fn named_below_own_promise(
             u.sequence_number > reading.fork.0
                 && u.cosignatures
                     .iter()
-                    .any(|c| who.contains(&c.cosigner_pubkey))
+                    .any(|c| who.iter().any(|w| crate::acceptance::same_party(w, &c.cosigner_pubkey)))
                 && op_of(u).is_some_and(|op| !establishment(&op))
         })
         .collect();

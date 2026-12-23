@@ -38,19 +38,25 @@ fn authored(
 ) -> Result<(), String> {
     let by = update.operator_id;
     let (ok, whose) = match op {
-        LedgerOperation::LedgerOpen { operator_id, .. } => (by == *operator_id, "its operator"),
+        LedgerOperation::LedgerOpen { operator_id, .. } => (same_party(&by, operator_id), "its operator"),
         LedgerOperation::DisputeEnter { .. }
-            if state.dispute_state == DisputeState::Normal || after != Some(by) =>
+            if state.dispute_state == DisputeState::Normal || !after.is_some_and(|a| same_party(&a, &by)) =>
         {
             (
-                state.disputing_quorum().iter().any(|m| m.pubkey == by),
+                state
+                    .disputing_quorum()
+                    .iter()
+                    .any(|m| same_party(&m.pubkey, &by)),
                 "a member that may dispute it",
             )
         }
         _ if state.dispute_state != DisputeState::Normal => {
-            (after.is_none_or(|a| a == by), "its fork's author")
+            (
+                after.is_none_or(|a| same_party(&a, &by)),
+                "its fork's author",
+            )
         }
-        _ => (by == state.parent_pubkey, "its operator"),
+        _ => (same_party(&by, &state.parent_pubkey), "its operator"),
     };
     if ok {
         return Ok(());
@@ -95,10 +101,15 @@ pub fn cosigned(
         LedgerOperation::QuorumBegin { .. } => &state.next_quorum_members[..],
         _ => &[],
     };
-    let mut signers: Vec<[u8; 33]> = Vec::new();
+    // by party (DEP-02), and each party once: which form a header is restored to is what some member
+    // named first, and decides nothing
+    let mut signers: Vec<bitcoin::secp256k1::XOnlyPublicKey> = Vec::new();
     for c in &update.cosignatures {
-        let key = c.cosigner_pubkey.serialize();
-        if !quorum.iter().any(|m| m.pubkey == c.cosigner_pubkey) {
+        let key = c.cosigner_pubkey.x_only_public_key().0;
+        if !quorum
+            .iter()
+            .any(|m| same_party(&m.pubkey, &c.cosigner_pubkey))
+        {
             return Err(outside(seq, &c.cosigner_pubkey));
         }
         if !signers.contains(&key) {
@@ -219,6 +230,26 @@ pub fn seated_keys(state: &LedgerState) -> Vec<PublicKey> {
 /// [`parity_copy_among`] the keys `state` seats.
 pub fn parity_copy(state: &LedgerState, update: &SignedLedgerUpdate) -> bool {
     parity_copy_among(&seated_keys(state), update)
+}
+
+/// `u`, which comes next on `state`, with its header keys in the form `state` seats them: what the
+/// chain itself cosigned, so neither a copy that came first nor what one member named elsewhere
+/// ([`key_forms_from`]) shows on the chain a reader holds. `None` when it is so already.
+pub(crate) fn as_seated(state: &LedgerState, u: &SignedLedgerUpdate) -> Option<SignedLedgerUpdate> {
+    let mut seats = seated_keys(state);
+    seats.extend(state.disputing_quorum().iter().map(|m| m.pubkey));
+    let other = |k: &PublicKey| {
+        let seat = seats.iter().find(|s| same_party(s, k));
+        seat.is_some_and(|s| s != k)
+    };
+    if !other(&u.operator_id) && !u.cosignatures.iter().any(|c| other(&c.cosigner_pubkey)) {
+        return None;
+    }
+    let mut forms = std::collections::HashMap::new();
+    for k in seats {
+        forms.entry(k.x_only_public_key().0).or_insert(k);
+    }
+    Some(restored_update(u.clone(), &forms, false))
 }
 
 /// Whether `a` and `b` are one party's key: the same x-coordinate, whatever their parity bytes

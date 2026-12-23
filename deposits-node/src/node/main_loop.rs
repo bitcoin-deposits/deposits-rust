@@ -217,7 +217,7 @@ pub(crate) fn whole_branches<'h>(
         .filter_map(|u| {
             let (txid, custodian) = super::acquire_binding::acquire_of(u)?;
             let author = u.operator_id;
-            (custodian != *operator).then_some((
+            (!deposits_core::acceptance::same_party(&custodian, operator)).then_some((
                 u,
                 super::acquire_binding::NamedClaim {
                     txid,
@@ -279,7 +279,7 @@ pub(crate) fn foreign_acquire_claims(
     let mut out: Vec<_> =
         super::acquire_binding::acquires_in(fetched, usize::MAX, fallback)
             .into_iter()
-            .filter(|a| a.claim.custodian != *operator && keep(a.vault.as_ref(), &a.claim))
+            .filter(|a| !deposits_core::acceptance::same_party(&a.claim.custodian, operator) && keep(a.vault.as_ref(), &a.claim))
             .map(|a| (a.vault, a.claim))
             .collect();
     out.sort_unstable_by_key(|(v, c)| format!("{v:?} {c:?}"));
@@ -303,7 +303,7 @@ pub(crate) fn acquire_moves_custody_away(
     // moves custody only by the binding judgment with its round bound, under every ruleset.
     super::acquire_binding::acquires_in(fetched, usize::MAX, fallback)
         .iter()
-        .filter(|a| a.claim.custodian != *operator)
+        .filter(|a| !deposits_core::acceptance::same_party(&a.claim.custodian, operator))
         .any(|a| {
             if a.min_round > 0 {
                 a.vault.as_ref().is_some_and(|v| {
