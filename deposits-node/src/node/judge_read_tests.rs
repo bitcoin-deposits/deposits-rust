@@ -1071,7 +1071,7 @@ async fn flooded_read_rotating(
         for r in 0..rotate {
             let other = format!("{:064x}", r + 1);
             let some = vec![us[0].clone()];
-            judge.node.keep_judge_chain(&other, &some, Default::default());
+            judge.node.keep_judge_chain(&other, &some, Default::default(), true);
         }
     };
     if let Some(f) = feeding {
@@ -1197,4 +1197,77 @@ async fn six_flooded_ledgers_in_rotation_keep_their_places() {
     eprintln!("ROTATE whole {whole} calls {calls} requests {requests}");
     assert!(whole, "read through in {calls} readings, {requests} requests");
     assert_eq!(seqs, (13..=24).collect::<Vec<u64>>());
+}
+
+/// A long ledger read over several calls, five small complete ledgers judged between its readings.
+/// At 400,000 updates kept, oldest first, signet's longest ledger (794,553) was let go by the next
+/// ledger judged, and its next reading started again. Scaled: the judge keeps `most` updates of all
+/// ledgers together; the readings have no time to spare. `None`: no verdict in 30 readings.
+async fn long_in_rotation(s: &Spread, most: impl Fn(usize) -> usize) -> Option<usize> {
+    let whole = s.net.node(76).await;
+    let (all, ok) = whole.node.relay_for_judge(&s.id).await;
+    assert!(ok);
+    let judge = s.net.node(78).await;
+    judge.node.judge_chains.most.store(most(all.len()), std::sync::atomic::Ordering::Relaxed);
+    let (mut had, mut calls) = (0, 0);
+    loop {
+        let (read, whole) = judge.node.relay_for_judge_within(&s.id, std::time::Duration::ZERO).await;
+        calls += 1;
+        if whole {
+            return Some(calls);
+        }
+        if read.len() <= had || calls == 30 {
+            return None;
+        }
+        had = read.len();
+        for r in 0..5 {
+            let small = all[..all.len() / 4].to_vec();
+            judge.node.keep_judge_chain(&format!("{:064x}", r + 1), &small, Default::default(), true);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_long_unfinished_chain_outlives_small_ledgers_judged_between() {
+    let (s, _tx, _h) = confiscated(700).await;
+    let calls = long_in_rotation(&s, |n| n * 3 / 2).await;
+    eprintln!("LONG plain {calls:?}");
+    assert!(calls.is_some_and(|c| c >= 3), "{calls:?}");
+    // and behind 3,000 copies of its last updates
+    published_again(&s, 3000);
+    let calls = long_in_rotation(&s, |n| n * 3 / 2).await;
+    eprintln!("LONG flooded {calls:?}");
+    assert!(calls.is_some(), "{calls:?}");
+    // past what is kept: no verdict while others are judged between, and said so
+    let calls = long_in_rotation(&s, |n| n / 2).await;
+    assert_eq!(calls, None);
+    assert!(super::judge_read::let_go().lock().unwrap().contains_key(&s.id));
+}
+
+/// Bytes a judge holds per kept update: the recorded relay's updates (KEPT_RELAY, a directory of
+/// .jsonl events), decoded and held, by the process's resident memory.
+#[test]
+#[ignore]
+fn bytes_per_kept_update() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let rss = || {
+        let s = std::fs::read_to_string("/proc/self/statm").unwrap();
+        s.split_whitespace().nth(1).unwrap().parse::<usize>().unwrap() * 4096
+    };
+    let dir = std::env::var("KEPT_RELAY").unwrap();
+    let mut contents = std::collections::HashSet::new();
+    for f in std::fs::read_dir(&dir).unwrap() {
+        for l in std::fs::read_to_string(f.unwrap().path()).unwrap().lines() {
+            let Ok(e) = serde_json::from_str::<serde_json::Value>(l) else { continue };
+            if e["kind"] == 9100 {
+                contents.insert(e["content"].as_str().unwrap_or("").to_string());
+            }
+        }
+    }
+    let bytes: Vec<Vec<u8>> = contents.into_iter().filter_map(|c| STANDARD.decode(c).ok()).collect();
+    let before = rss();
+    let kept: Vec<deposits_core::SignedLedgerUpdate> =
+        bytes.iter().filter_map(|b| { use deposits_core::TlvDecode; deposits_core::SignedLedgerUpdate::tlv_decode(b).ok() }).collect();
+    let after = rss();
+    eprintln!("KEPT-BYTES rust: {} updates, {} bytes each", kept.len(), (after - before) / kept.len());
 }

@@ -28,7 +28,9 @@ const BUDGET: Duration = Duration::from_secs(30);
 /// updates to a chain, only copies of them). Four were kept, and six flooded ledgers in rotation each
 /// began from the newest again on every reading, and none came whole (2026-12-23).
 const KEPT: usize = 64;
-const KEPT_UPDATES: usize = 400_000;
+/// Signet's longest ledger (217f620a) is 794,553 updates: at 400,000 a judge held it only while it
+/// judged nothing else, and lost it, and where its reading got to, to the next ledger it judged.
+const KEPT_UPDATES: usize = 1_200_000;
 /// How long a gap in a fork is not asked for again once the relays have given what they have there.
 const GAP_READ: Duration = Duration::from_secs(600);
 
@@ -44,6 +46,8 @@ pub(crate) struct ChainRead {
     /// Where this reading's walks got to, relay by relay ([`super::missed::Places`]): kept with what
     /// they read, never without it, so the next reading goes on from there.
     places: HashMap<String, super::missed::Place>,
+    /// Whether its reading came whole: one that did not is let go only once no complete one can be.
+    whole: bool,
 }
 #[cfg(test)]
 impl ChainRead {
@@ -52,7 +56,35 @@ impl ChainRead {
     }
 }
 
-pub(crate) type ChainReads = Mutex<HashMap<String, ChainRead>>;
+/// What is read of the ledgers a judge judged, the last ones, and how many updates of them it keeps
+/// together (0: [`KEPT_UPDATES`]; a test keeps fewer).
+#[derive(Default)]
+pub(crate) struct ChainReads {
+    chains: Mutex<HashMap<String, ChainRead>>,
+    pub(super) most: std::sync::atomic::AtomicUsize,
+}
+
+impl ChainReads {
+    pub(super) fn lock(
+        &self,
+    ) -> std::sync::LockResult<std::sync::MutexGuard<'_, HashMap<String, ChainRead>>> {
+        self.chains.lock()
+    }
+
+    fn most(&self) -> usize {
+        match self.most.load(std::sync::atomic::Ordering::Relaxed) {
+            0 => KEPT_UPDATES,
+            n => n,
+        }
+    }
+}
+
+/// Ledgers whose unfinished reading was let go for room, or kept alone past what is kept: how many
+/// updates of it were read. Its next reading starts again, and a judge says so.
+pub(crate) fn let_go() -> &'static Mutex<HashMap<String, usize>> {
+    static M: std::sync::OnceLock<Mutex<HashMap<String, usize>>> = std::sync::OnceLock::new();
+    M.get_or_init(Default::default)
+}
 
 /// What `updates` lack of the ledger's chain, from its start up to the fork point of its dispute.
 pub(super) struct Lack {
@@ -209,13 +241,14 @@ struct Reading<'a> {
     ledger_id: &'a str,
     relay: Vec<SignedLedgerUpdate>,
     gaps: Gaps,
+    whole: bool,
 }
 
 impl Reading<'_> {
     fn keep(&mut self) -> Vec<SignedLedgerUpdate> {
         let relay = std::mem::take(&mut self.relay);
         let gaps = std::mem::take(&mut self.gaps);
-        self.node.keep_judge_chain(self.ledger_id, &relay, gaps);
+        self.node.keep_judge_chain(self.ledger_id, &relay, gaps, self.whole);
         relay
     }
 }
@@ -246,9 +279,13 @@ impl Node {
             until: Some(Instant::now() + budget),
             resumed: HashSet::new(),
         };
-        super::missed::PLACES
-            .scope(std::cell::RefCell::new(places), self.relay_for_judge_reading(ledger_id, budget))
-            .await
+        // boxed: the reading's future inside the scope's is deep enough that the node's main loop,
+        // holding it, passed the compiler's query depth on a build from nothing
+        Box::pin(super::missed::PLACES.scope(
+            std::cell::RefCell::new(places),
+            self.relay_for_judge_reading(ledger_id, budget),
+        ))
+        .await
     }
 
     async fn relay_for_judge_reading(
@@ -267,6 +304,7 @@ impl Node {
             ledger_id,
             relay,
             gaps: HashMap::new(),
+            whole: false,
         };
         let mut seen: HashSet<[u8; 32]> = so_far.relay.iter().map(|u| u.chain_hash()).collect();
         let kept = (self.judge_chains.lock().unwrap().get(ledger_id))
@@ -276,6 +314,7 @@ impl Node {
                 updates: vec![],
                 gaps: HashMap::new(),
                 places: HashMap::new(),
+                whole: false,
             });
         so_far.gaps = kept.gaps;
         so_far.gaps.retain(|_, at| at.elapsed() < GAP_READ);
@@ -425,6 +464,7 @@ impl Node {
                 }
             }
         };
+        so_far.whole = dispute && whole;
         let relay = so_far.keep();
         tracing::debug!(
             "read {} for a judge: {} updates, whole {}; its dispute in {:?}, {} windows in {:?}, {:?} in all",
@@ -555,6 +595,7 @@ impl Node {
         ledger_id: &str,
         relay: &[SignedLedgerUpdate],
         gaps: Gaps,
+        whole: bool,
     ) {
         // what is off the chain is kept only of who disputes it; with no chain known yet (a reading
         // that ran out of time before its LedgerOpen), all of it: where its walks got to is kept,
@@ -575,19 +616,43 @@ impl Node {
         let places = super::missed::PLACES.try_with(|p| p.borrow().at.clone());
         let mut kept = self.judge_chains.lock().unwrap();
         let places = places.unwrap_or_else(|_| kept.get(ledger_id).map(|c| c.places.clone()).unwrap_or_default());
+        let most = self.judge_chains.most();
+        let short = |k: &str| k[..16.min(k.len())].to_string();
+        if !whole && updates.len() > most {
+            tracing::warn!(
+                "no verdict on {} yet: {} of its updates read, more than a judge keeps of all ledgers together ({most}): what is read of it is let go once another ledger is judged, and its next reading starts again",
+                short(ledger_id),
+                updates.len()
+            );
+            let_go().lock().unwrap().insert(ledger_id.to_string(), updates.len());
+        }
         let read = ChainRead {
             asked: Instant::now(),
             updates,
             gaps,
             places,
+            whole,
         };
         kept.insert(ledger_id.to_string(), read);
+        // Let others go while too many are kept: never this one (the reading that would start again
+        // without it), a complete one before an unfinished one, and of those the one asked for longest ago.
         while kept.len() > 1
-            && (kept.len() > KEPT
-                || kept.values().map(|c| c.updates.len()).sum::<usize>() > KEPT_UPDATES)
+            && (kept.len() > KEPT || kept.values().map(|c| c.updates.len()).sum::<usize>() > most)
         {
-            let oldest = kept.iter().min_by_key(|(_, c)| c.asked).map(|(k, _)| k.clone());
-            kept.remove(&oldest.expect("more than one is kept"));
+            let go = (kept.iter())
+                .filter(|(k, _)| k.as_str() != ledger_id)
+                .min_by_key(|(_, c)| (!c.whole, c.asked))
+                .map(|(k, c)| (k.clone(), c.whole, c.updates.len()))
+                .expect("more than one is kept");
+            if !go.1 {
+                tracing::warn!(
+                    "no verdict on {} yet: its reading, {} updates so far, is let go for room (a judge keeps {most} updates of all ledgers together): the next starts again",
+                    short(&go.0),
+                    go.2
+                );
+                let_go().lock().unwrap().insert(go.0.clone(), go.2);
+            }
+            kept.remove(&go.0);
         }
     }
 }
