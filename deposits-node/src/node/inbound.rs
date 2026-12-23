@@ -4313,14 +4313,20 @@ impl Node {
     pub(crate) fn dispute_faults(self: &std::sync::Arc<Self>) {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         self.handler.report_faults_to(tx);
-        for f in self.handler.faults_not_disputed() {
-            tracing::info!(
-                "{}... seq {}: a fault noted before this start and not disputed",
-                &f.ledger_id[..16.min(f.ledger_id.len())],
-                f.update.sequence_number
-            );
-            self.dispute_cosigned_fault(f);
-        }
+        let node = std::sync::Arc::clone(self);
+        tokio::spawn(async move {
+            for (f, skip) in node.faults_to_dispute_at_start().await {
+                let id = &f.ledger_id[..16.min(f.ledger_id.len())];
+                let seq = f.update.sequence_number;
+                match skip {
+                    Some(why) => tracing::info!("{id}... seq {seq}: a fault noted before this start, not disputed now: {why}"),
+                    None => {
+                        tracing::info!("{id}... seq {seq}: a fault noted before this start and not disputed: disputing it");
+                        node.dispute_cosigned_fault(f);
+                    }
+                }
+            }
+        });
         let node = std::sync::Arc::downgrade(self);
         tokio::spawn(async move {
             while let Some(f) = rx.recv().await {
@@ -4328,6 +4334,44 @@ impl Node {
                 node.dispute_cosigned_fault(f);
             }
         });
+    }
+
+    /// The faults noted before this start with no dispute of ours (`faults_not_disputed`), each
+    /// with why it is not disputed now, if it is not. Only one whose dispute could still be ours
+    /// is: a fault on a ledger whose vault we are no member of, whose custody has changed since,
+    /// whose lottery is over, or whose vault is spent on the chain is a dispute somebody else had
+    /// or nobody can have, and a start must not open a pile of them (publishing proofs, arming,
+    /// pledging) for ledgers long gone.
+    pub(crate) async fn faults_to_dispute_at_start(
+        &self,
+    ) -> Vec<(crate::handler::CosignedFault, Option<&'static str>)> {
+        let mut out = Vec::new();
+        for f in self.handler.faults_not_disputed() {
+            let (member, start) = {
+                let ledgers = self.handler.ledgers.lock().unwrap();
+                ledgers.get(&f.ledger_id).map_or((false, 0), |l| {
+                    let l = l.read().unwrap();
+                    let member = l.state.quorum_members.iter().any(|m| m.pubkey == self.node_id);
+                    (member, l.state.custody_start())
+                })
+            };
+            let seq = f.update.sequence_number;
+            let skip = if !member {
+                Some("we are no member of its quorum")
+            } else if start > seq {
+                Some("its custody has changed since")
+            } else if self.lottery_completed(&f.ledger_id) {
+                Some("its lottery is over")
+            } else if self.dispute_vault_spent(&f.ledger_id, seq.saturating_sub(1)).await
+                == Some(true)
+            {
+                Some("its vault is spent")
+            } else {
+                None
+            };
+            out.push((f, skip));
+        }
+        out
     }
 
     /// DEP-06: dispute `f`, a quorum-cosigned update of the operator that fails conformance. The

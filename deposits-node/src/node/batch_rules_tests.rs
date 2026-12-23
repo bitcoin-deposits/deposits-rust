@@ -648,3 +648,53 @@ async fn a_header_fault_is_disputed() {
     m.node.handle_ledger_update(arrived(&last(&late))).await;
     assert!(until(20, || disputed(&m, &c)).await);
 }
+
+/// What a start does with faults noted long ago: a ledger it no longer holds, one whose quorum it is
+/// no member of, one whose vault is spent. None is disputed, and nothing is published or armed for
+/// them; a fault whose dispute can still be ours is (the test above).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stale_faults_noted_before_a_restart_are_left() {
+    let net = TestNet::new(H).await;
+    let (mut m, mut c) = member(&net, 0, 0).await;
+    funded(&mut c, &[&m.kp, &kp(11), &kp(12)]);
+    let stolen = committed_theft(&c);
+    let at = last(&stolen).sequence_number;
+    m.hold(&stolen);
+    m.node.handler.note_non_conforming(&id(&c), at);
+    // a ledger long gone from this node
+    m.node.handler.note_non_conforming(&"ab".repeat(32), 9);
+    // the vault of the disputed ledger, spent on the chain since
+    let (vault, _) = super::vault_watch::current_vault(&stolen.updates).unwrap();
+    net.chain.confirm(bitcoin::Transaction {
+        version: bitcoin::transaction::Version::TWO,
+        lock_time: bitcoin::absolute::LockTime::ZERO,
+        input: vec![bitcoin::TxIn {
+            previous_output: vault,
+            ..Default::default()
+        }],
+        output: vec![bitcoin::TxOut {
+            value: bitcoin::Amount::from_sat(1_000),
+            script_pubkey: bitcoin::ScriptBuf::new(),
+        }],
+    });
+    // and a node that holds the ledger but is no member of its quorum
+    let reader = net.node(13).await;
+    reader.hold(&stolen);
+    reader.node.handler.note_non_conforming(&id(&c), at);
+
+    let found = m.node.faults_to_dispute_at_start().await;
+    let why: Vec<_> = found.iter().map(|(f, w)| (f.ledger_id.clone(), *w)).collect();
+    assert_eq!(why, vec![(id(&c), Some("its vault is spent"))]);
+    let found = reader.node.faults_to_dispute_at_start().await;
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].1, Some("we are no member of its quorum"));
+
+    m.start().await;
+    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    assert!(!disputed(&m, &c));
+    // no proof of it went out either
+    let client = m.node.nostr.fetch_client();
+    let f = nostr_sdk::Filter::new().kind(nostr_sdk::Kind::Custom(9101));
+    let wait = Some(std::time::Duration::from_secs(5));
+    assert_eq!(client.fetch_events(vec![f], wait).await.unwrap().len(), 0);
+}
