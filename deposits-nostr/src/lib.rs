@@ -226,6 +226,23 @@ pub const KIND_RESPONDER_DELEGATION: u16 = 9115;
 
 pub const KIND_LEDGER_ADVERTISE: u16 = 39100;
 
+/// How often a relay that went away is tried again, by every client of the transport.
+pub const RELAY_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The options every relay of the transport is added with: tried again every [`RELAY_RETRY`], for ever.
+///
+/// The library's default tries a relay that went away again ever more rarely: 10 s times half the
+/// failed attempts of the whole process so far (never reset by a success), up to every ten minutes.
+/// A node that had lived through outages left a relay that was back unused for up to ten minutes:
+/// its challenges, cosign requests and answers went by on it. Below 5 s the library takes its own 5.
+///
+/// Not settable here: the library gives every attempt after a relay's first a connect timeout of
+/// 60 s of its own (nostr-relay-pool 0.37, `connect_and_run`), so one stalled handshake keeps the
+/// relay away up to 65 s before the next attempt.
+pub fn relay_options() -> RelayOptions {
+    RelayOptions::new().retry_interval(RELAY_RETRY).adjust_retry_interval(false)
+}
+
 /// Custom Kind for agent service advertisement (HTLC routing, etc.)
 /// Uses NIP-33 parameterized replaceable events (30000-39999).
 /// Tag `d` = agent_pubkey ensures only latest ad per agent is kept.
@@ -1934,7 +1951,7 @@ impl NostrTransport {
             None // single relay: publish to all (same thing)
         };
 
-        let relay_opts = RelayOptions::default();
+        let relay_opts = relay_options();
         let _ = skip_nostr_verify; // reserved for future use
         for relay in &relay_list {
             client
@@ -1998,7 +2015,7 @@ impl NostrTransport {
                 .opts(slow_opts)
                 .build();
             for relay in &slow_relays {
-                sc.add_relay(relay).await.map_err(|e| {
+                sc.pool().add_relay(relay, relay_options()).await.map_err(|e| {
                     Error::Nostr(format!("Failed to add slow relay {}: {}", relay, e))
                 })?;
             }
@@ -2011,11 +2028,8 @@ impl NostrTransport {
         };
 
         let history_client = Client::builder().signer(keys.clone()).build();
-        // Whoever waits for something on a ledger is blind while this is down. The library tries
-        // again ever more rarely, up to every ten minutes.
-        let history_opts = RelayOptions::new()
-            .retry_interval(std::time::Duration::from_secs(5))
-            .adjust_retry_interval(false);
+        // Whoever waits for something on a ledger is blind while this is down.
+        let history_opts = relay_options();
         for relay in relay_list.iter().chain(slow_relays.iter()) {
             history_client
                 .pool()
@@ -3064,7 +3078,8 @@ impl NostrTransport {
     /// Add a relay and connect to it
     pub async fn add_relay(&self, url: &str) -> Result<(), Error> {
         self.client
-            .add_relay(url)
+            .pool()
+            .add_relay(url, relay_options())
             .await
             .map_err(|e| Error::Nostr(format!("Failed to add relay {}: {}", url, e)))?;
         self.client

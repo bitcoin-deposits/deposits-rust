@@ -1575,6 +1575,46 @@ async fn cuttable(relay: &str) -> (String, tokio::sync::watch::Sender<bool>) {
     (url, open)
 }
 
+/// Every relay of the transport is tried again every RELAY_RETRY, for ever: the library's default
+/// tried a relay that went away ever more rarely, up to every ten minutes, by the failed attempts of the
+/// whole process, and a node missed what came by on a relay that was back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_relay_that_was_away_is_tried_again_at_the_fixed_interval() {
+    let net = TestNet::new(100).await;
+    let (url, open) = cuttable(&net.relay).await;
+    let t = crate::nostr::NostrTransport::new(kp(9).secret_key(), vec![url.clone()]).await.unwrap();
+    for client in [t.client(), t.fetch_client()] {
+        for relay in client.relays().await.values() {
+            let opts = format!("{:?}", relay.opts());
+            assert!(opts.contains("retry_interval: 5s") && opts.contains("adjust_retry_interval: false"), "{opts}");
+        }
+    }
+    let relay = t.client().relays().await.into_values().next().unwrap();
+    let wait = |what: &'static str, secs: u64, done: Box<dyn Fn() -> bool + Send>| async move {
+        let began = std::time::Instant::now();
+        while !done() {
+            assert!(began.elapsed().as_secs() < secs, "{what}");
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        began.elapsed()
+    };
+    let r = relay.clone();
+    wait("connected", 30, Box::new(move || r.is_connected())).await;
+    // Refused at once, four times over: the library's default would wait 20 s now, and longer each time.
+    let first = relay.stats().attempts();
+    open.send(false).unwrap();
+    let r = relay.clone();
+    wait("four refusals", 90, Box::new(move || r.stats().attempts() >= first + 4 && !r.is_connected())).await;
+    // Back just after a refusal: connected within one RELAY_RETRY, and the connect.
+    let r = relay.clone();
+    let refused = r.stats().attempts();
+    wait("the next refusal", 30, Box::new(move || r.stats().attempts() > refused && !r.is_connected())).await;
+    open.send(true).unwrap();
+    let r = relay.clone();
+    let took = wait("connected again", 60, Box::new(move || r.is_connected())).await;
+    assert!(took < crate::nostr::RELAY_RETRY + std::time::Duration::from_secs(4), "connected again after {took:?}");
+}
+
 /// Relays that cannot be reached have not answered. (The library gives an empty list, at once,
 /// and it was read as "nothing new": a wallet told its user that a payment which had gone through
 /// was not on the ledger.)
@@ -1607,8 +1647,12 @@ async fn a_relay_that_is_away_is_not_one_with_nothing_new() {
 
     open.send(true).unwrap();
     let began = std::time::Instant::now();
+    // As long as the library may take to connect again: a retry every RELAY_RETRY, and an attempt
+    // after the first may hold a stalled handshake for 60 s of its own (nostr-relay-pool 0.37,
+    // `connect_and_run`). It failed once at 60 s on a host at load 75 (2026-12-22).
+    let ceiling = crate::nostr::RELAY_RETRY.as_secs() + 60 + 25;
     while view.verified().unwrap().state.sequence < next as u64 {
-        assert!(began.elapsed().as_secs() < 60, "never read again");
+        assert!(began.elapsed().as_secs() < ceiling, "never read again");
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         view.refresh(&t).await;
     }
