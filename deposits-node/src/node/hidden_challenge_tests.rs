@@ -58,9 +58,10 @@ impl Hidden {
         let own = with_vault(&net, &signer.kp, "bcrt1qsigners", &quorum, 9000, RES, COL);
         // the ledger that rotates
         let op = kp(1);
+        // the signer seated by its own ledger, on which it records its answers (decision 48)
         let seats: Vec<_> = [signer.kp, kp(31), kp(32)]
             .into_iter()
-            .map(|k| (k, "cd".repeat(32)))
+            .map(|k| (k, if k == signer.kp { hex::encode(own.id) } else { "cd".repeat(32) }))
             .collect();
         let mut spent = with_vault(&net, &op, "bcrt1qrotates", &seats, 9000, RES, COL);
         let governing = spent.updates.last().unwrap().sequence_number;
@@ -541,24 +542,41 @@ async fn confiscated_apart(w: &mut Hidden) -> Vec<u32> {
         assert!(w.refuses(i).is_some(), "judge {i} did not enter");
     }
     let dates: Vec<u32> = (0..3).map(|i| w.own_challenge(i).unwrap().block_height).collect();
-    // all have entered, the arm window has closed; the later two may not sign yet
+    // all have entered; their arms confirm and their arm windows close before H + w + 2t + 1, so
+    // only the gate keeps them from signing before it (decision 48 (c′) point 4)
     let (w72, t) = (72, deposits_core::vault_spend::DATE_TOLERANCE);
     let from = dates[1] + w72 + 2 * t + 1;
+    let rounds = |n: usize| {
+        let w = &*w;
+        async move {
+            for _ in 0..n {
+                w.pass().await;
+                for j in &w.judges {
+                    j.node.initiate_confiscations().await;
+                    j.node.collect_confiscation_signatures().await;
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                if w.vault_spent() {
+                    return true;
+                }
+            }
+            false
+        }
+    };
+    assert!(!rounds(5).await, "signed as it entered");
+    w.mine(1);
+    assert!(!rounds(5).await, "signed as its arms confirmed");
     w.mine(from.saturating_sub(w.net.chain.tip() + 1));
+    let fork = w.judges[1].node.handler.find_our_fork(&id).expect("judge 1 entered");
+    let closes = w.judges[1].node.arm_window_closes_for_us(&id, &w.judges[1].ledger(&fork).history);
+    assert!(closes < w.net.chain.tip(), "the arm window closes at {closes}, after {}", w.net.chain.tip());
     let wait = w.judges[1].node.lapse_sign_wait(&id).await;
     let said = format!("{}{from} ", super::lapse_excuse::SIGNED_FROM);
     assert!(wait.as_deref().is_some_and(|why| why.starts_with(&said)), "{wait:?}");
-    for _ in 0..10 {
-        for j in &w.judges {
-            j.node.initiate_confiscations().await;
-            j.node.collect_confiscation_signatures().await;
-        }
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
-    assert!(!w.vault_spent(), "signed before H + w + 2t + 1 (at {})", w.net.chain.tip());
+    assert!(!rounds(10).await, "signed before H + w + 2t + 1 (at {})", w.net.chain.tip());
     w.mine(1);
     assert_eq!(w.judges[1].node.lapse_sign_wait(&id).await, None);
-    assert!(w.confiscation().await);
+    assert!(rounds(40).await, "not signed at H + w + 2t + 1 ({from})");
     w.mine(1);
     dates
 }

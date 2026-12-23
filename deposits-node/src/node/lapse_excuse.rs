@@ -110,6 +110,49 @@ fn chain_before(pool: &[SignedLedgerUpdate], u: &SignedLedgerUpdate) -> Option<V
     Some(out)
 }
 
+/// Decision 48 (c′): the ledger on which each signer (x-only) of a spend of `spent`'s vault records
+/// its answer: a member's, the ledger the governing `QuorumBegin` seats it by
+/// (`member_ledger_id`); the operator's, the spent ledger itself.
+pub(crate) fn seated_ledgers(
+    history: &[SignedLedgerUpdate],
+    governing: u64,
+    spent: &str,
+) -> std::collections::HashMap<XOnlyPublicKey, String> {
+    let mut out = std::collections::HashMap::new();
+    for u in history.iter().filter(|u| u.sequence_number == governing) {
+        if let Ok(LedgerOperation::QuorumBegin { quorum_members, .. }) = LedgerOperation::tlv_decode(&u.message) {
+            out.insert(u.operator_id.x_only_public_key().0, spent.to_ascii_lowercase());
+            for m in quorum_members.iter().filter(|m| !m.member_ledger_id.is_empty()) {
+                out.insert(m.pubkey.x_only_public_key().0, m.member_ledger_id.to_ascii_lowercase());
+            }
+        }
+    }
+    out
+}
+
+/// Where an answer record `r` may stand, beyond what [`deposits_core::vault_spend::answer_record_date`]
+/// checks: on the ledger the spent ledger seated its signer by (`seated`), and no other: a ledger
+/// opened afterwards, its every update dated back, would let a colluding quorum date an answer at
+/// will; and with no other update of its operator's at its sequence among `pool` (that ledger's
+/// updates as the judge holds them): an equivocation dates nothing, else a quorum whose ledger has moved on could still
+/// write a record beside an update it had published.
+pub(crate) fn on_its_seat(
+    r: &SignedLedgerUpdate,
+    seated: &std::collections::HashMap<XOnlyPublicKey, String>,
+    pool: &[SignedLedgerUpdate],
+) -> Result<(), String> {
+    let by = r.operator_id.x_only_public_key().0;
+    if seated.get(&by).map(|l| l.as_str()) != Some(r.ledger_id_hex().as_str()) {
+        return Err("not on the ledger its signer is seated by".into());
+    }
+    // the operator's own: a disputant's fork of the ledger starts at a sequence of it too
+    let own = |p: &&SignedLedgerUpdate| p.operator_id.x_only_public_key().0 == by;
+    if (pool.iter().filter(own)).any(|p| p.sequence_number == r.sequence_number && p.chain_hash() != r.chain_hash()) {
+        return Err(format!("another update at its sequence {}", r.sequence_number));
+    }
+    Ok(())
+}
+
 /// The spend's history, as the judge holds it, oldest first along one chain from its `LedgerOpen`.
 fn linked(pool: &[SignedLedgerUpdate]) -> Vec<SignedLedgerUpdate> {
     let Some(tip) = pool.iter().max_by_key(|u| u.sequence_number) else {
@@ -172,6 +215,7 @@ impl crate::node::Node {
             .ok()
             .and_then(|b| b.try_into().ok())
             .ok_or("the spent ledger's id")?;
+        let seated = seated_ledgers(&history, s.governing, &s.spent);
         let mut first_of: HashSet<XOnlyPublicKey> = HashSet::new();
         let mut dates = Vec::new();
         for r in records {
@@ -179,7 +223,15 @@ impl crate::node::Node {
             if first_of.contains(&by) {
                 continue;
             }
+            if let Err(e) = on_its_seat(&r, &seated, &[]) {
+                tracing::debug!("an answer record of {} skipped: {e}", &s.spent[..8]);
+                continue;
+            }
             let pool = self.judge_updates(&r.ledger_id_hex()).await;
+            if let Err(e) = on_its_seat(&r, &seated, &pool) {
+                tracing::debug!("an answer record of {} skipped: {e}", &s.spent[..8]);
+                continue;
+            }
             let Some(chain) = chain_before(&pool, &r) else {
                 continue;
             };
@@ -240,8 +292,26 @@ impl crate::node::Node {
             let Some(h) = self.own_challenge_date(accused, ledger, &s).await else {
                 continue;
             };
-            let history = linked(&self.judge_updates(&s.spent).await);
+            let pool = self.judge_updates(&s.spent).await;
+            let history = linked(&pool);
             let w = deposits_core::vault_spend::spend_window(&history, s.governing);
+            // only where a rotation answers it: a confiscation's answer is public state, which no
+            // record dates, and it convicts as it did before decision 48 (an open question)
+            let Some((_, tier)) = self.lapsed_signers(&s, &history) else { continue };
+            let mut answers = pool.clone();
+            answers.extend(self.handler.spend_answers_for(&s.spent));
+            let by_rotation = deposits_core::vault_spend::rotation_answer(
+                &answers, &history, s.governing, &s.anchor, &s.txid, tier,
+            )
+            .is_some();
+            if !by_rotation {
+                tracing::info!(
+                    "{}'s spend {}: no excuse: not answered by a rotation (decision 48 covers rotations)",
+                    &s.spent[..8],
+                    &hex::encode(s.txid)[..16]
+                );
+                continue;
+            }
             let Ok(dates) = self.answer_record_dates(&s).await else {
                 continue;
             };
@@ -322,7 +392,26 @@ impl crate::node::Node {
         answer: &[SignedLedgerUpdate],
     ) -> bool {
         use base64::Engine;
-        let Some(own) = self.own_challenge_ledger() else {
+        // on the ledger the spent ledger seats us by (its operator: the spent ledger itself), as a
+        // judge counts it ([`on_its_seat`]), and one whose quorum is active
+        let me = self.node_id.x_only_public_key().0;
+        let history = self.judge_updates(spent).await;
+        let seats: Vec<String> = (history.iter())
+            .filter(|u| deposits_core::vault_spend::op_is(&u.message, 12))
+            .flat_map(|u| seated_ledgers(&history, u.sequence_number, spent).get(&me).cloned())
+            .collect();
+        let own = {
+            let ledgers = self.handler.ledgers.lock().unwrap();
+            seats.into_iter().rev().find(|id| {
+                ledgers.get(id).is_some_and(|l| {
+                    let l = l.read().unwrap();
+                    l.state.operator_key.x_only_public_key().0 == me
+                        && l.state.quorum_state == deposits_core::QuorumState::Active
+                })
+            })
+        };
+        let Some(own) = own else {
+            tracing::info!("no answer record of {}'s spend: we hold no ledger it seats us by with an active quorum", &spent[..8]);
             return false;
         };
         let Some(spent_id) = hex::decode(spent).ok().and_then(|b| <[u8; 32]>::try_from(b).ok()) else {
@@ -584,9 +673,80 @@ mod record_tests {
         let mut moved = chain.clone();
         moved.push(&a, LedgerOperation::QuorumChallenge { challenged_ledger_id: [9; 32], challenged_txid: [9; 32], challenged_anchor: [9; 32] }, h + w + t + 1, &[&m1, &m2]);
         let mut c = moved.clone();
-        c.push(&a, op, h + w + t, &[&m1, &m2]);
+        c.push(&a, op.clone(), h + w + t, &[&m1, &m2]);
         let late = c.updates.last().unwrap().clone();
         let e = answer_record_date(&late, &moved.updates, &spent, &txid, &anchor, &signers, |_| true).unwrap_err();
         assert!(e.contains("below its predecessor"), "{e}");
+        // nor beside it, at the sequence of the update it published
+        let mut beside = chain.clone();
+        beside.push(&a, op.clone(), h + w + t, &[&m1, &m2]);
+        let sibling = beside.updates.last().unwrap().clone();
+        assert_eq!(sibling.sequence_number, moved.updates.last().unwrap().sequence_number);
+        let seated = std::collections::HashMap::from([(a.x_only_public_key().0, hex::encode(chain.id))]);
+        assert_eq!(super::on_its_seat(&sibling, &seated, &[]), Ok(()));
+        let e = super::on_its_seat(&sibling, &seated, &moved.updates).unwrap_err();
+        assert!(e.contains("another update at its sequence"), "{e}");
+        // a disputant's fork of the ledger at that sequence is no equivocation of the answerer's
+        let mut fork = chain.clone();
+        fork.push(&m3, LedgerOperation::QuorumChallenge { challenged_ledger_id: [8; 32], challenged_txid: [8; 32], challenged_anchor: [8; 32] }, h + w + t + 2, &[]);
+        assert_eq!(super::on_its_seat(&sibling, &seated, &fork.updates), Ok(()));
+        // nor on a ledger opened afterwards, every update of it dated back
+        let fresh = with_vault(&net, &a, "bcrt1qfresh", &seats, 9000, 20_000_000_000, 30_000_000_000);
+        let mut c = fresh.clone();
+        c.push(&a, op.clone(), h + w + t, &[&m1, &m2]);
+        let elsewhere = c.updates.last().unwrap().clone();
+        assert!(answer_record_date(&elsewhere, &fresh.updates, &spent, &txid, &anchor, &signers, |_| true).is_ok());
+        let e = super::on_its_seat(&elsewhere, &seated, &[]).unwrap_err();
+        assert!(e.contains("seated"), "{e}");
+    }
+
+    /// Who must collude: the operator and a strict majority of its seated ledger's quorum, for a record
+    /// dated before that quorum's expiry. It is no establishment operation (DEP-05 §Lifecycle): past
+    /// `quorum_expiry` no threshold cosigns it, so no record dated there counts (the fixture's expiry
+    /// is 9000).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn who_must_collude_is_a_majority_before_its_quorums_expiry() {
+        let net = TestNet::new(1000).await;
+        let (a, m1, m2, m3) = (kp(71), kp(72), kp(73), kp(74));
+        let seats: Vec<_> = [m1, m2, m3].iter().map(|k| (*k, "ef".repeat(32))).collect();
+        let chain = with_vault(&net, &a, "bcrt1qlapsed", &seats, 9000, 20_000_000_000, 30_000_000_000);
+        let op = LedgerOperation::QuorumChallengeAnswer {
+            challenged_ledger_id: [5; 32],
+            challenged_txid: [6; 32],
+            challenged_anchor: [7; 32],
+            challenge_answer: vec![chain.updates[0].tlv_encode()],
+        };
+        let signers = [a.x_only_public_key().0];
+        let dated = |height: u32, cosigners: &[&bitcoin::secp256k1::Keypair]| {
+            let mut c = chain.clone();
+            c.push(&a, op.clone(), height, cosigners);
+            let r = c.updates.last().unwrap().clone();
+            answer_record_date(&r, &chain.updates, &[5; 32], &[6; 32], &[7; 32], &signers, |_| true).is_ok()
+        };
+        assert!(!dated(8999, &[&m1]), "one of three is no majority");
+        assert!(dated(8999, &[&m1, &m2]), "two of three are");
+        for late in [9000, 9720, 13032, 17064] {
+            assert!(!dated(late, &[&m1, &m2, &m3]), "dated {late}, past the quorum's expiry");
+            assert!(!dated(late, &[]), "nor its operator alone at {late}");
+        }
+    }
+
+    /// A record on a ledger with no quorum is its operator's word alone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_answer_record_needs_a_quorum() {
+        let a = kp(61);
+        let bare = super::super::test_net::Chain::open(&a, "bcrt1qbare", 0, 0);
+        let op = LedgerOperation::QuorumChallengeAnswer {
+            challenged_ledger_id: [5; 32],
+            challenged_txid: [6; 32],
+            challenged_anchor: [7; 32],
+            challenge_answer: vec![bare.updates[0].tlv_encode()],
+        };
+        let mut c = bare.clone();
+        c.push(&a, op, 1050, &[]);
+        let r = c.updates.last().unwrap().clone();
+        let e = answer_record_date(&r, &bare.updates, &[5; 32], &[6; 32], &[7; 32], &[a.x_only_public_key().0], |_| true)
+            .unwrap_err();
+        assert!(e.contains("no quorum"), "{e}");
     }
 }

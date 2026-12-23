@@ -816,6 +816,10 @@ pub fn own_cosigned_update(u: &SignedLedgerUpdate, chain: &[SignedLedgerUpdate])
     if state.operator_key.x_only_public_key().0 != by {
         return Err("not the answerer's own ledger".into());
     }
+    // a ledger of its own whose quorum is active (DEP-06): with none, its operator alone signs
+    if state.quorum_members.is_empty() {
+        return Err("no quorum on the answerer's ledger".into());
+    }
     crate::acceptance::cosigned(&state, &op, record)?;
     Ok(op)
 }
