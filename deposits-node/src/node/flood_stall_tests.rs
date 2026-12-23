@@ -117,3 +117,146 @@ async fn a_strangers_flood_stops_no_later_round() {
 async fn a_members_flood_stops_no_later_round() {
     the_next_round(true).await;
 }
+
+/// Every event the relay holds that `keep` says so of.
+fn held_events(s: &Spread, keep: impl Fn(&nostr_sdk::Event) -> bool) -> Vec<nostr_sdk::Event> {
+    let got = std::sync::Mutex::new(Vec::new());
+    super::test_net::lose(&s.net.relay, |e| {
+        if keep(e) {
+            got.lock().unwrap().push(e.clone());
+        }
+        false
+    });
+    got.into_inner().unwrap()
+}
+
+/// Three entered and armed, the arm window closed, and a stranger's flood past what a read of everyone
+/// takes: a dispute is read by its members' keys.
+async fn armed_and_flooded() -> Spread {
+    let s = Spread::new().await;
+    for i in 0..3 {
+        s.dispute(i, s.tip).await;
+    }
+    s.mine(1);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    s.mine(6);
+    s
+}
+
+fn author_of(s: &Spread, i: usize) -> nostr_sdk::PublicKey {
+    nostr_sdk::PublicKey::from_slice(&s.ms[i].kp.x_only_public_key().0.serialize()).unwrap()
+}
+
+/// Member `i`'s dispute updates, as the relay holds them under its own key.
+fn own_dispute_updates(s: &Spread, i: usize) -> Vec<SignedLedgerUpdate> {
+    let k = author_of(s, i);
+    held_events(s, |e| e.pubkey == k)
+        .iter()
+        .filter_map(|e| BASE64.decode(&e.content).ok())
+        .filter_map(|t| SignedLedgerUpdate::decode_authentic(&t).ok())
+        .filter(|u| {
+            deposits_core::vault_spend::op_is(&u.message, 54)
+                || deposits_core::vault_spend::op_is(&u.message, 57)
+        })
+        .collect()
+}
+
+fn arm_of(all: &[SignedLedgerUpdate], s: &Spread, i: usize) -> bool {
+    all.iter().any(|u| {
+        deposits_core::vault_spend::op_is(&u.message, 57) && u.operator_id == s.ms[i].kp.public_key()
+    })
+}
+
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
+use deposits_core::{SignedLedgerUpdate, TlvEncode};
+
+/// arms-attached x flood-stalls (review 2026-12-22), 1: member 1 re-sends member 2's entry and arm
+/// under its own key, and member 2's own events are gone. A reader that falls back to the members by
+/// name takes them under member 1's key, as member 2's: by the key that signed the update.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_arm_resent_under_another_key_is_its_authors() {
+    let s = armed_and_flooded().await;
+    let theirs = own_dispute_updates(&s, 2);
+    assert!(theirs.iter().any(|u| deposits_core::vault_spend::op_is(&u.message, 57)), "member 2 armed");
+    for u in &theirs {
+        s.ms[1].node.nostr.broadcast_update_of_another(u).await.unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let (k1, k2) = (author_of(&s, 1), author_of(&s, 2));
+    assert!(held_events(&s, |e| e.pubkey == k1).len() >= theirs.len(), "re-sent under member 1's key");
+    super::test_net::lose(&s.net.relay, |e| e.pubkey == k2);
+    flood(&s, &who(&s, None), 3_300, 60);
+    // the reader holds member 2's arm itself: forget it, to read it only from the relay
+    let all = s.ms[0].node.fetch_dispute_whole(&s.id).await.expect("read whole");
+    assert!(arm_of(&all, &s, 2), "member 2's arm, read under member 1's key, is member 2's");
+    assert!(arm_of(&all, &s, 1), "and member 1 keeps its own");
+    // the control: without member 1's copies, the reader has no arm of member 2's
+    let resent: std::collections::HashSet<String> = theirs.iter().map(|u| BASE64.encode(u.tlv_encode())).collect();
+    super::test_net::lose(&s.net.relay, |e| e.pubkey == k1 && resent.contains(&e.content));
+    let all = s.ms[0].node.fetch_dispute_whole(&s.id).await.expect("read whole");
+    assert!(!arm_of(&all, &s, 2), "read only from member 1's copies");
+}
+
+/// 2: what a member re-sends counts towards its own read: past MOST_OF_ONE its own arm goes. A member
+/// re-sends each update once ([`Node::publish_named_chains`]): asked again, it sends nothing more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_a_member_resends_counts_against_its_own_read() {
+    let s = armed_and_flooded().await;
+    let theirs = own_dispute_updates(&s, 2);
+    let arm = theirs.iter().filter(|u| deposits_core::vault_spend::op_is(&u.message, 57)).last().unwrap().clone();
+    let named: deposits_core::manifest_scope::NamedArm = (arm.operator_id, arm.sequence_number, None);
+    let k1 = author_of(&s, 1);
+    let before = held_events(&s, |e| e.pubkey == k1).len();
+    for _ in 0..20 {
+        s.ms[1].node.publish_named_chains(&s.id, &theirs, &[named], &[named]).await;
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let sent = held_events(&s, |e| e.pubkey == k1).len() - before;
+    assert!(sent >= 1 && sent <= theirs.len(), "twenty asks, each update once: {sent} of {}", theirs.len());
+    // the same updates, re-sent as often as it takes, dated apart: member 1 is a flooder of its own
+    let one = held_events(&s, |e| e.pubkey == k1).into_iter().last().unwrap();
+    let keys = who(&s, Some(1));
+    let copies: Vec<nostr_sdk::Event> = (0..2_100u64)
+        .map(|i| {
+            EventBuilder::new(one.kind, one.content.clone())
+                .tags(one.tags.clone().to_vec())
+                .custom_created_at(Timestamp::from(one.created_at.as_u64() + 1 + i))
+                .sign_with_keys(&keys)
+                .unwrap()
+        })
+        .collect();
+    give(&s.net.relay, copies);
+    flood(&s, &who(&s, None), 3_300, 60);
+    let all = s.ms[0].node.fetch_dispute_whole(&s.id).await.expect("read whole");
+    assert!(!arm_of(&all, &s, 1), "past MOST_OF_ONE events under its key, member 1's arm counts for nothing");
+    assert!(arm_of(&all, &s, 2), "the arm it re-sent is still its author's");
+}
+
+/// 3: a hostile member re-sends, under its own key, thousands of copies of an honest member's entry
+/// and arm. They count against the hostile member's read alone: the honest one's arm stands.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn copies_of_anothers_arm_push_out_only_the_sender() {
+    let s = armed_and_flooded().await;
+    let theirs = own_dispute_updates(&s, 2);
+    let keys = who(&s, Some(1));
+    let now = Timestamp::now().as_u64();
+    let mut copies = Vec::new();
+    for (j, u) in theirs.iter().enumerate() {
+        let tlv = BASE64.encode(u.tlv_encode());
+        for i in 0..1_200u64 {
+            copies.push(
+                EventBuilder::new(Kind::Custom(9100), tlv.clone())
+                    .tag(Tag::parse(["d", &s.id[..16]]).unwrap())
+                    .tag(Tag::parse(["t", if deposits_core::vault_spend::op_is(&u.message, 57) { "57" } else { "54" }]).unwrap())
+                    .custom_created_at(Timestamp::from(now + 20 + i + 1_200 * j as u64))
+                    .sign_with_keys(&keys)
+                    .unwrap(),
+            );
+        }
+    }
+    give(&s.net.relay, copies);
+    flood(&s, &who(&s, None), 3_300, 60);
+    let all = s.ms[0].node.fetch_dispute_whole(&s.id).await.expect("read whole");
+    assert!(arm_of(&all, &s, 2), "the honest member's arm stands");
+    assert!(!arm_of(&all, &s, 1), "the sender's own counts for nothing");
+}
