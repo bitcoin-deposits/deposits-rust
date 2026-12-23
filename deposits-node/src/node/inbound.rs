@@ -840,6 +840,9 @@ impl Node {
         self: &std::sync::Arc<Self>,
         inbound: crate::nostr::InboundLedgerUpdate,
     ) {
+        // A party's dispute act, kept (it checks whose, and that we are seated there or operate
+        // it): we may be the one that has it when a relay no longer does.
+        self.keep_acts(&inbound.ledger_id, std::slice::from_ref(&inbound.update));
         // Check if we care about this ledger (we're a quorum member)
         if !self.is_quorum_member_of_ledger(&inbound.ledger_id) {
             return; // Not our concern
@@ -2021,6 +2024,7 @@ impl Node {
             pool.extend(acts.map_err(|e| {
                 format!("DisputeDereliction: {}who acted: {e}", deposits_core::fraud::NO_VERDICT)
             })?);
+            self.keep_acts(&original_proof.ledger_id, &pool);
             let provider = DaemonLedgers {
                 answers_through: grounds_at.unwrap_or(u64::MAX),
                 node: self,

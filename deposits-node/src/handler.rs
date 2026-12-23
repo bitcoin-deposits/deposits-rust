@@ -473,6 +473,8 @@ pub struct DepositsHandler {
 
     /// What each relay holds of our own ledgers, held while a pass goes on (`node::heal`).
     pub(crate) relay_checks: tokio::sync::Mutex<crate::node::heal::RelayChecks>,
+    /// Other parties' dispute acts we have read, by ledger and signer (`node::heal`, [`crate::node::heal::ActsHeld`]).
+    pub(crate) acts_held: Mutex<Option<crate::node::heal::ActsHeld>>,
 }
 
 /// The update in a row of a ledger's log.
@@ -729,6 +731,7 @@ impl DepositsHandler {
             since_state_row: Mutex::new(HashMap::new()),
             event_store,
             relay_checks: Default::default(),
+            acts_held: Default::default(),
         };
 
         (handler, outbound_rx)

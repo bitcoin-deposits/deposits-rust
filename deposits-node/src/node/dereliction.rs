@@ -260,6 +260,7 @@ impl crate::Node {
                 Ok(acts) => {
                     let seen: HashSet<[u8; 32]> = updates.iter().map(|u| u.chain_hash()).collect();
                     updates.extend(acts.into_iter().filter(|u| !seen.contains(&u.chain_hash())));
+                    self.keep_acts(&faulted_ledger_id, &updates);
                 }
                 Err(e) => {
                     tracing::warn!("who acted on {}: {}; asking again", faulted_ledger_id, e);

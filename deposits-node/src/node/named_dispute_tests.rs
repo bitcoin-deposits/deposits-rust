@@ -3003,9 +3003,10 @@ async fn a_theft_deep_in_a_long_catch_up_is_found_in_one_pass() {
 /// A dispute under way: the relay loses a member's `DisputeEnter` and arms after confirming them. They
 /// are on the member's fork, which the fill never looked at: nobody sent them again, and the member
 /// stood to be convicted of sitting the dispute out (cl-deposits, run 2026-12-23). Its signer sends
-/// them again under its own name, and a judge's read by name gives the entry again.
+/// them again under its own name; with the signer gone, a member that read them when they came sends
+/// its copy, labelled re-sent, and a judge's read by name gives the entry either way.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_forks_dispute_acts_a_relay_lost_are_sent_again_by_their_signer() {
+async fn a_forks_dispute_acts_a_relay_lost_are_sent_again_by_the_signer_or_a_member() {
     use super::test_net::{held_by, lose};
     let s = Spread::new().await;
     s.dispute(0, s.tip).await;
@@ -3055,17 +3056,42 @@ async fn a_forks_dispute_acts_a_relay_lost_are_sent_again_by_their_signer() {
     wait("its signer never sent its entry again", &|| !acts(&signer, &["54"]).is_empty());
     println!("FORK the signer sent again {} of {before} acts", acts(&signer, &["54", "57"]).len());
     assert_eq!(read().ok(), Some(true), "a judge's read by name gives the entry again");
-    // Lost again, the signer gone. deposits-rust keeps no replica of another member's fork (it reads
-    // forks off the relays when it judges), so no other node has the entry to send: only its signer
-    // can. cl-deposits' members hold the fork and send their copy (gate live-fork-fill).
+    // Lost again, the signer gone. Another member read the entry when it came and kept it
+    // (`keep_acts`: deposits-rust holds no replica of another's fork): it sends its copy, labelled
+    // re-sent, at its turn, and a judge's read gives the entry by the filler's name. As cl-deposits
+    // does from the fork it holds (gate live-fork-fill).
+    let other = s.ms[1].kp.x_only_public_key().0.serialize();
+    let kept = || {
+        let held = s.ms[1].node.handler.acts_held.lock().unwrap();
+        let of_signer = held.as_ref().and_then(|h| h.get(&s.id)).and_then(|l| l.get(&hex::encode(signer)));
+        of_signer.map_or(0, |a| a.len())
+    };
+    wait("another member never kept the entry it read", &|| kept() >= 1);
     lose(&url, |e| e.kind.as_u16() == 9100 && e.pubkey.to_bytes() == signer);
-    assert!(fork_of(&s.ms[1]).is_none() && fork_of(&s.ms[2]).is_none(), "a member holds the fork now: let it fill");
+    assert_eq!(read().ok(), Some(false));
     s.ms[1].node.handler.relay_checks.lock().await.member_wait = Some((1, 1));
-    for _ in 0..3 {
+    for _ in 0..8 {
         s.ms[1].node.fill_relay_gaps().await;
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        if !acts(&other, &["r54"]).is_empty() {
+            break;
+        }
     }
-    assert_eq!(read().ok(), Some(false), "with its signer gone nobody has it to send (open, deposits-rust)");
+    println!("FORK a member kept {} acts, sent {} labelled r54, {} labelled r57", kept(), acts(&other, &["r54"]).len(), acts(&other, &["r57"]).len());
+    assert_eq!(acts(&other, &["r54"]).len(), 1, "with its signer gone a member sends its copy of the entry, labelled re-sent");
+    assert!(acts(&signer, &["54", "57"]).is_empty(), "the signer sent nothing meanwhile");
+    assert_eq!(read().ok(), Some(true), "a judge's read gives the entry by the filler's name");
+    // what is kept is bounded: a stranger's act, another ledger's, and a seventeenth of one signer
+    let secp = bitcoin::secp256k1::Secp256k1::new();
+    let stranger = bitcoin::secp256k1::SecretKey::from_slice(&[7u8; 32]).unwrap().public_key(&secp);
+    let mut strangers = entry.clone();
+    strangers.operator_id = stranger;
+    let before = kept();
+    s.ms[1].node.keep_acts(&s.id, &[strangers, entry.clone()]);
+    assert_eq!(kept(), before, "a key that is no party's, and an act already kept, add nothing");
+    let held = s.ms[1].node.handler.acts_held.lock().unwrap().clone().unwrap();
+    assert_eq!(held.keys().collect::<Vec<_>>(), [&s.id]);
+    assert!(held[&s.id].keys().all(|k| parties.iter().any(|p| hex::encode(p) == *k)), "only parties of the ledger");
 }
 
 /// A chain backend that gives its blocks, empty, and has no answer on an output: a theft goes

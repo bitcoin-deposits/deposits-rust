@@ -338,6 +338,9 @@ pub(crate) async fn check_acts<R: Relay>(
     pass
 }
 
+/// Off in a test: no other party's kept act is sent, as until 2026-12-23 (to compare).
+pub(crate) static FILL_OTHERS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
 pub(crate) fn member_rank(state: &deposits_core::types::LedgerState, us: &bitcoin::secp256k1::PublicKey) -> Option<usize> {
     let key = |k: &bitcoin::secp256k1::PublicKey| k.x_only_public_key().0.serialize();
     let seated = state.quorum_members.iter().chain(&state.next_quorum_members);
@@ -505,7 +508,124 @@ impl Relay for OfOurs<'_> {
     }
 }
 
+/// The most dispute acts kept of one signer on one ledger: its entry and its arms, one for each
+/// re-arm round, of the dispute under way. A signer with more (it signed them itself) has its
+/// newest by sequence kept, at its own loss.
+pub const ACTS_PER_SIGNER: usize = 16;
+
+/// Other parties' dispute acts we have read, of ledgers we are seated in or operate: by ledger id,
+/// then by signer (x-only, hex), each update's encoding in hex. A deposits-rust node holds no
+/// replica of another member's fork, so without these it had nothing to send when a relay lost a
+/// member's entry and that member was gone (run 2026-12-23: "with its signer gone nobody has it to
+/// send", while a cl-deposits member, which holds the fork, sent its copy). Only what authenticates,
+/// is of the ledger and is signed by a party of it gets in ([`Node::keep_acts`]): at most
+/// [`ACTS_PER_SIGNER`] for each party, so neither a stranger nor a member can grow it.
+pub type ActsHeld = BTreeMap<String, BTreeMap<String, Vec<String>>>;
+
+/// `held` with `u` added: the newest [`ACTS_PER_SIGNER`] by sequence, then the lower chain hash.
+/// `false`: nothing changed.
+pub(crate) fn act_kept(held: &mut Vec<String>, u: &SignedLedgerUpdate) -> bool {
+    use deposits_core::tlv::TlvEncode;
+    let enc = hex::encode(u.tlv_encode());
+    if held.contains(&enc) {
+        return false;
+    }
+    // (what is held was authentic when it was taken; what is sent is checked again: `acts_kept`)
+    let decode = |e: &String| <SignedLedgerUpdate as deposits_core::tlv::TlvDecode>::tlv_decode(&hex::decode(e).ok()?).ok();
+    let mut all: Vec<(SignedLedgerUpdate, String)> = held.iter().filter_map(|e| Some((decode(e)?, e.clone()))).collect();
+    all.push((u.clone(), enc.clone()));
+    all.sort_by(|a, b| (b.0.sequence_number, a.0.chain_hash()).cmp(&(a.0.sequence_number, b.0.chain_hash())));
+    all.truncate(ACTS_PER_SIGNER);
+    let now: Vec<String> = all.into_iter().map(|(_, e)| e).collect();
+    let changed = now.contains(&enc);
+    *held = now;
+    changed
+}
+
 impl Node {
+    /// Keep the dispute acts among `read` (updates read of `ledger_id`, off a relay or as they came)
+    /// that other parties of the ledger signed: [`ActsHeld`]. Nothing of a ledger we are neither
+    /// seated in nor operate, nothing that does not authenticate or is another ledger's, nothing
+    /// signed by a key the ledger has not seated or been operated by, nothing of a dispute the
+    /// ledger has left behind.
+    pub(crate) fn keep_acts(&self, ledger_id: &str, read: &[SignedLedgerUpdate]) {
+        let Some(base) = ledger_id.get(..64) else { return };
+        let acts = |u: &&SignedLedgerUpdate| {
+            u.operator_id != self.node_id && u.message.get(2).is_some_and(|op| crate::nostr::DISPUTE_ACTS.contains(op))
+        };
+        if !read.iter().any(|u| acts(&u)) {
+            return;
+        }
+        let (mut parties, custody_start) = {
+            let ledgers = self.handler.ledgers.lock().unwrap();
+            let Some(l) = ledgers.get(base) else { return };
+            let l = l.read().unwrap();
+            if l.operator_key() != self.node_id && member_rank(&l.state, &self.node_id).is_none() {
+                return;
+            }
+            (seated_parties(&l.state), l.state.custody_start())
+        };
+        parties.extend(self.parties_held(base));
+        let file = self.handler.data_dir.join("dispute_acts.json");
+        let mut held = self.handler.acts_held.lock().unwrap();
+        let held = held.get_or_insert_with(|| (std::fs::read(&file).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default());
+        let mut changed = false;
+        for u in read.iter().filter(acts) {
+            let signer = u.operator_id.x_only_public_key().0.serialize();
+            let ours = parties.contains(&signer) && crate::nostr::update_is_of(u, base);
+            if !ours || (custody_start != 0 && u.sequence_number <= custody_start) || u.verify_authentic().is_err() {
+                continue;
+            }
+            let of_signer = held.entry(base.to_string()).or_default().entry(hex::encode(signer)).or_default();
+            changed |= act_kept(of_signer, u);
+        }
+        if changed {
+            let kept = serde_json::to_vec(&*held).map_err(std::io::Error::from);
+            let part = file.with_extension("json.part");
+            let kept = kept.and_then(|k| std::fs::write(&part, k));
+            if let Err(e) = kept.and_then(|_| std::fs::rename(&part, &file)) {
+                tracing::warn!("the dispute acts read of others were not noted down: {e}");
+            }
+        }
+    }
+
+    /// What [`Self::keep_acts`] kept of ledgers we are still seated in or operate, of the dispute
+    /// under way: (state key, our turn's wait, the parties a judge reads, the acts of one signer).
+    fn acts_kept(&self, wait: u64, step: u64) -> Vec<(String, u64, Vec<[u8; 32]>, Vec<SignedLedgerUpdate>)> {
+        if !FILL_OTHERS.load(std::sync::atomic::Ordering::Relaxed) {
+            return Vec::new();
+        }
+        let file = self.handler.data_dir.join("dispute_acts.json");
+        let mut held = self.handler.acts_held.lock().unwrap();
+        let held = held.get_or_insert_with(|| (std::fs::read(&file).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default());
+        let ledgers = self.handler.ledgers.lock().unwrap();
+        let mut out = Vec::new();
+        for (id, signers) in held.iter() {
+            let Some(l) = ledgers.get(id) else { continue };
+            let l = l.read().unwrap();
+            let seated = seated_parties(&l.state);
+            let wait = if l.operator_key() == self.node_id {
+                wait + step * seated.len().saturating_sub(1) as u64 // after every member
+            } else if let Some(rank) = member_rank(&l.state, &self.node_id) {
+                wait + step * rank as u64
+            } else {
+                continue;
+            };
+            let start = l.state.custody_start();
+            for (signer, encs) in signers {
+                let decode = |e: &String| SignedLedgerUpdate::decode_authentic(&hex::decode(e).ok()?).ok();
+                let mut acts: Vec<SignedLedgerUpdate> = encs.iter().filter_map(decode).collect();
+                acts.retain(|u| start == 0 || u.sequence_number > start);
+                acts.sort_by_key(|u| (u.sequence_number, u.chain_hash()));
+                acts.dedup_by_key(|u| u.sequence_number);
+                if !acts.is_empty() {
+                    out.push((format!("{id}:acts:{}", &signer[..16.min(signer.len())]), wait, seated.clone(), acts));
+                }
+            }
+        }
+        out
+    }
+
     /// Check every relay for every ledger we operate or are seated in (the module comment). One pass
     /// at a time.
     pub(crate) async fn fill_relay_gaps(self: &Arc<Self>) {
@@ -581,7 +701,7 @@ impl Node {
             checks.logs.remove(&id);
         }
         // The dispute forks we hold: our own, and those of ledgers we are seated in or operate.
-        let forks: Vec<(String, u64, Vec<[u8; 32]>, Vec<SignedLedgerUpdate>)> = {
+        let mut forks: Vec<(String, u64, Vec<[u8; 32]>, Vec<SignedLedgerUpdate>)> = {
             let ledgers = self.handler.ledgers.lock().unwrap();
             let forks = ledgers.iter().filter_map(|(key, fork)| {
                 let last_valid = crate::node::fork_publish::fork_key_last_valid_seq(key)?;
@@ -596,7 +716,7 @@ impl Node {
                 let wait = if by == self.node_id {
                     0
                 } else if base.operator_key() == self.node_id {
-                    wait + step * seated.len() as u64
+                    wait + step * seated.len().saturating_sub(1) as u64 // after every member
                 } else {
                     wait + step * member_rank(&base.state, &self.node_id)? as u64
                 };
@@ -604,6 +724,8 @@ impl Node {
             });
             forks.collect()
         };
+        // and what we have read of the other parties' forks, which we hold no replica of
+        forks.extend(self.acts_kept(wait, step));
         for (key, wait, parties, acts) in forks {
             for url in self.nostr.update_relays().await {
                 let now = deposits_core::time_utils::now_unix_timestamp();
@@ -899,6 +1021,26 @@ mod gap_tests {
         f.by_name_cut.set(true);
         let pass = check_acts(&f, &acts, DAY, 0, &mut known).await;
         assert!(pass.cut && pass.sent.is_empty() && known.owed.is_empty() && known.acts == 0);
+    }
+
+    /// What is kept of one signer is its newest [`ACTS_PER_SIGNER`], however many it signs.
+    #[test]
+    fn of_one_signer_sixteen_acts_are_kept_and_no_more() {
+        let us = chain(40, 0);
+        let mut held = Vec::new();
+        for u in &us[..30] {
+            assert!(act_kept(&mut held, u));
+        }
+        assert_eq!(held.len(), ACTS_PER_SIGNER);
+        assert!(!act_kept(&mut held, &us[29]), "one already kept");
+        assert!(!act_kept(&mut held, &us[3]), "older than the sixteen kept: not taken");
+        assert!(act_kept(&mut held, &us[35]));
+        let seqs: Vec<u64> = (held.iter())
+            .map(|e| <SignedLedgerUpdate as deposits_core::tlv::TlvDecode>::tlv_decode(&hex::decode(e).unwrap()).unwrap().sequence_number)
+            .collect();
+        assert_eq!(seqs.len(), ACTS_PER_SIGNER);
+        assert_eq!((seqs.iter().max(), seqs.iter().min()), (Some(&35), Some(&15)), "{seqs:?}");
+        assert!(!act_kept(&mut held, &us[14]) && held.len() == ACTS_PER_SIGNER);
     }
 
     async fn pass(f: &Fake, us: &[SignedLedgerUpdate], now: u64, known: &mut Checked) -> Pass {
