@@ -3105,9 +3105,23 @@ async fn theft_the_scan_misses(how: &str) {
     s.net.chain.forget(tx.compute_txid());
     let w = s.net.node(77).await;
     let theft = resigned_as(&s, &tx, |t| t.output.truncate(1));
-    if how == "esplora" {
+    if how == "esplora" || how == "wrong" {
         // a backend that scans no block: it names each vault's spender
         s.net.chain.no_scans.store(true, std::sync::atomic::Ordering::Relaxed);
+        if how == "wrong" {
+            // review 2026-12-22: it names, once, a confirmed transaction that does not spend the vault
+            let out = || bitcoin::TxOut { value: bitcoin::Amount::from_sat(5_000), script_pubkey: bitcoin::ScriptBuf::new() };
+            let tx = |input: Vec<bitcoin::TxIn>| bitcoin::Transaction {
+                version: bitcoin::transaction::Version::TWO,
+                lock_time: bitcoin::absolute::LockTime::ZERO,
+                input,
+                output: vec![out()],
+            };
+            let coin = s.net.chain.confirm(tx(Vec::new()));
+            let wrong = tx(vec![bitcoin::TxIn { previous_output: bitcoin::OutPoint::new(coin, 0), ..Default::default() }]);
+            s.net.chain.confirm(wrong.clone());
+            *s.net.chain.wrong_spender.lock().unwrap() = Some((s.vault, wrong));
+        }
         w.hold(&s.chain);
         *w.node.vault_scanned.lock().unwrap() = Some(s.net.chain.tip() - 4);
         s.net.mine(2, &[&w]);
@@ -3170,6 +3184,44 @@ async fn a_theft_the_backend_answered_empty_once_is_found() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_theft_is_found_by_a_member_whose_backend_scans_no_block() {
     theft_the_scan_misses("esplora").await;
+}
+
+/// Review 2026-12-22: one cursor served both, and every vault newly learned of lowered it, so an
+/// upgraded node read years of blocks back before it judged a theft at the tip. The read-back goes
+/// beside the live watch, on its own budget: a theft at the tip is judged within a pass or two.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_upgraded_node_judges_a_theft_at_the_tip_while_it_reads_back() {
+    let s = Spread::new().await;
+    for i in 0..3 {
+        s.dispute(i, s.tip).await;
+    }
+    s.mine(1);
+    let (tx, _) = s.confiscate(0).await;
+    s.net.chain.forget(tx.compute_txid());
+    let theft = resigned_as(&s, &tx, |t| t.output.truncate(1));
+    let w = s.net.node(79).await;
+    // an old ledger, its QuorumBegin 600 blocks down, on a node from before the vault was known; a
+    // theft at the tip
+    s.net.mine(600, &[&w]);
+    w.hold(&s.chain);
+    s.net.chain.confirm(theft.clone());
+    s.net.mine(4, &[&w]);
+    *w.node.vault_scan_budget.lock().unwrap() = std::time::Duration::ZERO; // one chunk a pass, each
+    *w.node.vault_scanned.lock().unwrap() = Some(s.net.chain.tip() - 8);
+    let key = super::vault_watch::vault_spend_key(&s.id, &theft);
+    for _ in 0..2 {
+        w.node.drive_vault_watch().await;
+    }
+    assert!(w.node.owed_vault_spends.lock().unwrap().contains_key(&key), "the theft at the tip is owed");
+    let back = w.node.vault_scan_marks.lock().unwrap().readback;
+    assert!(back.is_some_and(|(n, l)| l - n > 400), "and the read-back from its QuorumBegin goes on: {back:?}");
+}
+
+/// The backend names a spender that does not spend the vault: it is no spend of it, and the vault is
+/// asked for again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_theft_is_found_when_the_backend_named_a_wrong_spender_once() {
+    theft_the_scan_misses("wrong").await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
