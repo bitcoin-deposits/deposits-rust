@@ -58,15 +58,10 @@ impl HubTransport {
         let keys = Keys::new(secret);
 
         let client = Client::new(keys.clone());
-        // Tried again every 5 s for ever, as deposits-nostr's relay_options: the library's default tries
-        // a relay that went away ever more rarely, up to every ten minutes.
-        let opts = nostr_sdk::RelayOptions::new()
-            .retry_interval(std::time::Duration::from_secs(5))
-            .adjust_retry_interval(false);
         for r in relays {
             client
                 .pool()
-                .add_relay(r, opts.clone())
+                .add_relay(r, deposits_nostr::relay_options())
                 .await
                 .map_err(|e| NostrError::Sdk(format!("add relay {}: {}", r, e)))?;
         }

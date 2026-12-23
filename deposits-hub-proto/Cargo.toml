@@ -9,6 +9,8 @@ license = "MIT OR Apache-2.0"
 # Wire-only crate — keep deps minimal so both deposits-signer (no TUI)
 # and deposits-hub (full TUI) can pull it in without pain.
 nostr-sdk = { version = "0.37", features = ["nip44", "nip59"] }
+# relay_options: every relay tried again at a fixed interval
+deposits-nostr = { path = "../deposits-nostr", default-features = false }
 rustls = { version = "0.23", features = ["ring"] }
 tokio = { version = "1", features = ["rt", "macros", "sync", "time", "net"] }
 

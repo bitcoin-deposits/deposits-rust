@@ -279,7 +279,7 @@ async fn publish_agent_advertisement(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let client = Client::builder().signer(keys.clone()).build();
     client
-        .add_relay(ledgers_relay)
+        .pool().add_relay(ledgers_relay, deposits_nostr::relay_options())
         .await
         .map_err(|e| format!("Failed to add relay: {}", e))?;
     client.connect_with_timeout(Duration::from_secs(10)).await;
