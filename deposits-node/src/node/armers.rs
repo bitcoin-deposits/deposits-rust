@@ -1147,9 +1147,7 @@ pub fn grounds_class(
     }
     match fork_point_operator {
         Some(op)
-            if b.proof
-                .accused
-                .eq_ignore_ascii_case(&hex::encode(op.serialize())) =>
+            if deposits_core::fraud::accused_is(&b.proof.accused, &op) =>
         {
             GroundsClass::Verify(Box::new(b), last_valid_sequence)
         }

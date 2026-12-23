@@ -3186,7 +3186,8 @@ pub(crate) fn self_dispute_refusal(
     accused_hex: &str,
     current_operator: Option<&bitcoin::secp256k1::PublicKey>,
 ) -> Option<&'static str> {
-    if hex::decode(accused_hex).is_ok_and(|a| a[..] == our_key.serialize()[..]) {
+    // by x (DEP-06 "The accused is a party, not 33 bytes")
+    if deposits_core::fraud::accused_is(accused_hex, our_key) {
         return Some("the proof accuses us");
     }
     if current_operator == Some(our_key) {
@@ -3206,7 +3207,7 @@ pub(crate) fn fraud_proof_accuses_current_operator(
     current_operator: Option<&bitcoin::secp256k1::PublicKey>,
 ) -> bool {
     current_operator
-        .is_some_and(|op| hex::decode(accused_hex).is_ok_and(|a| a[..] == op.serialize()[..]))
+        .is_some_and(|op| deposits_core::fraud::accused_is(accused_hex, op))
 }
 
 /// Whether `update` belongs to ledger `ledger_id`, whose `history` we hold,
@@ -3605,6 +3606,16 @@ mod fraud_proof_base_tests {
             &accuses(cld1),
             Some(&cld1)
         ));
+        // The accused is a party, not 33 bytes (DEP-06): named with the other parity byte it is
+        // the operator all the same, and "the proof accuses us" all the same.
+        let other = |k: bitcoin::secp256k1::PublicKey| {
+            let mut b = k.serialize();
+            b[0] ^= 1;
+            hex::encode(b)
+        };
+        assert!(fraud_proof_accuses_current_operator(&other(cld3), Some(&cld3)));
+        assert!(!fraud_proof_accuses_current_operator(&other(cld1), Some(&cld3)));
+        assert_eq!(super::self_dispute_refusal(&cld1, &other(cld1), Some(&cld3)), Some("the proof accuses us"));
         // Nothing to judge against, or garbage: not acted on.
         assert!(!fraud_proof_accuses_current_operator(&accuses(cld1), None));
         assert!(!fraud_proof_accuses_current_operator("zz", Some(&cld1)));

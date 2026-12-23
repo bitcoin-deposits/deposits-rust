@@ -2083,12 +2083,26 @@ impl Node {
                     }
                 }
             }
+            let mut faults: Vec<[u8; 32]> = proofs
+                .iter()
+                .filter_map(|j| serde_json::from_slice::<deposits_core::fraud::FraudProof>(j).ok())
+                .map(|p| p.same_fault())
+                .collect();
             for j in self
                 .fetch_uncredited_payment_proofs(&ledger_id_hex, &operator_history)
                 .await
             {
-                let key = serde_json::from_slice::<deposits_core::fraud::FraudProof>(&j)
-                    .ok()
+                // One record per fault (DEP-06 "The accused is a party, not 33 bytes"): the same
+                // proof in another form (its accused with the other parity byte, an update it
+                // carries as a parity copy) is the proof already recorded.
+                let parsed = serde_json::from_slice::<deposits_core::fraud::FraudProof>(&j).ok();
+                if let Some(f) = parsed.as_ref().map(|p| p.same_fault()) {
+                    if faults.contains(&f) {
+                        continue;
+                    }
+                    faults.push(f);
+                }
+                let key = parsed
                     .and_then(|p| match p.evidence {
                         deposits_core::fraud::FraudEvidence::UncreditedOnchain {
                             txid,
@@ -3921,11 +3935,11 @@ impl Node {
         let custodian = self
             .get_ledger(ledger_id)
             .filter(|l| l.state.custody_fork_sequence.is_some())
-            .map(|l| hex::encode(l.state.operator_key.serialize()));
+            .map(|l| l.state.operator_key);
         candidates.retain(|(_, b)| {
             custodian
                 .as_ref()
-                .is_none_or(|c| b.proof.accused.eq_ignore_ascii_case(c))
+                .is_none_or(|c| deposits_core::fraud::accused_is(&b.proof.accused, c))
         });
         for (_ts, broadcast) in &candidates {
             match self.verify_fraud_broadcast_locally(broadcast).await {

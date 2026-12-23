@@ -9,13 +9,19 @@ use deposits_core::custody::Custody;
 use deposits_core::{SignedLedgerUpdate as U, TlvDecode};
 
 /// What Rust answers from the set: the builder's operator (`Custody::operator_before`, cl's
-/// chain-operator-at) with the change script made of it, and the judge's vault script
-/// (`vault_spend::vault_script`, `LedgerProvider::vault_script`).
-fn answers(updates: Vec<U>, gov: u64) -> (Option<(String, String)>, Option<String>) {
+/// chain-operator-at) with the change script made of it, the custodian after all of it
+/// (`Custody::operator`, by x), and the judge's vault script (`vault_spend::vault_script`,
+/// `LedgerProvider::vault_script`).
+fn answers(updates: Vec<U>, gov: u64) -> (Option<(String, String, String)>, Option<String>) {
     let ups = one_per_update(updates);
-    let operator = Custody::of(&ups).map(|c| c.operator_before(gov)).map(|k| {
+    let operator = Custody::of(&ups).map(|c| {
+        let k = c.operator_before(gov);
         let change = bitcoin::ScriptBuf::new_p2wpkh(&bitcoin::CompressedPublicKey(k).wpubkey_hash());
-        (hex::encode(k.serialize()), hex::encode(change.as_bytes()))
+        (
+            hex::encode(k.serialize()),
+            hex::encode(change.as_bytes()),
+            hex::encode(c.operator().x_only_public_key().0.serialize()),
+        )
     });
     let vault = ups
         .iter()
@@ -25,21 +31,10 @@ fn answers(updates: Vec<U>, gov: u64) -> (Option<(String, String)>, Option<Strin
     (operator, vault)
 }
 
-/// The cases whose operator Rust's `Custody` does not answer from the vector's set. The vector's
-/// updates are signed but chain to made-up hashes, and `Custody` moves custody only for an acquire
-/// whose dispute it can judge (its fork off the chain, its vault, its completion): cl's
-/// chain-operator-at takes the latest `DisputeAcquire` below the sequence as it stands. Rust has no
-/// function that does; for these the vector's operator and change script are NOT checked here, and
-/// the form is checked on a ledger Rust judges in deposits-node
-/// (`an_unseated_odd_keyed_winner_takes_custody_in_a_whole_read`). The second also has no
-/// `LedgerOpen`, without which `Custody` reads nothing.
-const UNANSWERED: [&str; 5] = [
-    "an odd-keyed winner the ledger seats nowhere, read whole: the key its acquire names",
-    "the same, a part of the ledger without its LedgerOpen",
-    "the same, read whole, the winner's updates held only as their copies",
-    "an even-keyed winner the ledger seats nowhere",
-    "a winner seated in one form that names itself in the other: the one its acquire names",
-];
+/// Rust has no reader of custody for a part of a ledger: without the `LedgerOpen` `Custody::of`
+/// reads nothing. For that case only the vault's script is checked (the vector's custodian_x is
+/// "" there too).
+const NO_READER: &str = "the same, a part of the ledger without its LedgerOpen";
 
 #[test]
 fn acquirer_form_vector() {
@@ -47,7 +42,7 @@ fn acquirer_form_vector() {
         serde_json::from_str(include_str!("vectors/acquirer_form.json")).unwrap();
     let cases = v["cases"].as_array().unwrap();
     assert_eq!(cases.len(), 7);
-    let (mut wrong, mut answered) = (Vec::new(), 0);
+    let mut wrong = Vec::new();
     for c in cases {
         let name = c["name"].as_str().unwrap();
         let s = |k: &str| c[k].as_str().unwrap().to_string();
@@ -67,19 +62,15 @@ fn acquirer_form_vector() {
             if vault != Some(s("vault_script")) {
                 wrong.push(format!("{name} ({how}): vault script {vault:?}"));
             }
-            if UNANSWERED.contains(&name) {
-                // (should Rust come to answer one, it must be the vector's answer)
-                if operator.as_ref().is_some_and(|(k, _)| *k == s("operator")) {
-                    wrong.push(format!("{name} ({how}): answered now, take it off UNANSWERED"));
-                }
+            if name == NO_READER {
+                assert_eq!((operator, s("custodian_x")), (None, String::new()), "{name}");
                 continue;
             }
-            answered += 1;
-            if operator != Some((s("operator"), s("change_script"))) {
-                wrong.push(format!("{name} ({how}): operator and change {operator:?}"));
+            let want = Some((s("operator"), s("change_script"), s("custodian_x")));
+            if operator != want {
+                wrong.push(format!("{name} ({how}):\n   got  {operator:?}\n   want {want:?}"));
             }
         }
     }
-    assert_eq!(answered, 4);
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
