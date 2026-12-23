@@ -176,7 +176,9 @@ pub(super) fn arms_unreached(updates: &[SignedLedgerUpdate]) -> Vec<&SignedLedge
         for _ in 0..=updates.len() {
             match by.get(&at.previous_hash) {
                 Some(p) if p.operator_id == u.operator_id => {
-                    if custody.dispute_enter(p).is_some() {
+                    // any entry of its author's: an arm of an earlier dispute reaches that one's
+                    // (regtest 2fea4c6b: an arm at 217 on an entry at 216, before a later acquire)
+                    if op_is(&p.message, DISPUTE_ENTER) {
                         return true;
                     }
                     at = p;

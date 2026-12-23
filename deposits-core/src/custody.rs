@@ -439,13 +439,18 @@ fn fork_to_acquire<'a>(
         }
     }
     let (enter, lvs) = mine.iter().find_map(|u| Some((*u, enter_lvs(u)?)))?;
-    let mut fork: Vec<&SignedLedgerUpdate> = mine
+    // The entry first, then what its author signed above it: another update of its at the entry's
+    // sequence is another branch's, and which came first in `updates` decides nothing (regtest
+    // 0f8ead80, as cl-deposits reads it).
+    let mut above: Vec<&SignedLedgerUpdate> = mine
         .iter()
         .copied()
-        .filter(|u| u.sequence_number >= enter.sequence_number)
+        .filter(|u| u.sequence_number > enter.sequence_number)
         .chain(std::iter::once(a))
         .collect();
-    fork.sort_by_key(|u| u.sequence_number);
+    above.sort_by_key(|u| u.sequence_number);
+    let mut fork = vec![enter];
+    fork.extend(above);
     Some((fork, lvs))
 }
 

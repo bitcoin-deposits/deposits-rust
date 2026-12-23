@@ -771,7 +771,7 @@ fn fork_branches_vector() {
 /// gaps are stated by hand.
 #[test]
 fn acquire_branches_vector() {
-    use super::judge_read::fork_gaps;
+    use super::judge_read::{arms_unreached, fork_gaps};
     use deposits_core::{SignedLedgerUpdate, TlvDecode};
     let v: serde_json::Value = serde_json::from_str(include_str!("../../tests/vectors/acquire_branches.json")).unwrap();
     let updates: Vec<SignedLedgerUpdate> = (v["updates"].as_array().unwrap().iter())
@@ -784,6 +784,8 @@ fn acquire_branches_vector() {
         let mut gaps: Vec<[u64; 2]> = (fork_gaps(&have).iter()).map(|(s, _)| [s[0], s[s.len() - 1]]).collect();
         gaps.sort_unstable();
         assert_eq!(serde_json::json!(gaps), c["gaps"], "{}", c["name"]);
+        let unreached: Vec<u64> = arms_unreached(&have).iter().map(|u| u.sequence_number).collect();
+        assert_eq!(serde_json::json!(unreached), c["unreached"], "{}: the arms that reach no entry", c["name"]);
     }
 }
 
