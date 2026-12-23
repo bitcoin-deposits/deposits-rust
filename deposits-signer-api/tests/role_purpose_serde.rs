@@ -31,23 +31,24 @@ fn operator_update_round_trip() {
 
 #[test]
 fn cosign_update_round_trip() {
-    let ctx = SignContext::cosign_update([0xcd; 32], 7, [0xef; 32], [0xab; 32]);
+    let ctx = SignContext::cosign_update([0xcd; 32], 7, [0xef; 32], vec![0xab; 140]);
     let bytes = serde_json::to_vec(&ctx).unwrap();
     let decoded: SignContext = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(ctx, decoded);
 }
 
 #[test]
-fn a_cosign_request_from_before_the_restage_digest_reads_as_unknown() {
-    // a daemon from before decision 57 sends no restage_digest: all zero, so the signer refuses a
+fn a_cosign_request_from_before_the_cosign_data_reads_as_none() {
+    // a daemon from before decision 57 sends no cosign_data: empty, so the signer refuses a
     // second signature at the sequence as it always did
-    let ctx = SignContext::cosign_update([0xcd; 32], 7, [0xef; 32], [0xab; 32]);
+    let ctx = SignContext::cosign_update([0xcd; 32], 7, [0xef; 32], vec![0xab; 140]);
     let mut v = serde_json::to_value(&ctx).unwrap();
     let role = v.get_mut("role").unwrap();
     let inner = role.as_object_mut().unwrap().values_mut().next().unwrap();
-    inner.as_object_mut().unwrap().remove("restage_digest").unwrap();
+    assert_eq!(inner["cosign_data"], serde_json::Value::String("ab".repeat(140)), "hex on the wire");
+    inner.as_object_mut().unwrap().remove("cosign_data").unwrap();
     let decoded: SignContext = serde_json::from_value(v).unwrap();
-    assert_eq!(decoded, SignContext::cosign_update([0xcd; 32], 7, [0xef; 32], [0; 32]));
+    assert_eq!(decoded, SignContext::cosign_update([0xcd; 32], 7, [0xef; 32], vec![]));
 }
 
 #[test]

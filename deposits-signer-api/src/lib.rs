@@ -63,16 +63,18 @@ pub enum SigRole {
     ///
     /// Anti-equivocation policy: refuse `seq < last_cosign_seq[op_ledger_id]`, and refuse
     /// `seq == last_cosign_seq` unless it is a re-stage of the draft cosigned there: the same
-    /// `restage_digest`, the same update but for its block height and hash (decision 57). Later:
+    /// [`restage_digest`], the same update but for its block height and hash (decision 57). The
+    /// signer computes that digest itself, from `cosign_data`, and signs only the cosign digest of
+    /// that `cosign_data` ([`cosign_digest_for_data`]): it takes no claim of the daemon's. Later:
     /// refuse a `member_ledger_hash` that's older than our last commitment.
     CosignUpdate {
         operator_ledger_id: [u8; 32],
         seq: u64,
         member_ledger_hash: [u8; 32],
-        /// [`restage_digest`] of the cosign_data. All zero (a request from before it): unknown,
-        /// and a second signature at the sequence is refused as before.
-        #[serde(default)]
-        restage_digest: [u8; 32],
+        /// The DEP-02 `cosign_data` being cosigned. Empty (a request from before it): no re-stage
+        /// can be recognised, and a second signature at the sequence is refused as before.
+        #[serde(default, with = "hex_bytes")]
+        cosign_data: Vec<u8>,
     },
 }
 
@@ -200,14 +202,14 @@ impl SignContext {
         operator_ledger_id: [u8; 32],
         seq: u64,
         member_ledger_hash: [u8; 32],
-        restage_digest: [u8; 32],
+        cosign_data: Vec<u8>,
     ) -> Self {
         Self {
             role: SigRole::CosignUpdate {
                 operator_ledger_id,
                 seq,
                 member_ledger_hash,
-                restage_digest,
+                cosign_data,
             },
             purpose: SigPurpose::Bip340Untagged,
             key: KeyPath::Operator,
@@ -399,15 +401,45 @@ impl Bip340Sig {
 /// What a re-stage keeps of a cosign draft (decision 57): SHA-256 over its DEP-02 `cosign_data`
 /// without `block_height` and `block_hash` (sequence, ledger id, previous hash, message). A
 /// re-stage re-dates an unsigned draft, so its digest is the draft's; any other update at that
-/// sequence differs. All zero when `cosign_data` is shorter than its header.
-pub fn restage_digest(cosign_data: &[u8]) -> [u8; 32] {
+/// sequence differs. `None` when `cosign_data` is shorter than its header.
+pub fn restage_digest(cosign_data: &[u8]) -> Option<[u8; 32]> {
     use bitcoin::hashes::{sha256, Hash};
     // sequence 8, ledger id 32 | block height 4, block hash 32 | previous hash 32, length 4, message
-    if cosign_data.len() < 8 + 32 + 4 + 32 + 32 + 4 {
-        return [0; 32];
+    if cosign_data.len() < COSIGN_DATA_HEADER {
+        return None;
     }
     let mut kept = Vec::with_capacity(cosign_data.len() - 36);
     kept.extend_from_slice(&cosign_data[..40]);
     kept.extend_from_slice(&cosign_data[76..]);
-    sha256::Hash::hash(&kept).to_byte_array()
+    Some(sha256::Hash::hash(&kept).to_byte_array())
+}
+
+/// DEP-02 `cosign_data`'s header: sequence, ledger id, block height, block hash, previous hash,
+/// message length.
+pub const COSIGN_DATA_HEADER: usize = 8 + 32 + 4 + 32 + 32 + 4;
+
+/// The digest a cosigner signs over `cosign_data` (DEP-02 §Cosign tag):
+/// `tagged_hash("deposits/cosign/v2", cosign_data || member_ledger_hash)`. The same as
+/// deposits-protocol's `SignedLedgerUpdate::cosign_digest_for_data`, here so that the signer can
+/// check what it is asked to sign without the protocol crate.
+pub fn cosign_digest_for_data(cosign_data: &[u8], member_ledger_hash: &[u8; 32]) -> [u8; 32] {
+    use bitcoin::hashes::{sha256, Hash, HashEngine};
+    let tag = sha256::Hash::hash(b"deposits/cosign/v2");
+    let mut e = sha256::HashEngine::default();
+    e.input(tag.as_byte_array());
+    e.input(tag.as_byte_array());
+    e.input(cosign_data);
+    e.input(member_ledger_hash);
+    sha256::Hash::from_engine(e).to_byte_array()
+}
+
+/// `Vec<u8>` as a lowercase hex string on the wire.
+mod hex_bytes {
+    pub fn serialize<S: serde::Serializer>(b: &[u8], s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&hex::encode(b))
+    }
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+        let h: String = serde::Deserialize::deserialize(d)?;
+        hex::decode(h).map_err(serde::de::Error::custom)
+    }
 }

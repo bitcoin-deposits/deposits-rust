@@ -174,3 +174,16 @@ async fn every_member_disputing_a_re_stage_equivocation_keeps_its_vote() {
     assert!(accused.contains(&kp(OP).x_only_public_key().0));
     assert_eq!(voters.as_ref().map(|(v, t)| (v.len(), *t)), Some((3, 2)), "every member votes");
 }
+
+/// deposits-signer checks the digest it signs against its own copy of DEP-02's cosign digest and
+/// header length: they are the protocol's.
+#[test]
+fn the_signers_cosign_digest_is_the_protocols() {
+    let data: Vec<u8> = (0..200u8).collect();
+    let mlh = [0x3c; 32];
+    assert_eq!(
+        deposits_signer_api::cosign_digest_for_data(&data, &mlh),
+        deposits_core::types::SignedLedgerUpdate::cosign_digest_for_data(&data, &mlh)
+    );
+    assert_eq!(deposits_signer_api::COSIGN_DATA_HEADER, deposits_core::types::CosignData::HEADER_LEN);
+}
