@@ -3274,3 +3274,55 @@ async fn a_proposer_asks_again_when_its_voters_said_they_sign() {
         "confiscated within a minute, at the close the voters named"
     );
 }
+
+/// A copy of any update with its operator key's parity byte flipped verifies (the signature is over
+/// the x-only key) and anyone makes one from public data. In cl-deposits one such copy on the relay
+/// made a judge convict an honest confiscation's signer (review 2026-12-22, found by a peer agent).
+/// Here: the verdict and a lapsed challenge, each with one copy more on the relay; the copies dated
+/// after the originals (so a newest-first relay gives them first) and before them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_parity_copy_on_the_relay_convicts_no_signer() {
+    for dated in [None, Some(1u64)] {
+        parity_copies_dated(dated).await;
+    }
+}
+
+async fn parity_copies_dated(dated: Option<u64>) {
+    let s = Spread::new().await;
+    for i in 0..3 {
+        s.dispute(i, s.tip).await;
+    }
+    s.mine(1);
+    let (tx, h) = s.confiscate(0).await;
+    let judge = s.net.node(77).await;
+    assert_eq!(judged(&s, &judge, &tx, h).await.0, true, "excused, with nothing added");
+    let ups = judge.node.fetch_settled_updates(&s.id).await;
+    let flip = |k: &bitcoin::secp256k1::PublicKey| {
+        let mut b = k.serialize();
+        b[0] ^= 1;
+        bitcoin::secp256k1::PublicKey::from_slice(&b).unwrap()
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut found = Vec::new();
+    for (n, u) in ups.iter().enumerate() {
+        let kind = deposits_core::TlvDecode::tlv_decode(&u.message)
+            .map(|o: LedgerOperation| format!("{o:?}").split([' ', '{', '(']).next().unwrap().to_string())
+            .unwrap_or_default();
+        if !seen.insert((kind.clone(), u.operator_id)) {
+            continue;
+        }
+        let mut c = u.clone();
+        c.operator_id = flip(&u.operator_id);
+        assert!(c.verify_authentic().is_ok(), "a parity copy verifies");
+        s.ms[0].node.nostr.broadcast_ledger_update_at(&c, dated).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let j = s.net.node(90 + n as u8).await;
+        let excused = settled(&s, &j, &tx, h).await;
+        let convicted = convicts(&s, &j, &tx, h, &s.ms[0]).await;
+        eprintln!("PARITY dated {dated:?} seq {} {kind} by {}: verdict {excused:?}, a signer convicted {convicted}", u.sequence_number, &u.operator_id.to_string()[..8]);
+        if convicted || excused != Some(true) {
+            found.push(format!("seq {} {kind}: {excused:?} {convicted}", u.sequence_number));
+        }
+    }
+    assert!(found.is_empty(), "copies that changed the verdict: {found:?}");
+}
