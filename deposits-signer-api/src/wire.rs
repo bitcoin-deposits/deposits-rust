@@ -265,7 +265,12 @@ pub enum SignResult {
         preimage: [u8; 32],
     },
     /// Result of [`SignOp::OperatorMark`]: the highest sequence signed as that ledger's operator.
-    OperatorMark { seq: Option<u64> },
+    /// `digest` (hex): what was signed at it, from a signer whose record keeps it.
+    OperatorMark {
+        seq: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        digest: Option<String>,
+    },
     /// Result of `WalletAccountXpub`. The serialized xpub (Base58Check
     /// encoded). Daemon parses with `bitcoin::bip32::Xpub::from_str`.
     WalletAccountXpub { xpub_str: String },

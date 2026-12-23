@@ -68,6 +68,12 @@ pub(crate) struct SeqState {
     /// equals it, no signature stands behind the mark. Absent in records that never began one.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     begun: HashMap<String, u64>,
+    /// `ledger_id (hex) → the digest (hex) signed at its operator mark`. Optional: a record
+    /// written before it existed holds sequences only, and reads as such. With it, the identical
+    /// update may be signed again at the mark (a retry after a crash between signing and
+    /// publishing); any other there is refused.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    operator_digest: HashMap<String, String>,
 }
 
 pub struct SeqPolicy {
@@ -104,6 +110,17 @@ impl SeqPolicy {
     /// attestations, etc.) are not bound to a sequence so the policy has
     /// nothing to enforce.
     pub fn check_and_record(&self, role: &SigRole) -> Result<(), PolicyError> {
+        self.check_and_record_digest(role, None)
+    }
+
+    /// [`Self::check_and_record`] of the signature over `digest`: as operator, the digest is
+    /// kept with the mark, and the same digest at the mark again is let through (the same
+    /// update, signed again), with nothing written.
+    pub fn check_and_record_digest(
+        &self,
+        role: &SigRole,
+        digest: Option<&[u8; 32]>,
+    ) -> Result<(), PolicyError> {
         let mut guard = self.state.lock().expect("policy mutex poisoned");
 
         match role {
@@ -111,6 +128,13 @@ impl SeqPolicy {
             SigRole::OperatorUpdate { ledger_id, seq } => {
                 let key = hex::encode(ledger_id);
                 if let Some(&prev) = guard.operator.get(&key) {
+                    let again = *seq == prev
+                        && digest.is_some_and(|d| {
+                            guard.operator_digest.get(&key) == Some(&hex::encode(d))
+                        });
+                    if again {
+                        return Ok(());
+                    }
                     if *seq <= prev {
                         return Err(PolicyError::SeqRegression {
                             role: "operator",
@@ -120,6 +144,10 @@ impl SeqPolicy {
                         });
                     }
                 }
+                match digest {
+                    Some(d) => guard.operator_digest.insert(key.clone(), hex::encode(d)),
+                    None => guard.operator_digest.remove(&key),
+                };
                 guard.operator.insert(key, *seq);
                 self.persist_unlocked(&guard)
             }
@@ -161,6 +189,13 @@ impl SeqPolicy {
     /// Whether the record's file is there.
     pub fn on_disk(&self) -> bool {
         self.path.exists()
+    }
+
+    /// The digest signed at the operator mark of `ledger_id`, where the record holds it.
+    pub fn operator_mark_digest(&self, ledger_id: &[u8; 32]) -> Option<[u8; 32]> {
+        let guard = self.state.lock().expect("policy mutex poisoned");
+        let d = hex::decode(guard.operator_digest.get(&hex::encode(ledger_id))?).ok()?;
+        d.try_into().ok()
     }
 
     /// Whether the operator mark of `ledger_id` is only where [`Self::begin_operator`] put it:

@@ -380,7 +380,7 @@ impl Signer for RemoteSigner {
     fn operator_mark(&self, ledger_id: &[u8; 32]) -> Result<Option<u64>, SignerError> {
         let ctx = SignContext::no_ledger(SigPurpose::Bip340Untagged);
         match self.rpc(&ctx, SignOp::OperatorMark { ledger_id: *ledger_id }) {
-            Ok(SignResult::OperatorMark { seq }) => Ok(seq),
+            Ok(SignResult::OperatorMark { seq, .. }) => Ok(seq),
             Ok(SignResult::Error { kind, message }) => Err(map_sign_result_to_error(kind, message)),
             Ok(other) => Err(SignerError::Transport(format!(
                 "OperatorMark returned unexpected variant: {:?}",
@@ -397,6 +397,16 @@ impl Signer for RemoteSigner {
                 }
             }
             Err(e) => Err(e),
+        }
+    }
+
+    fn operator_mark_digest(&self, ledger_id: &[u8; 32]) -> Result<Option<[u8; 32]>, SignerError> {
+        let ctx = SignContext::no_ledger(SigPurpose::Bip340Untagged);
+        match self.rpc(&ctx, SignOp::OperatorMark { ledger_id: *ledger_id })? {
+            SignResult::OperatorMark { digest, .. } => Ok(digest
+                .and_then(|d| hex::decode(d).ok())
+                .and_then(|d| d.try_into().ok())),
+            _ => Ok(None),
         }
     }
 

@@ -271,8 +271,8 @@ fn handle_request(signer: &dyn Signer, policy: &SeqPolicy, req: SignRequest) -> 
     // Anti-equivocation gate. Only BIP-340 ops with a ledger-bound role
     // run through the policy; ECDSA sighashes and ECDH have no SeqContext,
     // PubkeyQuery is read-only.
-    if matches!(&req.op, SignOp::Bip340 { .. }) {
-        if let Err(e) = policy.check_and_record(&req.ctx.role) {
+    if let SignOp::Bip340 { digest } = &req.op {
+        if let Err(e) = policy.check_and_record_digest(&req.ctx.role, Some(digest)) {
             tracing::warn!("{}", refusal_log(&e));
             return SignResponse {
                 id: req.id,
@@ -309,6 +309,7 @@ fn handle_request(signer: &dyn Signer, policy: &SeqPolicy, req: SignRequest) -> 
         },
         SignOp::OperatorMark { ledger_id } => SignResult::OperatorMark {
             seq: policy.operator_mark(&ledger_id),
+            digest: policy.operator_mark_digest(&ledger_id).map(hex::encode),
         },
         SignOp::IssueNostrSecret => match signer.issue_nostr_secret() {
             Ok(sk) => SignResult::IssuedSecret { sk },

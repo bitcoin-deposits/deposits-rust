@@ -300,6 +300,13 @@ pub trait Signer: Send + Sync {
         ))
     }
 
+    /// The digest signed at [`Self::operator_mark`], from a signer whose record keeps it: the one
+    /// update that may be signed again at the mark.
+    fn operator_mark_digest(&self, ledger_id: &[u8; 32]) -> Result<Option<[u8; 32]>, SignerError> {
+        let _ = ledger_id;
+        Ok(None)
+    }
+
     /// [`Self::bip340_sign`] for an update of a dispute fork: the daemon signs it in the operator
     /// role of another's ledger, at sequences of its own fork, and a record of the ledgers it
     /// operates kept in the daemon does not count it. A signer that makes no such difference

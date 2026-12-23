@@ -4274,15 +4274,37 @@ impl DepositsHandler {
                     &ledger_id[..16.min(ledger_id.len())]
                 );
             }
+            // what was signed at the mark, where the record keeps it
+            let marked = self.signer.operator_mark_digest(&l.ledger_id()).ok().flatten();
             if let Ok(Some(n)) = mark {
-                if tip < n {
+                // One behind a mark that keeps its digest: the signature may never have left
+                // (a crash between signing and publishing). We draft again, and the signer
+                // signs at the mark the update it signed there and no other.
+                let retry = tip + 1 == n && marked.is_some() && !fetched.is_empty();
+                if tip < n && !retry {
                     return Some(format!(
                         "this data dir (seq {tip}) is behind its signed mark (seq {n}): not signing"
                     ));
                 }
+                if retry {
+                    tracing::warn!(
+                        "our ledger {}: this data dir (seq {tip}) is one behind its signed mark (seq {n}); only the update signed there will be signed again",
+                        &ledger_id[..16.min(ledger_id.len())]
+                    );
+                }
             }
             if fetched.is_empty() {
                 return match mark {
+                    Ok(Some(n))
+                        if n == tip
+                            && marked.is_some_and(|d| {
+                                l.history.last().is_some_and(|u| u.operator_digest() != d)
+                            }) =>
+                    {
+                        Some(format!(
+                            "its relays gave nothing of it (unreachable, or they do not hold it), and its signed mark (seq {n}) is of another update than this data dir's tip: not signing"
+                        ))
+                    }
                     Ok(Some(n)) if n == tip => {
                         tracing::warn!(
                             "the relays hold nothing of our ledger {}; the signed mark is our tip (seq {n}): signing, and sending the ledger to the relays again",

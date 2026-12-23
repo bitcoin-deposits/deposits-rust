@@ -122,7 +122,7 @@ impl Signer for MarkedSigner {
             }
             let policy = self.policy.as_ref().expect("readable: refusal() was None");
             use deposits_signer::policy::PolicyError;
-            match policy.check_and_record(&ctx.role) {
+            match policy.check_and_record_digest(&ctx.role, Some(digest)) {
                 Ok(()) => {}
                 Err(e @ PolicyError::SeqRegression { .. }) => {
                     return Err(SignerError::PolicyRefused(e.to_string()))
@@ -154,6 +154,10 @@ impl Signer for MarkedSigner {
             Ok(p) => Ok(p.operator_mark(ledger_id)),
             Err(why) => Err(SignerError::PolicyRefused(why.clone())),
         }
+    }
+
+    fn operator_mark_digest(&self, ledger_id: &[u8; 32]) -> Result<Option<[u8; 32]>, SignerError> {
+        Ok(self.policy.as_ref().ok().and_then(|p| p.operator_mark_digest(ledger_id)))
     }
 
     fn ecdsa_sign_sighash(

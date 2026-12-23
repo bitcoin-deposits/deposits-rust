@@ -559,7 +559,7 @@ async fn a_read_cut_short_is_caught_by_the_signers_mark_and_by_nothing_else() {
         eprintln!("A READ CUT SHORT, kept {kept:?}: {said:?}; signed twice {twice:?}");
         super::test_net::stall(&net.relay, None, false);
         if signer {
-            assert!(!said.0 && said.1.contains("is behind its signed mark (seq 3)"), "{said:?}");
+            assert!(!said.0 && said.1.contains("requested seq=3, last signed=3"), "{said:?}");
             assert!(twice.is_empty(), "{twice:?}");
         } else {
             assert!(said.0, "{said:?}");
@@ -613,9 +613,11 @@ async fn kept_marks_refuse_what_an_older_backup_would_sign_again() {
     let _ = op2.node.catch_up_owned_ledger(&id).await;
     let said = remove(&net, &op2, &id, 4, 10).await;
     eprintln!("KEPT MARKS, an older backup: {said:?}");
-    assert!(!said.0 && said.1.contains("this data dir (seq 2) is behind its signed mark (seq 3)"), "{said:?}");
+    // one behind a mark that keeps its digest: it may draft, and only the update signed at the
+    // mark would be signed again; this is another
+    assert!(!said.0 && said.1.contains("requested seq=3, last signed=3"), "{said:?}");
     assert!(signed_twice(&id, &full, &op2.ledger(&id).history).is_empty());
-    // and were the gate not there, the signature itself is refused
+    // the signature itself, asked for directly
     let ctx = deposits_signer_api::SignContext::operator_update(hex::decode(&id).unwrap().try_into().unwrap(), 3);
     let e = op2.node.handler.signer.bip340_sign(&ctx, &[7; 32]).unwrap_err();
     assert!(e.to_string().contains("requested seq=3, last signed=3"), "{e}");
@@ -698,4 +700,43 @@ async fn a_mark_that_cannot_be_written_poisons_the_process() {
     eprintln!("MARKS WRITABLE AGAIN, the same process: {again:?}");
     assert!(!again.0 && again.1.contains("until this process is restarted"), "{again:?}");
     assert_eq!(op.ledger(&id).history, before);
+}
+
+/// A crash between signing and publishing: the signer has recorded sequence 3, and the update is
+/// neither on disk nor on a relay. Restarted, the node drafts sequence 3 again from the same
+/// request. The mark holds the digest it signed: the identical update is signed again (a retry,
+/// the same update), any other is refused. With a sequence alone the operator was stuck:
+/// "requested seq=3, last signed=3".
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_update_signed_at_the_mark_may_be_signed_again_and_no_other() {
+    use deposits_signer_api::SignContext;
+    for kept in [Kept::Signer, Kept::Marks] {
+        let (net, op, id, full) = alone(kept == Kept::Signer).await;
+        let lid: [u8; 32] = hex::decode(&id).unwrap().try_into().unwrap();
+        super::test_net::lose(&net.relay, is_the_third);
+        let (_net2, mut op2) = from_backup(&net, op, &id, &full, 1, kept).await;
+        op2.start_unread().await;
+        let _ = op2.node.catch_up_owned_ledger(&id).await;
+        assert_eq!(op2.ledger(&id).state.sequence, 2);
+        // the signer, asked directly: another digest at the mark, then the one it signed
+        let signer = op2.node.handler.signer.clone();
+        let other = signer.bip340_sign(&SignContext::operator_update(lid, 3), &[7; 32]);
+        let same = signer.bip340_sign(&SignContext::operator_update(lid, 3), &full[3].operator_digest());
+        eprintln!(
+            "AT THE MARK, kept {kept:?}: another digest {:?}; the same digest {:?}",
+            other.as_ref().map(|_| "signed").map_err(|e| e.to_string()),
+            same.as_ref().map(|_| "signed").map_err(|e| e.to_string())
+        );
+        assert!(other.is_err(), "another update at the mark");
+        // the node: another request first, then the one it was serving when it died
+        let no = remove(&net, &op2, &id, 4, 10).await;
+        let yes = remove(&net, &op2, &id, 3, 10).await;
+        eprintln!("AT THE MARK, kept {kept:?}: the node asked for another update {no:?}; for the same {yes:?}");
+        assert!(!no.0, "{no:?}");
+        assert!(same.is_ok(), "the identical update: {:?}", same.err().map(|e| e.to_string()));
+        assert!(yes.0, "{yes:?}");
+        let now = op2.ledger(&id).history;
+        assert_eq!(now[3].content_hash, full[3].content_hash, "the same update");
+        assert!(signed_twice(&id, &full, &now).is_empty());
+    }
 }
