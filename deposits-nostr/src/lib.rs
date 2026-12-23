@@ -315,7 +315,7 @@ pub fn ledger_req_filters(
 /// `#x`: the txid of the spend a Challenge Answer (Kind 9112) answers, as its content writes it.
 pub const TAG_SPEND: SingleLetterTag = SingleLetterTag::lowercase(Alphabet::X);
 /// `DisputeEnter` and `DisputeArmed`, by their `#t`.
-pub(crate) const DISPUTE_ACTS: [u8; 2] = [54, 57];
+pub const DISPUTE_ACTS: [u8; 2] = [54, 57];
 
 /// DEP-03 §"When builder and voter hold different arms": the `#t` of an update published under a
 /// key that is not its signer's (another member's arm, re-sent so that a judge finds it) is its
@@ -2909,9 +2909,10 @@ impl NostrTransport {
         Ok(carried.collect())
     }
 
-    /// Whether one relay gives `update` to the read a judge makes of who acted: by its signer's name
-    /// with its own label, or by one of `parties`' names (x-only) labelled re-sent, each read not
-    /// full ([`ANSWERS_PER_MEMBER`]). A copy under a key heaped with junk is held there and read by
+    /// Whether one relay gives `update` to a read by name: by its signer's name with its own label,
+    /// or by one of `parties`' names (x-only) labelled re-sent, each read not full
+    /// ([`ANSWERS_PER_MEMBER`]); a dispute act as a judge of who acted asks, anything else at its
+    /// sequence. A copy under a key heaped with junk is held there and read by
     /// nobody (review 2026-12-23: a hostile first filler fills, then heaps its own key over the
     /// fill). `Err`: a read did not finish, and none gave it.
     pub async fn update_read_by_name(
@@ -2930,17 +2931,25 @@ impl NostrTransport {
             .unwrap_or_default();
         let enc = update.tlv_encode();
         let signer = update.operator_id.x_only_public_key().0.serialize();
+        // A dispute act as a judge reads it: by name and label, whatever its sequence. Anything else
+        // as a reader asks for a sequence it lacks: at its own. (Asked without the sequence, the 65th
+        // update of one kind on was never "read", and each member in turn sent the ledger again: run
+        // 2026-12-23, `the_members_send_nothing_of_a_ledger_the_relay_holds_whole`.)
+        let act = update.message.get(2).is_some_and(|op| DISPUTE_ACTS.contains(op));
         let mut cut = false;
         let mut askings = vec![(signer, op.clone())];
         askings.extend(parties.iter().map(|p| (*p, format!("{RESENT}{op}"))));
         for (who, label) in askings {
             let Ok(key) = nostr_sdk::PublicKey::from_slice(&who) else { continue };
-            let filter = Filter::new()
+            let mut filter = Filter::new()
                 .kind(Kind::Custom(KIND_LEDGER_UPDATE))
                 .author(key)
                 .custom_tag(TAG_LEDGER_ID, [ledger_tag(&ledger_id)])
                 .custom_tag(TAG_OP_TYPE, [label])
                 .limit(ANSWERS_PER_MEMBER);
+            if !act {
+                filter = filter.custom_tag(TAG_SEQUENCE, [update.sequence_number.to_string()]);
+            }
             match relay
                 .fetch_events(vec![filter], std::time::Duration::from_secs(15), nostr_sdk::FilterOptions::ExitOnEOSE)
                 .await
@@ -5893,6 +5902,13 @@ impl NostrTransport {
                 continue;
             }
             seen_fillers.push(*f);
+            // Its copies hold others' acts, never its own (the label follows the signer): asked of
+            // nobody but itself, what it heaps under its own key would hold the verdict on itself
+            // off, and that is at its own loss (ruling 2026-12-22; run 2026-12-23,
+            // member_fill_read.json).
+            if members.iter().all(|m| m == f) {
+                continue;
+            }
             let key = nostr_sdk::PublicKey::from_slice(f).map_err(|e| Error::Nostr(e.to_string()))?;
             let filled = filter.clone().custom_tag(TAG_OP_TYPE, resent.clone()).author(key);
             let got = read_whole(&self.history_client, &filled, ANSWERS_PER_MEMBER, ANSWER_BYTES_PER_MEMBER).await?;

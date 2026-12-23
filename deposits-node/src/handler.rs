@@ -2319,6 +2319,18 @@ impl DepositsHandler {
         rows
     }
 
+    /// The `DisputeEnter`s and `DisputeArmed`s of the chain of our replica of `ledger_id`, its newest
+    /// `most`, oldest first: what a judge reads by name, and a member asks its relays for again.
+    pub(crate) fn dispute_acts_held(&self, ledger_id: &str, most: usize) -> Vec<SignedLedgerUpdate> {
+        let mut rows = self.custody_rows_held(ledger_id);
+        if let Some(custody) = deposits_core::custody::Custody::of(&rows) {
+            rows.retain(|u| custody.on_chain(u));
+        }
+        rows.retain(|u| matches!(u.message.get(2), Some(54 | 57)) && u.verify_authentic().is_ok());
+        let from = rows.len().saturating_sub(most);
+        rows.split_off(from)
+    }
+
     /// `history` (in memory, capped) with, before it, what decides whose the ledger is and which
     /// vault it has: the `LedgerOpen`, every `QuorumBegin` and every dispute's rows of its own
     /// chain. For a check that reads nothing else. [`Self::complete_history`] parses the whole log

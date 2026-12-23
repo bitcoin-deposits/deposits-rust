@@ -50,6 +50,14 @@ const OWED_MOST: usize = 500;
 const AGAIN: (u64, u64) = (600, 6 * 3600);
 /// How often the first window is asked for again.
 const FIRST_AGAIN: u64 = 3600;
+/// How often a member asks again whether a judge reads the ledger's dispute acts by name. A copy
+/// heaped over after every filler had found it there was looked at by nobody again: its verdict
+/// waited for good. With this, one is found unread at most `ACTS_AGAIN` and a pass (300 s) after the
+/// heap, and the first honest member sends its own [`MEMBER_WAIT`] + [`MEMBER_STEP`] x its rank
+/// and a pass later: 6,000 s + 600 s x rank in all. Of the chain's newest [`ACTS_MOST`] acts.
+pub(crate) const ACTS_AGAIN: u64 = 3600;
+/// The dispute acts of a chain asked for again: its newest so many.
+pub(crate) const ACTS_MOST: usize = 64;
 /// How long a member leaves what a relay lacks to the operator: two of its passes and its first
 /// sending again ([`AGAIN`]), with time to spare.
 pub(crate) const MEMBER_WAIT: u64 = 1800;
@@ -69,6 +77,9 @@ pub(crate) struct Checked {
     owed: BTreeMap<u64, (u32, u64)>,
     /// When the first window was last asked for.
     first: u64,
+    /// When the chain's dispute acts were last asked for by name (a member's pass).
+    #[serde(default)]
+    acts: u64,
 }
 
 /// What a relay said it holds at some sequences.
@@ -89,6 +100,11 @@ pub(crate) trait Relay {
     /// heaped with junk is read by nobody). `None`: it did not finish. The operator's pass: yes.
     async fn read_by_name(&self, _update: &SignedLedgerUpdate) -> Option<bool> {
         Some(true)
+    }
+    /// The dispute acts of the ledger's chain, its newest [`ACTS_MOST`] (a member's pass; the
+    /// operator's: none). `None`: not to be had now.
+    fn acts(&self) -> Option<Vec<SignedLedgerUpdate>> {
+        Some(Vec::new())
     }
 }
 
@@ -183,6 +199,20 @@ pub(crate) async fn check<R: Relay>(
                 known.first = now;
                 if lacks.iter().any(|u| !known.owed.contains_key(&u.sequence_number)) {
                     (known.next, known.last) = (0, String::new());
+                }
+            }
+        }
+    }
+    // A member: the dispute acts found there before, still read by name? ([`ACTS_AGAIN`])
+    if wait > 0 && !pass.cut && known.next > 0 && now >= known.acts + ACTS_AGAIN {
+        let Some(mut acts) = relay.acts() else { return pass };
+        acts.retain(|u| u.sequence_number < known.next && !known.owed.contains_key(&u.sequence_number));
+        match missing(relay, id, &acts).await {
+            None => pass.cut = true,
+            Some(lacks) => {
+                known.acts = now;
+                for u in lacks {
+                    known.owed.insert(u.sequence_number, (0, now + wait));
                 }
             }
         }
@@ -372,6 +402,8 @@ struct OfOurs<'a> {
     member: bool,
     /// The ledger's seated keys and operator (x-only): whose copies a judge reads by name.
     parties: Vec<[u8; 32]>,
+    /// The chain's newest dispute acts (a member's pass).
+    acts: Vec<SignedLedgerUpdate>,
 }
 
 impl Relay for OfOurs<'_> {
@@ -401,6 +433,10 @@ impl Relay for OfOurs<'_> {
             return Some(true);
         }
         self.nostr.update_read_by_name(&self.url, update, &self.parties).await.ok()
+    }
+
+    fn acts(&self) -> Option<Vec<SignedLedgerUpdate>> {
+        Some(self.acts.clone())
     }
 }
 
@@ -443,7 +479,13 @@ impl Node {
                 let mut state = of_ledger.get(&url).cloned().unwrap_or_default();
                 let before = state.clone();
                 let parties = if wait > 0 { seated_parties(&ledger.read().unwrap().state) } else { Vec::new() };
-                let relay = OfOurs { nostr: &self.nostr, url: url.clone(), member: wait > 0, parties };
+                let acts = if wait > 0 && now >= state.acts + ACTS_AGAIN {
+                    let (handler, id) = (Arc::clone(&self.handler), id.clone());
+                    tokio::task::spawn_blocking(move || handler.dispute_acts_held(&id, ACTS_MOST)).await.unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                let relay = OfOurs { nostr: &self.nostr, url: url.clone(), member: wait > 0, parties, acts };
                 let mut chain = |from, to| self.chain_range(&mut checks.logs, &id, from, to);
                 let pass = check(&relay, &id, &mut chain, through, now, wait, &mut state).await;
                 let short = &id[..16];
@@ -578,6 +620,10 @@ mod gap_tests {
         refuses: Cell<bool>,
         /// Says it took an update, and did not keep it.
         loses: Cell<bool>,
+        /// The chain's dispute acts, as a member's pass has them.
+        acts: RefCell<Vec<SignedLedgerUpdate>>,
+        /// Sequences whose copies there no judge's read by name gives, unless we sent ours.
+        heaped: RefCell<HashSet<u64>>,
     }
 
     impl Fake {
@@ -620,11 +666,61 @@ mod gap_tests {
             }
             Ok(())
         }
+        async fn read_by_name(&self, u: &SignedLedgerUpdate) -> Option<bool> {
+            let ours = self.events.borrow().iter().any(|e| e.0 == u.sequence_number && e.2);
+            Some(ours || !self.heaped.borrow().contains(&u.sequence_number))
+        }
+        fn acts(&self) -> Option<Vec<SignedLedgerUpdate>> {
+            Some(self.acts.borrow().clone())
+        }
+    }
+
+    /// A heap made over a dispute act's copy after every filler found it there: a member asks for
+    /// the chain's acts by name again every [`ACTS_AGAIN`], and sends its own after its wait. (They
+    /// were asked for once, with their window, and a later heap left the act unread for good.)
+    #[tokio::test]
+    async fn a_heap_made_after_every_filler_has_settled_is_noticed() {
+        const WAIT: u64 = MEMBER_WAIT + 2 * MEMBER_STEP;
+        let us = chain(700, 0);
+        let (f, mut known) = (Fake::with(&us), Checked::default());
+        *f.acts.borrow_mut() = vec![us[650].clone()];
+        assert_eq!(member_pass(&f, &us, DAY, WAIT, &mut known).await, Pass::default());
+        assert_eq!((known.next, known.owed.len()), (700, 0), "settled: all of it is there, and read");
+        assert_eq!(member_pass(&f, &us, DAY + 300, WAIT, &mut known).await, Pass::default());
+        // the heap, just after the acts were asked for again
+        f.heaped.borrow_mut().insert(650);
+        let mut sent_at = None;
+        for now in (DAY + 600..DAY + 4 * 3600).step_by(300) {
+            if member_pass(&f, &us, now, WAIT, &mut known).await.sent == [650] {
+                sent_at = Some(now - DAY - 300);
+                break;
+            }
+        }
+        let sent_at = sent_at.expect("the act heaped over is never sent again");
+        assert!(sent_at <= ACTS_AGAIN + 300 + WAIT + 300, "{sent_at}");
+        assert!(sent_at >= ACTS_AGAIN + WAIT, "not before the member's turn: {sent_at}");
+        assert_eq!(f.copies(), 1, "one copy");
+        // read again, it is owed no longer, and nothing more goes out
+        for now in (DAY + 4 * 3600..DAY + 12 * 3600).step_by(300) {
+            assert_eq!(member_pass(&f, &us, now, WAIT, &mut known).await.sent, [] as [u64; 0]);
+        }
+        assert!(known.owed.is_empty());
+        // the operator's pass asks for none of this
+        let (f, mut known) = (Fake::with(&us), Checked::default());
+        *f.acts.borrow_mut() = vec![us[650].clone()];
+        pass(&f, &us, DAY, &mut known).await;
+        f.heaped.borrow_mut().insert(650);
+        assert_eq!(pass(&f, &us, DAY + 2 * ACTS_AGAIN, &mut known).await, Pass::default());
     }
 
     async fn pass(f: &Fake, us: &[SignedLedgerUpdate], now: u64, known: &mut Checked) -> Pass {
         let mut of = |from: u64, to: u64| us.get(from as usize..=to as usize).map(<[_]>::to_vec);
         check(f, "l", &mut of, us.len() as u64 - 1, now, 0, known).await
+    }
+
+    async fn member_pass(f: &Fake, us: &[SignedLedgerUpdate], now: u64, wait: u64, known: &mut Checked) -> Pass {
+        let mut of = |from: u64, to: u64| us.get(from as usize..=to as usize).map(<[_]>::to_vec);
+        check(f, "l", &mut of, us.len() as u64 - 1, now, wait, known).await
     }
 
     /// The two lost updates of ledger D: they go out once, nothing else does, and what was found
@@ -919,6 +1015,61 @@ mod gap_tests {
         let x = |m: &crate::node::test_net::TestNode| m.kp.x_only_public_key().0.serialize();
         assert!(!judge.node.nostr.update_read_by_name(&url, &hole, &[x(hostile)]).await.unwrap(), "behind the heap no judge reads the first copy");
         assert!(judge.node.nostr.update_read_by_name(&url, &hole, &[x(honest)]).await.unwrap(), "a judge reads it by the next seated's name");
+    }
+
+    /// A relay holds a ledger whole, 70 deposits opened among its updates: its members send nothing.
+    /// (A member took an update for missing unless a judge's read by name gave it, a read of 64 by
+    /// its signer and label: of the 65th update of one kind on, every one was "missing", and each
+    /// member in turn sent the ledger again, run 2026-12-23.) A judge reads only dispute acts by
+    /// name, so only those are asked for that way.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_members_send_nothing_of_a_ledger_the_relay_holds_whole() {
+        use crate::node::acquisition_tests::with_vault;
+        use crate::node::test_net::{spawn_relay_ruled, Rule, TestNet};
+        use deposits_core::messages::LedgerOperation;
+        use nostr_sdk::Event;
+        let stored: Arc<Mutex<Vec<Event>>> = Arc::default();
+        let relay = spawn_relay_ruled(stored.clone(), |_| Rule::Take);
+        let net = TestNet::new(100).await.on(relay.await);
+        let (op, m1, m2) = (net.node(41).await, net.node(42).await, net.node(43).await);
+        let members = [(m1.kp, hex::encode([7u8; 32])), (m2.kp, hex::encode([8u8; 32]))];
+        let mut c = with_vault(&net, &op.kp, "bcrt1qfillwhole", &members, 10_000, 1_000_000, 100_000);
+        for seed in 0..70u8 {
+            let descriptor = format!("pk({})", hex::encode(crate::node::acquisition_tests::kp(100 + seed).public_key().serialize()));
+            let open = LedgerOperation::DepositOpen {
+                deposit_id: deposits_core::compute_deposit_id(&descriptor),
+                descriptor,
+                fees: Some(Default::default()),
+                transfer_fees: Some(deposits_core::types::TransferFeeSchedule { fixed_msats: 0, rate_bps: 0 }),
+                payment_hash: None,
+                invoice: None,
+                cosigner_guarantee_signature: None,
+                receive_requires_sig: false,
+                fee_change_after_blocks: None,
+                fee_change_notice_blocks: None,
+                fee_change_limit_bps: None,
+                commitment: Some(deposits_core::messages::BalanceCommitment { balance_after: 0, locked_after: 0 }),
+            };
+            c.push(&op.kp, open, 100, &[&m1.kp, &m2.kp]);
+        }
+        for u in &c.updates {
+            op.node.nostr.broadcast_ledger_update(u).await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let held = stored.lock().unwrap().len();
+        assert_eq!(held, c.updates.len(), "the relay holds it whole");
+        drop(op);
+        for m in [&m1, &m2] {
+            m.hold(&c);
+            m.node.handler.relay_checks.lock().await.member_wait = Some((1, 1));
+        }
+        for _ in 0..4 {
+            m1.node.fill_relay_gaps().await;
+            m2.node.fill_relay_gaps().await;
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+        let sent = stored.lock().unwrap().len() - held;
+        assert_eq!(sent, 0, "members sent {sent} copies of updates the relay held");
     }
 
     fn copies_of(stored: &Arc<Mutex<Vec<nostr_sdk::Event>>>, n: u64) -> Vec<nostr_sdk::Event> {

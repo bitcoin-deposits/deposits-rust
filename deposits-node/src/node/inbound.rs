@@ -2010,7 +2010,13 @@ impl Node {
             let accused = (broadcast.proof.accused.parse::<PublicKey>())
                 .map_err(|e| format!("DisputeDereliction: the accused's key: {e}"))?;
             let accused = [accused.x_only_public_key().0.serialize()];
-            let fillers = super::confiscation_rebuild::ledger_parties(&pool);
+            // Every key the ledger has seated or been operated by, read off its chain: `pool` is its
+            // forks alone, which name nobody, and with nobody named no filler's copy was read by name
+            // (run 2026-12-23, member_fill_read.json: an entry held only as a seated key's copy, behind
+            // 600 of a stranger's, and its member was convicted).
+            let mut chain = provider.ledger_history(&original_proof.ledger_id).unwrap_or_default();
+            chain.extend(pool.iter().cloned());
+            let fillers = self.parties_known(&original_proof.ledger_id, &chain);
             let acts = self.nostr.fetch_dispute_acts(&original_proof.ledger_id, &accused, &fillers).await;
             pool.extend(acts.map_err(|e| {
                 format!("DisputeDereliction: {}who acted: {e}", deposits_core::fraud::NO_VERDICT)

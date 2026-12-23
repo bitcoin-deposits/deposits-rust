@@ -955,6 +955,8 @@ mod whole_read_tests;
 #[cfg(test)]
 mod lasting_events_tests;
 #[cfg(test)]
+mod member_fill_read_tests;
+#[cfg(test)]
 mod reader_poison_tests;
 #[cfg(test)]
 mod repeat_proof_tests;
