@@ -611,6 +611,17 @@ pub(crate) async fn spawn_slow_relay(events: Vec<nostr_sdk::Event>, rate: u64) -
     spawn_relay_full(Arc::new(Mutex::new(events)), |_| Rule::Take, rate, |_, _| true).await
 }
 
+/// One that also gives no more than `page` events for a filter.
+pub(crate) async fn spawn_small_relay(
+    events: Vec<nostr_sdk::Event>,
+    rate: u64,
+    page: usize,
+) -> String {
+    let url = spawn_slow_relay(events, rate).await;
+    cap(&url, page);
+    url
+}
+
 async fn spawn_relay_full(
     stored: Arc<Mutex<Vec<nostr_sdk::Event>>>,
     rule: impl Fn(&nostr_sdk::Event) -> Rule + Send + Sync + 'static,
