@@ -49,12 +49,23 @@ impl Spread {
     /// The same, where the members `behind` hold the chain only to `low`, and so does the relay:
     /// the operator has kept the finished credit from them.
     pub async fn with_behind(behind: &[usize]) -> Spread {
+        Self::on_a_relay(behind, |_| {}).await
+    }
+
+    /// The same, `prepare` having had the relay's url before anything was published to it.
+    pub async fn on_a_relay(behind: &[usize], prepare: impl FnOnce(&str)) -> Spread {
+        Self::of_parity(2, behind, prepare).await
+    }
+
+    /// The same, its members' keys all of the parity byte `parity`.
+    pub async fn of_parity(parity: u8, behind: &[usize], prepare: impl FnOnce(&str)) -> Spread {
         // A ledger and coins of its own each time: what a node published, what it excused and what it
         // found of a pledge are remembered by txid for the whole process, and two equal worlds would
         // answer for each other.
         static WORLDS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
         let n = WORLDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let net = TestNet::new(1010).await;
+        prepare(&net.relay);
         net.chain
             .world
             .store(n, std::sync::atomic::Ordering::Relaxed);
@@ -62,7 +73,7 @@ impl Spread {
         // of even keys, the only ones a cl-deposits node has (confiscation_proposal.json)
         for seed in 10.. {
             let m = net.node(seed).await;
-            if m.pk().serialize()[0] == 2 {
+            if m.pk().serialize()[0] == parity {
                 ms.push(m);
             }
             if ms.len() == 3 {

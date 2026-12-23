@@ -716,6 +716,42 @@ impl Node {
         Ok(())
     }
 
+    /// `update` with each header key in the form our replica of `ledger_id` and its dispute forks
+    /// seat that party in (`restored_update`; cl-deposits' `restored-in`), as a relay read is restored
+    /// (`one_per_update_from`): what every update that enters singly goes through, before
+    /// [`Self::genuine_for`]. A parity copy is the update it copies (DEP-02 "Keys are compared by
+    /// x"). Dropped at the door, as it was, a relay that delivered only the copy left the replica
+    /// one behind until some whole read of the relay (review 2026-12-23, the twin bus; cl-deposits
+    /// lost a member's arm and stopped cosigning so). A cosigner's copy whose restoring would change
+    /// the signed order stays as it came, and `genuine_for` still refuses it. Left as it came when
+    /// we hold no record of the ledger: it names nobody here.
+    pub(crate) fn restored_at_the_door(
+        &self,
+        ledger_id: &str,
+        update: deposits_core::SignedLedgerUpdate,
+    ) -> deposits_core::SignedLedgerUpdate {
+        let known: Vec<_> = {
+            let ledgers = self.handler.ledgers.lock().unwrap();
+            // the base first: a party keeps the form its ledger gives it
+            let mut keys: Vec<_> = ledgers
+                .keys()
+                .filter(|k| k.starts_with(ledger_id))
+                .cloned()
+                .collect();
+            keys.sort();
+            keys.iter()
+                .flat_map(|k| {
+                    deposits_core::acceptance::seated_keys(&ledgers[k].read().unwrap().state)
+                })
+                .collect()
+        };
+        if known.is_empty() {
+            return update;
+        }
+        let forms = deposits_core::acceptance::key_forms_from(&[], &known);
+        deposits_core::acceptance::restored_update(update, &forms)
+    }
+
     /// Hand an update read off the relay or out of a request to the ledger's event store and
     /// actor, if it is authentic. Whether it was delivered; a ledger whose actor could not take it
     /// is marked stale, so the relay fills what that leaves missing.
@@ -724,6 +760,7 @@ impl Node {
         ledger_id: &str,
         update: deposits_core::SignedLedgerUpdate,
     ) -> bool {
+        let update = self.restored_at_the_door(ledger_id, update);
         if let Err(why) = self.genuine_for(ledger_id, &update) {
             tracing::debug!(
                 "Ledger {}...: not delivering an update ({})",
@@ -844,6 +881,9 @@ impl Node {
         if !self.is_quorum_member_of_ledger(&inbound.ledger_id) {
             return; // Not our concern
         }
+        // a parity copy is the update it copies: taken as that update
+        let mut inbound = inbound;
+        inbound.update = self.restored_at_the_door(&inbound.ledger_id, inbound.update);
         // Anyone can publish under this ledger's tag: nothing below (what we store, apply,
         // accuse or dispute over) reads an update its author did not sign.
         if let Err(why) = self.genuine_for(&inbound.ledger_id, &inbound.update) {
