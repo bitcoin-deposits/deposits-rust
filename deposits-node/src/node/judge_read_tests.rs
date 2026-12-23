@@ -742,22 +742,25 @@ async fn judge_lacks_vector() {
 /// two branches (entered at 5, yielded at 23; entered again at 9, armed at 28 on the second), and a judge that
 /// asked only for the sequences missing between two of its updates never read the QuorumAddMember at 23 its
 /// arm chains through: 59 recorded confiscations went unexcused. The file is cl-deposits'
-/// (inspect/gen-fork-branches.lisp), from the recorded ledger; its gaps are stated by hand.
+/// (inspect/gen-fork-branches.lisp), from the recorded ledger and a third branch made from it; its gaps and
+/// the arms that reach no entry are stated by hand (a read that is whole has none).
 #[test]
 fn fork_branches_vector() {
-    use super::judge_read::fork_gaps;
+    use super::judge_read::{arms_unreached, fork_gaps};
     use deposits_core::{SignedLedgerUpdate, TlvDecode};
     let v: serde_json::Value = serde_json::from_str(include_str!("../../tests/vectors/fork_branches.json")).unwrap();
     let updates: Vec<SignedLedgerUpdate> = (v["updates"].as_array().unwrap().iter())
         .map(|h| SignedLedgerUpdate::tlv_decode(&hex::decode(h.as_str().unwrap()).unwrap()).unwrap())
         .collect();
-    assert_eq!((updates.len(), v["cases"].as_array().unwrap().len()), (57, 3));
+    assert_eq!((updates.len(), v["cases"].as_array().unwrap().len()), (77, 6));
     for c in v["cases"].as_array().unwrap() {
         let has = c["has"].as_array().unwrap().iter();
         let have: Vec<_> = has.map(|i| updates[i.as_u64().unwrap() as usize].clone()).collect();
         let mut gaps: Vec<[u64; 2]> = (fork_gaps(&have).iter()).map(|(s, _)| [s[0], s[s.len() - 1]]).collect();
         gaps.sort_unstable();
         assert_eq!(serde_json::json!(gaps), c["gaps"], "{}", c["name"]);
+        let unreached: Vec<u64> = arms_unreached(&have).iter().map(|u| u.sequence_number).collect();
+        assert_eq!(serde_json::json!(unreached), c["unreached"], "{}: the arms that reach no entry", c["name"]);
     }
 }
 

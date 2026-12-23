@@ -153,6 +153,38 @@ pub(super) fn fork_gaps(updates: &[SignedLedgerUpdate]) -> Vec<(Vec<u64>, &Signe
     out
 }
 
+/// The `DisputeArmed` updates, off the chain, of the members that entered (`Lack::entrants`) that do not
+/// chain back through `updates` to a `DisputeEnter` of their own author's, lowest first. A read that is
+/// whole has none (DEP-06): a branch the relays withheld leaves no verdict, never a rebuild without that arm.
+pub(super) fn arms_unreached(updates: &[SignedLedgerUpdate]) -> Vec<&SignedLedgerUpdate> {
+    let Some(custody) = Custody::of(updates) else {
+        return vec![];
+    };
+    let entrants = lacking(updates).entrants;
+    let by: HashMap<[u8; 32], &SignedLedgerUpdate> = updates.iter().map(|u| (u.chain_hash(), u)).collect();
+    let reaches = |u: &SignedLedgerUpdate| {
+        let mut at = u;
+        for _ in 0..=updates.len() {
+            match by.get(&at.previous_hash) {
+                Some(p) if p.operator_id == u.operator_id => {
+                    if custody.dispute_enter(p).is_some() {
+                        return true;
+                    }
+                    at = p;
+                }
+                _ => return false,
+            }
+        }
+        false
+    };
+    let mut out: Vec<&SignedLedgerUpdate> = (updates.iter())
+        .filter(|u| deposits_core::vault_spend::op_is(&u.message, 57) && !custody.on_chain(u))
+        .filter(|u| entrants.contains(&u.operator_id) && !reaches(u))
+        .collect();
+    out.sort_by_key(|u| u.sequence_number);
+    out
+}
+
 /// One call's reading of a ledger.
 struct Reading<'a> {
     node: &'a Node,
@@ -306,6 +338,16 @@ impl Node {
                 let lost = |s: &&u64| **s < lack.last || (!replica && **s <= lack.needed);
                 let mut gone = lack.seqs.iter().filter(lost);
                 let Some(first) = gone.next() else {
+                    // DEP-06: whole means every arm of a member that entered chains back to its entry
+                    if let Some(a) = arms_unreached(&all).first() {
+                        tracing::warn!(
+                            "no verdict on {}: the arm at {} of {} reaches no entry of its author's in what the relays have",
+                            &ledger_id[..16.min(ledger_id.len())],
+                            a.sequence_number,
+                            &hex::encode(a.operator_id.serialize())[..16]
+                        );
+                        break false;
+                    }
                     break true;
                 };
                 tracing::warn!(
