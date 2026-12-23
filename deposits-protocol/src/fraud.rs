@@ -1103,6 +1103,26 @@ pub fn verify_stale_cosignature(
     accused_history: &[crate::types::SignedLedgerUpdate],
     member_history: &[crate::types::SignedLedgerUpdate],
 ) -> Result<(), String> {
+    #[cfg(feature = "twins")]
+    let outermost = crate::twins::enter();
+    let plain = verify_stale_cosignature_plain(proof, accused_history, member_history);
+    #[cfg(feature = "twins")]
+    if outermost.is_some() {
+        crate::twins::again("verify_stale_cosignature", Some(proof), true, &crate::twins::verdict(&plain), &|p, m| {
+            let _ = (&p, &m);
+            let got = verify_stale_cosignature_plain(p.unwrap_or(proof), &crate::twins::updates(accused_history, m), &crate::twins::updates(member_history, m));
+            crate::twins::verdict(&got)
+        });
+    }
+    plain
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_stale_cosignature_plain(
+    proof: &FraudProof,
+    accused_history: &[crate::types::SignedLedgerUpdate],
+    member_history: &[crate::types::SignedLedgerUpdate],
+) -> Result<(), String> {
     let FraudEvidence::StaleCosign {
         stale_update_sequence,
         stale_update_hash,
@@ -1230,6 +1250,25 @@ pub fn verify_stale_cosignature(
 ///   4. The invoice's cosignature is valid, by a member of a quorum the accused had on the ledger
 ///      ([`check_cosigner`]): anyone can make a preimage, its hash, and a key to sign with.
 pub fn verify_uncredited_lightning(
+    proof: &FraudProof,
+    accused_history: &[crate::types::SignedLedgerUpdate],
+) -> Result<(), String> {
+    #[cfg(feature = "twins")]
+    let outermost = crate::twins::enter();
+    let plain = verify_uncredited_lightning_plain(proof, accused_history);
+    #[cfg(feature = "twins")]
+    if outermost.is_some() {
+        crate::twins::again("verify_uncredited_lightning", Some(proof), true, &crate::twins::verdict(&plain), &|p, m| {
+            let _ = (&p, &m);
+            let got = verify_uncredited_lightning_plain(p.unwrap_or(proof), &crate::twins::updates(accused_history, m));
+            crate::twins::verdict(&got)
+        });
+    }
+    plain
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_uncredited_lightning_plain(
     proof: &FraudProof,
     accused_history: &[crate::types::SignedLedgerUpdate],
 ) -> Result<(), String> {
@@ -1383,6 +1422,28 @@ pub fn verify_inactive_quorum_member(
     block_oracle: &dyn BlockOracle,
     authorizer: &impl crate::types::Authorizer,
 ) -> Result<(), String> {
+    #[cfg(feature = "twins")]
+    let outermost = crate::twins::enter();
+    let plain = verify_inactive_quorum_member_plain(proof, member_history, defrauded_updates, block_oracle, authorizer);
+    #[cfg(feature = "twins")]
+    if outermost.is_some() {
+        crate::twins::again("verify_inactive_quorum_member", Some(proof), true, &crate::twins::verdict(&plain), &|p, m| {
+            let _ = (&p, &m);
+            let got = verify_inactive_quorum_member_plain(p.unwrap_or(proof), &crate::twins::updates(member_history, m), &crate::twins::updates(defrauded_updates, m), block_oracle, authorizer);
+            crate::twins::verdict(&got)
+        });
+    }
+    plain
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_inactive_quorum_member_plain(
+    proof: &FraudProof,
+    member_history: &[crate::types::SignedLedgerUpdate],
+    defrauded_updates: &[crate::types::SignedLedgerUpdate],
+    block_oracle: &dyn BlockOracle,
+    authorizer: &impl crate::types::Authorizer,
+) -> Result<(), String> {
     verify_inactive_quorum_member_rooted(
         proof,
         member_history,
@@ -1398,6 +1459,30 @@ pub fn verify_inactive_quorum_member(
 /// `defrauded_root`, through which the original proof is re-verified when the defrauded
 /// history is pruned below its genesis (see [`verify_equivocation_rooted`]).
 pub fn verify_inactive_quorum_member_rooted(
+    proof: &FraudProof,
+    member_history: &[crate::types::SignedLedgerUpdate],
+    defrauded_updates: &[crate::types::SignedLedgerUpdate],
+    defrauded_root: Option<&crate::types::LedgerState>,
+    block_oracle: &dyn BlockOracle,
+    ledgers: &dyn LedgerProvider,
+    authorizer: &impl crate::types::Authorizer,
+) -> Result<(), String> {
+    #[cfg(feature = "twins")]
+    let outermost = crate::twins::enter();
+    let plain = verify_inactive_quorum_member_rooted_plain(proof, member_history, defrauded_updates, defrauded_root, block_oracle, ledgers, authorizer);
+    #[cfg(feature = "twins")]
+    if outermost.is_some() {
+        crate::twins::again("verify_inactive_quorum_member_rooted", Some(proof), true, &crate::twins::verdict(&plain), &|p, m| {
+            let _ = (&p, &m);
+            let got = verify_inactive_quorum_member_rooted_plain(p.unwrap_or(proof), &crate::twins::updates(member_history, m), &crate::twins::updates(defrauded_updates, m), defrauded_root, block_oracle, &crate::twins::Copies { inner: ledgers, mode: m }, authorizer);
+            crate::twins::verdict(&got)
+        });
+    }
+    plain
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_inactive_quorum_member_rooted_plain(
     proof: &FraudProof,
     member_history: &[crate::types::SignedLedgerUpdate],
     defrauded_updates: &[crate::types::SignedLedgerUpdate],
@@ -1696,6 +1781,26 @@ pub fn verify_quorum_expired(
     accused_history: &[crate::types::SignedLedgerUpdate],
     block_oracle: &dyn BlockOracle,
 ) -> Result<(), String> {
+    #[cfg(feature = "twins")]
+    let outermost = crate::twins::enter();
+    let plain = verify_quorum_expired_plain(proof, accused_history, block_oracle);
+    #[cfg(feature = "twins")]
+    if outermost.is_some() {
+        crate::twins::again("verify_quorum_expired", Some(proof), true, &crate::twins::verdict(&plain), &|p, m| {
+            let _ = (&p, &m);
+            let got = verify_quorum_expired_plain(p.unwrap_or(proof), &crate::twins::updates(accused_history, m), block_oracle);
+            crate::twins::verdict(&got)
+        });
+    }
+    plain
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_quorum_expired_plain(
+    proof: &FraudProof,
+    accused_history: &[crate::types::SignedLedgerUpdate],
+    block_oracle: &dyn BlockOracle,
+) -> Result<(), String> {
     use crate::messages::LedgerOperation;
     use crate::tlv::TlvDecode;
 
@@ -1795,6 +1900,25 @@ pub fn verify_equivocation(
     proof: &FraudProof,
     history: &[crate::types::SignedLedgerUpdate],
 ) -> Result<(), String> {
+    #[cfg(feature = "twins")]
+    let outermost = crate::twins::enter();
+    let plain = verify_equivocation_plain(proof, history);
+    #[cfg(feature = "twins")]
+    if outermost.is_some() {
+        crate::twins::again("verify_equivocation", Some(proof), true, &crate::twins::verdict(&plain), &|p, m| {
+            let _ = (&p, &m);
+            let got = verify_equivocation_plain(p.unwrap_or(proof), &crate::twins::updates(history, m));
+            crate::twins::verdict(&got)
+        });
+    }
+    plain
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_equivocation_plain(
+    proof: &FraudProof,
+    history: &[crate::types::SignedLedgerUpdate],
+) -> Result<(), String> {
     verify_equivocation_rooted(proof, history, None)
 }
 
@@ -1806,6 +1930,26 @@ pub fn verify_equivocation(
 /// starts 50 000 updates back (`HISTORY_RETAIN`), while the NonConformingUpdate path already
 /// judged from the checkpoint.
 pub fn verify_equivocation_rooted(
+    proof: &FraudProof,
+    history: &[crate::types::SignedLedgerUpdate],
+    root: Option<&crate::types::LedgerState>,
+) -> Result<(), String> {
+    #[cfg(feature = "twins")]
+    let outermost = crate::twins::enter();
+    let plain = verify_equivocation_rooted_plain(proof, history, root);
+    #[cfg(feature = "twins")]
+    if outermost.is_some() {
+        crate::twins::again("verify_equivocation_rooted", Some(proof), true, &crate::twins::verdict(&plain), &|p, m| {
+            let _ = (&p, &m);
+            let got = verify_equivocation_rooted_plain(p.unwrap_or(proof), &crate::twins::updates(history, m), root);
+            crate::twins::verdict(&got)
+        });
+    }
+    plain
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_equivocation_rooted_plain(
     proof: &FraudProof,
     history: &[crate::types::SignedLedgerUpdate],
     root: Option<&crate::types::LedgerState>,
@@ -2006,6 +2150,26 @@ pub fn verify_non_conforming_cosignature(
     fault_history: &[crate::types::SignedLedgerUpdate],
     authorizer: &impl crate::types::Authorizer,
 ) -> Result<(), String> {
+    #[cfg(feature = "twins")]
+    let outermost = crate::twins::enter();
+    let plain = verify_non_conforming_cosignature_plain(proof, fault_history, authorizer);
+    #[cfg(feature = "twins")]
+    if outermost.is_some() {
+        crate::twins::again("verify_non_conforming_cosignature", Some(proof), true, &crate::twins::verdict(&plain), &|p, m| {
+            let _ = (&p, &m);
+            let got = verify_non_conforming_cosignature_plain(p.unwrap_or(proof), &crate::twins::updates(fault_history, m), authorizer);
+            crate::twins::verdict(&got)
+        });
+    }
+    plain
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_non_conforming_cosignature_plain(
+    proof: &FraudProof,
+    fault_history: &[crate::types::SignedLedgerUpdate],
+    authorizer: &impl crate::types::Authorizer,
+) -> Result<(), String> {
     verify_non_conforming_cosignature_rooted(proof, fault_history, None, authorizer)
 }
 
@@ -2014,6 +2178,27 @@ pub fn verify_non_conforming_cosignature(
 /// in `fault_history`, and a governing `QuorumBegin` at or before the checkpoint is the one the
 /// checkpoint's state was seated by (`quorum_begin_sequence`), or the proof fails closed.
 pub fn verify_non_conforming_cosignature_rooted(
+    proof: &FraudProof,
+    fault_history: &[crate::types::SignedLedgerUpdate],
+    root: Option<&crate::types::LedgerState>,
+    authorizer: &impl crate::types::Authorizer,
+) -> Result<(), String> {
+    #[cfg(feature = "twins")]
+    let outermost = crate::twins::enter();
+    let plain = verify_non_conforming_cosignature_rooted_plain(proof, fault_history, root, authorizer);
+    #[cfg(feature = "twins")]
+    if outermost.is_some() {
+        crate::twins::again("verify_non_conforming_cosignature_rooted", Some(proof), true, &crate::twins::verdict(&plain), &|p, m| {
+            let _ = (&p, &m);
+            let got = verify_non_conforming_cosignature_rooted_plain(p.unwrap_or(proof), &crate::twins::updates(fault_history, m), root, authorizer);
+            crate::twins::verdict(&got)
+        });
+    }
+    plain
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_non_conforming_cosignature_rooted_plain(
     proof: &FraudProof,
     fault_history: &[crate::types::SignedLedgerUpdate],
     root: Option<&crate::types::LedgerState>,
@@ -2287,6 +2472,26 @@ pub fn verify_non_conforming_update(
     history: &[crate::types::SignedLedgerUpdate],
     authorizer: &impl crate::types::Authorizer,
 ) -> Result<(), String> {
+    #[cfg(feature = "twins")]
+    let outermost = crate::twins::enter();
+    let plain = verify_non_conforming_update_plain(proof, history, authorizer);
+    #[cfg(feature = "twins")]
+    if outermost.is_some() {
+        crate::twins::again("verify_non_conforming_update", Some(proof), true, &crate::twins::verdict(&plain), &|p, m| {
+            let _ = (&p, &m);
+            let got = verify_non_conforming_update_plain(p.unwrap_or(proof), &crate::twins::updates(history, m), authorizer);
+            crate::twins::verdict(&got)
+        });
+    }
+    plain
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_non_conforming_update_plain(
+    proof: &FraudProof,
+    history: &[crate::types::SignedLedgerUpdate],
+    authorizer: &impl crate::types::Authorizer,
+) -> Result<(), String> {
     verify_non_conforming_update_rooted(proof, history, None, authorizer)
 }
 
@@ -2295,6 +2500,27 @@ pub fn verify_non_conforming_update(
 /// checkpoint (`verify_non_conforming_update_from`); this is the same fallback inside the
 /// verifier, so a proof re-verified elsewhere (a dereliction's original proof) binds too.
 pub fn verify_non_conforming_update_rooted(
+    proof: &FraudProof,
+    history: &[crate::types::SignedLedgerUpdate],
+    root: Option<&crate::types::LedgerState>,
+    authorizer: &impl crate::types::Authorizer,
+) -> Result<(), String> {
+    #[cfg(feature = "twins")]
+    let outermost = crate::twins::enter();
+    let plain = verify_non_conforming_update_rooted_plain(proof, history, root, authorizer);
+    #[cfg(feature = "twins")]
+    if outermost.is_some() {
+        crate::twins::again("verify_non_conforming_update_rooted", Some(proof), true, &crate::twins::verdict(&plain), &|p, m| {
+            let _ = (&p, &m);
+            let got = verify_non_conforming_update_rooted_plain(p.unwrap_or(proof), &crate::twins::updates(history, m), root, authorizer);
+            crate::twins::verdict(&got)
+        });
+    }
+    plain
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_non_conforming_update_rooted_plain(
     proof: &FraudProof,
     history: &[crate::types::SignedLedgerUpdate],
     root: Option<&crate::types::LedgerState>,
@@ -2454,6 +2680,27 @@ pub fn verify_non_conforming_update_rooted(
 /// checkpoint, or does not chain onto the segment); fall back to the full history. Inner result:
 /// the verdict.
 pub fn verify_non_conforming_update_from(
+    proof: &FraudProof,
+    checkpoint: &crate::types::LedgerState,
+    segment: &[crate::types::SignedLedgerUpdate],
+    authorizer: &impl crate::types::Authorizer,
+) -> Result<Result<(), String>, String> {
+    #[cfg(feature = "twins")]
+    let outermost = crate::twins::enter();
+    let plain = verify_non_conforming_update_from_plain(proof, checkpoint, segment, authorizer);
+    #[cfg(feature = "twins")]
+    if outermost.is_some() {
+        crate::twins::again("verify_non_conforming_update_from", Some(proof), true, &crate::twins::verdict(&plain.clone().and_then(|r| r)), &|p, m| {
+            let _ = (&p, &m);
+            let got = verify_non_conforming_update_from_plain(p.unwrap_or(proof), checkpoint, &crate::twins::updates(segment, m), authorizer);
+            crate::twins::verdict(&got.clone().and_then(|r| r))
+        });
+    }
+    plain
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_non_conforming_update_from_plain(
     proof: &FraudProof,
     checkpoint: &crate::types::LedgerState,
     segment: &[crate::types::SignedLedgerUpdate],
@@ -3488,6 +3735,28 @@ pub fn verify_winner_collateral_deviation(
     lottery_amount_sats: u64,
     block_oracle: &dyn BlockOracle,
 ) -> Result<(), String> {
+    #[cfg(feature = "twins")]
+    let outermost = crate::twins::enter();
+    let plain = verify_winner_collateral_deviation_plain(proof, claim_tx, claim, lottery_amount_sats, block_oracle);
+    #[cfg(feature = "twins")]
+    if outermost.is_some() {
+        crate::twins::again("verify_winner_collateral_deviation", Some(proof), false, &crate::twins::verdict(&plain), &|p, m| {
+            let _ = (&p, &m);
+            let got = verify_winner_collateral_deviation_plain(p.unwrap_or(proof), claim_tx, claim, lottery_amount_sats, block_oracle);
+            crate::twins::verdict(&got)
+        });
+    }
+    plain
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_winner_collateral_deviation_plain(
+    proof: &FraudProof,
+    claim_tx: &bitcoin::Transaction,
+    claim: Option<(bitcoin::secp256k1::XOnlyPublicKey, Option<[u8; 20]>)>,
+    lottery_amount_sats: u64,
+    block_oracle: &dyn BlockOracle,
+) -> Result<(), String> {
     use crate::messages::LedgerOperation;
     use crate::tlv::TlvDecode;
 
@@ -3744,6 +4013,26 @@ pub fn verify_uncredited_onchain(
     accused_history: &[crate::types::SignedLedgerUpdate],
     block_oracle: &dyn BlockOracle,
 ) -> Result<u64, String> {
+    #[cfg(feature = "twins")]
+    let outermost = crate::twins::enter();
+    let plain = verify_uncredited_onchain_plain(proof, accused_history, block_oracle);
+    #[cfg(feature = "twins")]
+    if outermost.is_some() {
+        crate::twins::again("verify_uncredited_onchain", Some(proof), true, &crate::twins::verdict(&plain), &|p, m| {
+            let _ = (&p, &m);
+            let got = verify_uncredited_onchain_plain(p.unwrap_or(proof), &crate::twins::updates(accused_history, m), block_oracle);
+            crate::twins::verdict(&got)
+        });
+    }
+    plain
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_uncredited_onchain_plain(
+    proof: &FraudProof,
+    accused_history: &[crate::types::SignedLedgerUpdate],
+    block_oracle: &dyn BlockOracle,
+) -> Result<u64, String> {
     judge_uncredited_onchain(proof, accused_history, block_oracle).map_err(|e| e.to_string())
 }
 
@@ -3756,6 +4045,26 @@ pub fn verify_uncredited_onchain(
 /// the output is in the named block of the verifier's own chain, paying the offer's address the
 /// stated amount. `accused_history` is the ledger's own chain from sequence 0.
 pub fn judge_uncredited_onchain(
+    proof: &FraudProof,
+    accused_history: &[crate::types::SignedLedgerUpdate],
+    block_oracle: &dyn BlockOracle,
+) -> Result<u64, Unproven> {
+    #[cfg(feature = "twins")]
+    let outermost = crate::twins::enter();
+    let plain = judge_uncredited_onchain_plain(proof, accused_history, block_oracle);
+    #[cfg(feature = "twins")]
+    if outermost.is_some() {
+        crate::twins::again("judge_uncredited_onchain", Some(proof), true, &crate::twins::verdict(&plain), &|p, m| {
+            let _ = (&p, &m);
+            let got = judge_uncredited_onchain_plain(p.unwrap_or(proof), &crate::twins::updates(accused_history, m), block_oracle);
+            crate::twins::verdict(&got)
+        });
+    }
+    plain
+}
+
+#[allow(clippy::too_many_arguments)]
+fn judge_uncredited_onchain_plain(
     proof: &FraudProof,
     accused_history: &[crate::types::SignedLedgerUpdate],
     block_oracle: &dyn BlockOracle,
@@ -4523,6 +4832,28 @@ pub fn verify_unhonoured_obligation(
     block_oracle: &dyn BlockOracle,
     ledgers: &dyn LedgerProvider,
 ) -> Result<(), String> {
+    #[cfg(feature = "twins")]
+    let outermost = crate::twins::enter();
+    let plain = verify_unhonoured_obligation_plain(proof, history, records, block_oracle, ledgers);
+    #[cfg(feature = "twins")]
+    if outermost.is_some() {
+        crate::twins::again("verify_unhonoured_obligation", Some(proof), true, &crate::twins::verdict(&plain), &|p, m| {
+            let _ = (&p, &m);
+            let got = verify_unhonoured_obligation_plain(p.unwrap_or(proof), &crate::twins::updates(history, m), records, block_oracle, &crate::twins::Copies { inner: ledgers, mode: m });
+            crate::twins::verdict(&got)
+        });
+    }
+    plain
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_unhonoured_obligation_plain(
+    proof: &FraudProof,
+    history: &[crate::types::SignedLedgerUpdate],
+    records: &dyn Fn(&crate::types::SignedLedgerUpdate) -> Result<Vec<Vec<u8>>, String>,
+    block_oracle: &dyn BlockOracle,
+    ledgers: &dyn LedgerProvider,
+) -> Result<(), String> {
     use crate::messages::LedgerOperation;
     use crate::tlv::TlvDecode;
     use crate::types::SignedLedgerUpdate;
@@ -4855,6 +5186,27 @@ pub fn on_source_chain(
 /// its history) at least its own `service_response_blocks` after the payment, with no
 /// `MigrationCredit` of it, then or since ([`LedgerProvider::answers_through`]).
 pub fn verify_uncredited_migration(
+    proof: &FraudProof,
+    accused_history: &[crate::types::SignedLedgerUpdate],
+    block_oracle: &dyn BlockOracle,
+    ledgers: &dyn LedgerProvider,
+) -> Result<(), String> {
+    #[cfg(feature = "twins")]
+    let outermost = crate::twins::enter();
+    let plain = verify_uncredited_migration_plain(proof, accused_history, block_oracle, ledgers);
+    #[cfg(feature = "twins")]
+    if outermost.is_some() {
+        crate::twins::again("verify_uncredited_migration", Some(proof), true, &crate::twins::verdict(&plain), &|p, m| {
+            let _ = (&p, &m);
+            let got = verify_uncredited_migration_plain(p.unwrap_or(proof), &crate::twins::updates(accused_history, m), block_oracle, &crate::twins::Copies { inner: ledgers, mode: m });
+            crate::twins::verdict(&got)
+        });
+    }
+    plain
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_uncredited_migration_plain(
     proof: &FraudProof,
     accused_history: &[crate::types::SignedLedgerUpdate],
     block_oracle: &dyn BlockOracle,
@@ -5227,6 +5579,27 @@ fn verify_embedding_and_causal_chain(
 /// Step 4 of [`verify_fraud_broadcast`]: the per-type evidence check, which
 /// runs for every proof type, self-evident or not.
 pub fn verify_fraud_evidence(
+    proof: &FraudProof,
+    ledgers: &dyn LedgerProvider,
+    block_oracle: &dyn BlockOracle,
+    authorizer: &impl crate::types::Authorizer,
+) -> Result<(), String> {
+    #[cfg(feature = "twins")]
+    let outermost = crate::twins::enter();
+    let plain = verify_fraud_evidence_plain(proof, ledgers, block_oracle, authorizer);
+    #[cfg(feature = "twins")]
+    if outermost.is_some() {
+        crate::twins::again("verify_fraud_evidence", Some(proof), true, &crate::twins::verdict(&plain), &|p, m| {
+            let _ = (&p, &m);
+            let got = verify_fraud_evidence_plain(p.unwrap_or(proof), &crate::twins::Copies { inner: ledgers, mode: m }, block_oracle, authorizer);
+            crate::twins::verdict(&got)
+        });
+    }
+    plain
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_fraud_evidence_plain(
     proof: &FraudProof,
     ledgers: &dyn LedgerProvider,
     block_oracle: &dyn BlockOracle,

@@ -10,6 +10,8 @@ pub mod cosign_threshold;
 pub mod display_name;
 pub mod error;
 pub mod fraud;
+#[cfg(feature = "twins")]
+pub mod twins;
 pub mod messages;
 pub mod signature_utils;
 pub mod tlv;
