@@ -3091,6 +3091,77 @@ async fn a_theft_a_deep_reorganisation_puts_below_the_scan_is_found() {
     );
 }
 
+/// The reviewer's other cases, by whole nodes (review 2026-12-22): a vault the watch saw unspent is
+/// stolen in a block it never reads right. `how`: the chain reorganises to a shorter one and grows
+/// again; the backend answers the theft's block empty once; or the watcher learns of the ledger only
+/// after its scan passed the theft (it joined late, and never saw the vault unspent).
+async fn theft_the_scan_misses(how: &str) {
+    let s = Spread::new().await;
+    for i in 0..3 {
+        s.dispute(i, s.tip).await;
+    }
+    s.mine(1);
+    let (tx, _) = s.confiscate(0).await;
+    s.net.chain.forget(tx.compute_txid());
+    let w = s.net.node(77).await;
+    let theft = resigned_as(&s, &tx, |t| t.output.truncate(1));
+    if how == "joined" {
+        s.net.chain.confirm(theft.clone());
+        s.net.mine(10, &[&w]);
+        *w.node.vault_scanned.lock().unwrap() = Some(s.net.chain.tip() - 3);
+        w.node.drive_vault_watch().await; // it holds no ledger yet: the scan passes the theft
+        w.hold(&s.chain);
+    } else {
+        w.hold(&s.chain);
+        *w.node.vault_scanned.lock().unwrap() = Some(s.net.chain.tip() - 4);
+        s.net.mine(2, &[&w]);
+        w.node.drive_vault_watch().await;
+        let tip = s.net.chain.tip();
+        match how {
+            "short" => {
+                // a chain 6 blocks shorter, forking 40 below the old tip with the theft 35 below it, then
+                // longer again (forking within the 30 blocks a reorganisation reads again, the mark caught it)
+                s.net.mine(40, &[&w]);
+                w.node.drive_vault_watch().await;
+                let tip = s.net.chain.tip();
+                s.net.chain.shorten(tip - 40, tip - 6);
+                s.net.chain.confirm_at(theft.clone(), tip - 35);
+                w.node.drive_vault_watch().await;
+                s.net.chain.short.store(false, std::sync::atomic::Ordering::Relaxed);
+                s.net.mine(10, &[&w]);
+            }
+            _ => {
+                s.net.mine(1, &[&w]);
+                s.net.chain.confirm(theft.clone());
+                let at = s.net.chain.tip();
+                s.net.chain.lies.lock().unwrap().insert(at);
+                s.net.mine(4, &[&w]);
+            }
+        }
+    }
+    for _ in 0..3 {
+        w.node.drive_vault_watch().await;
+        s.net.mine(1, &[&w]);
+    }
+    let key = super::vault_watch::vault_spend_key(&s.id, &theft);
+    assert!(w.node.owed_vault_spends.lock().unwrap().contains_key(&key), "{how}: the theft is owed");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_theft_on_a_chain_shorter_than_the_scan_is_found() {
+    theft_the_scan_misses("short").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_theft_the_backend_answered_empty_once_is_found() {
+    theft_the_scan_misses("lie").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_theft_before_the_watcher_learned_of_the_vault_is_found() {
+    theft_the_scan_misses("joined").await;
+}
+
 /// The drawn winner comes back once the others have armed again: while their window is open (and arms
 /// before it claims), while the spend into the second round waits in the mempool, or after it confirmed.
 /// A claim pays more than that spend, so made while it waits (a node of ours doesn't, one that missed

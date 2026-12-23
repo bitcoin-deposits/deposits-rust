@@ -175,6 +175,9 @@ pub(crate) struct ScanMarks {
     /// Each vault the chain gave us unspent: the tip we saw it at, and the block it confirmed in.
     #[serde(default)]
     pub seen: std::collections::BTreeMap<String, Seen>,
+    /// The vaults whose blocks were read from their QuorumBegin's: learned of, not newly made.
+    #[serde(default)]
+    pub known: std::collections::BTreeSet<String>,
 }
 
 /// Where a vault was last seen unspent ([`ScanMarks::seen`]).
@@ -185,23 +188,34 @@ pub(crate) struct Seen {
     pub confirmed: Option<(u32, String)>,
 }
 
+/// DEP-02: how far below the chain's tip an update's signed height may lie.
+const HEADER_SLACK: u32 = 6;
+
+/// What [`outpoint_check`] found: the lowest block to read again from, and why; the vaults seen
+/// unspent now; the vaults learned of this pass.
+pub(crate) type Checked = (Option<(u32, String)>, std::collections::BTreeMap<String, Seen>, Vec<String>);
+
 /// The watch's truth is the outpoint, not the scan (review 2026-12-22): a reorganisation deeper than
 /// the scan goes back, a chain shorter than the scan height, a backend that once answered an empty
 /// block, and a QuorumBegin that reached us after its vault's block was read all end the same way:
-/// the output is spent, and we hold no spend of it. Per ledger, newest QuorumBegin first, until a
-/// vault is unspent (every older one was spent by the rotation that made it, which is authorised): a
-/// rung the chain gives is seen, at our tip and at its confirmation; one whose spend we read is
-/// settled, and then the next QuorumBegin's vault existed from that spend's block if the spend is one
-/// of its rungs; a vault we saw that the chain no longer gives is spent unread. The lowest block to
-/// read again from, if any, and what is seen now.
+/// the output is spent, and we hold no spend of it.
+///
+/// A vault first learned of has its blocks read from its QuorumBegin's height (less DEP-02's slack):
+/// a new member, or one the QuorumBegin reached late, never saw it unspent. Then per ledger, newest
+/// QuorumBegin first: a rung the chain gives is seen, at our tip and at its confirmation; one whose
+/// spend we read is settled, and the next QuorumBegin's vault existed from that spend's block if the
+/// spend is one of its rungs; a vault we saw that the chain no longer gives is spent unread. The walk
+/// stops below a QuorumBegin only where its vault is the read spend of the one before (the rotation,
+/// authorised): a vault funded otherwise leaves the one before it still to be asked about.
 pub(crate) fn outpoint_check(
     chain: &dyn crate::chain_backend::ChainBackend,
     begins: &HashMap<String, Vec<SignedLedgerUpdate>>,
     marks: &ScanMarks,
     tip: u32,
-) -> Result<(Option<(u32, String)>, std::collections::BTreeMap<String, Seen>), Error> {
+) -> Result<Checked, Error> {
     let mut back: Option<(u32, String)> = None;
     let mut seen = marks.seen.clone();
+    let mut learned = Vec::new();
     let hash = |h: u32| block_at(chain, h).ok();
     let mut tip_hash: Option<String> = None;
     let mut from = |h: u32, why: String| {
@@ -209,13 +223,37 @@ pub(crate) fn outpoint_check(
             back = Some((h, why));
         }
     };
+    let spender = |rungs: &[OutPoint]| {
+        rungs.iter().find_map(|o| {
+            let k = outpoint_key(o);
+            Some((marks.spent_by.get(&k)?.clone(), marks.settled.get(&k)?.0, k))
+        })
+    };
     for history in begins.values() {
         let vaults = recent_vaults(history);
+        for (o, seq) in &vaults {
+            let k = outpoint_key(o);
+            if !marks.known.contains(&k) && !learned.contains(&k) {
+                let at = history
+                    .iter()
+                    .find(|u| u.sequence_number == *seq)
+                    .map_or(0, |u| u.block_height);
+                from(at.saturating_sub(HEADER_SLACK), format!("{k} is a vault we had not watched"));
+                learned.push(k);
+            }
+        }
         let mut seqs: Vec<u64> = vaults.iter().map(|(_, q)| *q).collect();
         seqs.dedup();
-        let mut newer: Vec<OutPoint> = Vec::new();
-        for seq in seqs {
-            let rungs: Vec<OutPoint> = vaults.iter().filter(|(_, q)| *q == seq).map(|(o, _)| *o).collect();
+        let rungs_of = |seq: u64| -> Vec<OutPoint> {
+            vaults.iter().filter(|(_, q)| *q == seq).map(|(o, _)| *o).collect()
+        };
+        for (i, seq) in seqs.iter().enumerate() {
+            let rungs = rungs_of(*seq);
+            // the read spend of the vault before, where it is one of this vault's rungs: its rotation
+            let made = seqs
+                .get(i + 1)
+                .and_then(|older| spender(&rungs_of(*older)))
+                .filter(|(by, _, _)| rungs.iter().any(|r| r.txid.to_string() == *by));
             let mut alive = None;
             for o in &rungs {
                 if chain.is_output_unspent(&o.txid, o.vout)? == Some(true) {
@@ -225,9 +263,10 @@ pub(crate) fn outpoint_check(
             }
             if let Some(o) = alive {
                 // its confirmation once, while it stands; the tip's hash once a pass
+                // (whether that block still stands is asked only when the vault is gone)
                 let confirmed = match marks.seen.get(&outpoint_key(&o)).and_then(|e| e.confirmed.clone()) {
-                    Some((h, b)) if hash(h).as_ref() == Some(&b) => Some((h, b)),
-                    _ => chain.get_tx_block_height(&o.txid).ok().flatten().and_then(|h| Some((h, hash(h)?))),
+                    Some(c) => Some(c),
+                    None => chain.get_tx_block_height(&o.txid).ok().flatten().and_then(|h| Some((h, hash(h)?))),
                 };
                 if tip_hash.is_none() {
                     tip_hash = hash(tip);
@@ -235,36 +274,30 @@ pub(crate) fn outpoint_check(
                 if let Some(at) = tip_hash.clone() {
                     seen.insert(outpoint_key(&o), Seen { at: (tip, at), confirmed });
                 }
-                break;
-            }
-            if let Some(o) = rungs.iter().find(|o| marks.settled.contains_key(&outpoint_key(o))) {
-                let k = outpoint_key(o);
-                if let (Some(by), Some((h, _))) = (marks.spent_by.get(&k), marks.settled.get(&k)) {
-                    for n in newer.iter().filter(|n| n.txid.to_string() == *by) {
-                        from(*h, format!("{} was made by the spend of {k}, and is spent, and no spend of it was read", outpoint_key(n)));
-                    }
-                }
-                break;
-            }
-            if let Some((k, e)) = rungs.iter().map(outpoint_key).find_map(|k| marks.seen.get(&k).map(|e| (k, e))) {
+            } else if spender(&rungs).is_some() {
+                // its spend was read and judged
+            } else if let Some((by, h, k)) = &made {
+                from(*h, format!("{by}'s vault was made by the spend of {k}, and is spent, and no spend of it was read"));
+            } else if let Some((k, e)) = rungs.iter().map(outpoint_key).find_map(|k| marks.seen.get(&k).map(|e| (k, e))) {
                 // just above the tip we saw it unspent at, if that block is still the chain's; else from
                 // its confirmation, if that one is; else further back than any reorganisation we wait for
                 let h = if hash(e.at.0).as_ref() == Some(&e.at.1) {
                     e.at.0 + 1
-                } else if let Some((c, ch)) = e.confirmed.as_ref().filter(|(c, ch)| hash(*c).as_ref() == Some(ch)) {
-                    let _ = ch;
+                } else if let Some((c, _)) = e.confirmed.as_ref().filter(|(c, ch)| hash(*c).as_ref() == Some(ch)) {
                     *c
                 } else {
                     e.confirmed.as_ref().map_or(e.at.0, |(c, _)| *c).saturating_sub(VAULT_UNREAD_BLOCKS)
                 };
                 from(h, format!("{k} is spent, and no spend of it was read"));
+            }
+            // below this one only if it is the read rotation of the one before
+            if made.is_some() {
                 break;
             }
-            newer = rungs;
         }
     }
     seen.retain(|k, _| !marks.settled.contains_key(k));
-    Ok((back, seen))
+    Ok((back, seen, learned))
 }
 
 fn outpoint_key(o: &OutPoint) -> String {
@@ -287,6 +320,7 @@ pub(crate) fn recheck_marks(
         at: marks.at.clone(),
         spent_by: marks.spent_by.clone(),
         seen: marks.seen.clone(),
+        known: marks.known.clone(),
         ..Default::default()
     };
     if let Some((h, hash)) = &marks.at {
@@ -712,11 +746,12 @@ impl crate::Node {
             tokio::task::spawn_blocking(move || outpoint_check(&*backend, &begins, &m, tip)).await
         };
         match checked {
-            Ok(Ok((back, seen))) => {
+            Ok(Ok((back, seen, learned))) => {
                 marks.seen = seen;
+                marks.known.extend(learned);
                 if let Some((h, why)) = back {
                     let mut scanned = self.vault_scanned.lock().unwrap();
-                    if scanned.is_some_and(|s| s + 1 > h) {
+                    if scanned.is_none_or(|s| s + 1 > h) {
                         tracing::warn!("VAULT WATCH: {why}; reading the blocks from {h} again");
                         *scanned = Some(h.saturating_sub(1));
                     }
@@ -902,6 +937,8 @@ impl crate::Node {
         spent_by.retain(|k, _| keys.contains(k));
         let mut seen = marks.seen.clone();
         seen.retain(|k, _| keys.contains(k) && !settled.contains_key(k));
+        let mut known = marks.known.clone();
+        known.retain(|k| keys.contains(k));
         let at = {
             let backend = Arc::clone(&backend);
             tokio::task::spawn_blocking(move || block_at(&*backend, scanned).ok()).await
@@ -911,6 +948,7 @@ impl crate::Node {
             settled,
             spent_by,
             seen,
+            known,
         };
         self.publish_owed_vault_spends(tip).await;
         self.save_vault_watch();
@@ -2375,6 +2413,47 @@ mod tests {
         bitcoin::BlockHash::from_byte_array(sha(format!("main {h}").as_bytes())).to_string()
     }
 
+    /// How long the outpoint check takes against a real bitcoind (TIMING_BITCOIND=url, TIMING_TXIDS=a
+    /// file of confirmed txids): `n` ledgers of `qbs` QuorumBegins each, every vault an output 0 of one.
+    #[test]
+    #[ignore]
+    fn time_the_outpoint_check() {
+        let (Ok(url), Ok(file)) = (std::env::var("TIMING_BITCOIND"), std::env::var("TIMING_TXIDS")) else {
+            return;
+        };
+        let chain = crate::bitcoind_backend::BitcoindRpcBackend::new(url, "t", "t").unwrap();
+        let txids: Vec<[u8; 32]> = std::fs::read_to_string(file)
+            .unwrap()
+            .lines()
+            .map(|l| <bitcoin::Txid as std::str::FromStr>::from_str(l.trim()).unwrap().to_byte_array())
+            .collect();
+        let base = history([9; 32]);
+        let qb = LedgerOperation::tlv_decode(&base[1].message).unwrap();
+        let tip = crate::chain_backend::ChainBackend::get_tip_height(&chain).unwrap();
+        for (n, qbs) in [(300usize, 1usize), (150, 3)] {
+            let mut begins: HashMap<String, Vec<SignedLedgerUpdate>> = HashMap::new();
+            for l in 0..n {
+                let mut h = vec![base[0].clone()];
+                for q in 0..qbs {
+                    let mut op = qb.clone();
+                    if let LedgerOperation::QuorumBegin { new_outpoint_txid, .. } = &mut op {
+                        *new_outpoint_txid = txids[(l * qbs + q) % txids.len()];
+                    }
+                    h.push(update(q as u64 + 1, &op));
+                }
+                begins.insert(format!("l{l}"), h);
+            }
+            let mut marks = ScanMarks::default();
+            for pass in 0..3 {
+                let t = std::time::Instant::now();
+                let (_, seen, learned) = outpoint_check(&chain, &begins, &marks, tip).unwrap();
+                println!("TIMING {n} ledgers x {qbs} QuorumBegins, pass {pass}: {:?} ({} seen)", t.elapsed(), seen.len());
+                marks.seen = seen;
+                marks.known.extend(learned);
+            }
+        }
+    }
+
     /// The vault watch watches every QuorumBegin's vault, not the newest two (review 2026-12-22).
     #[test]
     fn every_quorum_begins_vault_is_watched() {
@@ -2387,17 +2466,24 @@ mod tests {
     /// saw unspent that the chain no longer gives, with no spend of it read, has the watch read again.
     #[test]
     fn a_vault_spent_unread_has_its_blocks_read_again() {
-        let (h, [_, v2, v3]) = three_vaults();
+        let (h, [v1, v2, v3]) = three_vaults();
         let begins: HashMap<String, Vec<SignedLedgerUpdate>> = [("l".to_string(), h)].into();
+        let known: std::collections::BTreeSet<String> = [v1, v2, v3].iter().map(outpoint_key).collect();
         let seen_at = |at: (u32, String)| ScanMarks {
             seen: [(outpoint_key(&v3), Seen { at, confirmed: Some((900, main_hash(900))) })].into(),
+            known: known.clone(),
             ..Default::default()
         };
         let back = |c: &Outputs, m: &ScanMarks| outpoint_check(c, &begins, m, c.tip).unwrap().0.map(|(h, _)| h);
         // healthy: unspent, and seen at the tip
         let c = Outputs { tip: 1000, fork: 2000, unspent: vec![(v3, 900)] };
-        let (b, seen) = outpoint_check(&c, &begins, &ScanMarks::default(), 1000).unwrap();
+        let quiet = ScanMarks { known: known.clone(), ..Default::default() };
+        let (b, seen, _) = outpoint_check(&c, &begins, &quiet, 1000).unwrap();
         assert_eq!((b, seen.get(&outpoint_key(&v3)).map(|e| e.confirmed.clone())), (None, Some(Some((900, main_hash(900))))));
+        // learned of now: read from its QuorumBegin's height, less the slack
+        let (b, _, learned) = outpoint_check(&c, &begins, &ScanMarks::default(), 1000).unwrap();
+        let qb_at = begins["l"][1].block_height;
+        assert_eq!((b.map(|(h, _)| h), learned.len()), (Some(qb_at - HEADER_SLACK), 3), "learned");
         // a reorganisation 40 deep took it, below the scan: from its confirmation
         let c = Outputs { tip: 1001, fork: 960, unspent: vec![] };
         assert_eq!(back(&c, &seen_at((1000, main_hash(1000)))), Some(900), "deep");
@@ -2411,11 +2497,28 @@ mod tests {
         let late = ScanMarks {
             settled: [(outpoint_key(&v2), (985, main_hash(985)))].into(),
             spent_by: [(outpoint_key(&v2), v3.txid.to_string())].into(),
+            known: known.clone(),
             ..Default::default()
         };
         assert_eq!(back(&c, &late), Some(985), "late");
-        // nothing seen, nothing read: no evidence, nothing read again (the limit)
-        assert_eq!(back(&c, &ScanMarks::default()), None, "no evidence");
+        // the newest vault unspent, but a coin of the operator's own, not V2's spend: V2, seen and gone,
+        // is still asked about
+        let c = Outputs { tip: 1005, fork: 2000, unspent: vec![(v3, 950)] };
+        let beside = ScanMarks {
+            seen: [(outpoint_key(&v2), Seen { at: (1000, main_hash(1000)), confirmed: Some((900, main_hash(900))) })].into(),
+            known: known.clone(),
+            ..Default::default()
+        };
+        assert_eq!(back(&c, &beside), Some(1001), "beside a vault funded otherwise");
+        // and where V3 is V2's read rotation, the walk stops there
+        let below = ScanMarks {
+            settled: [(outpoint_key(&v2), (940, main_hash(940)))].into(),
+            spent_by: [(outpoint_key(&v2), v3.txid.to_string())].into(),
+            seen: [(outpoint_key(&v1), Seen { at: (1000, main_hash(1000)), confirmed: None })].into(),
+            known: known.clone(),
+            ..Default::default()
+        };
+        assert_eq!(back(&c, &below), None, "stops below a read rotation");
     }
 
     #[test]
