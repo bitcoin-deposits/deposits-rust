@@ -112,9 +112,26 @@ impl LedgerView {
         }
     }
 
+    /// What came off the relays with each header key in its party's one form, as a node's relay
+    /// read is restored (`acceptance::key_forms_from`, `restored_update`): the keys the ledger read
+    /// so far seats are known first, and a key nobody names is even only where the `LedgerOpen`
+    /// came too. A parity copy of an update is that update (DEP-02 "Keys are compared by x"), and
+    /// anyone can have a relay hold the copy in its place: taken as it came, a wallet whose relays
+    /// held the `LedgerOpen` only as its copy said "verified through seq 0" of a ledger that went
+    /// on, with no balance on it (wallet_verify_tests, 2026-12-23). At the view's door, not in the
+    /// reader, which tells every copy it is handed from another.
+    fn in_form(&self, fresh: Vec<SignedLedgerUpdate>) -> Vec<SignedLedgerUpdate> {
+        use deposits_core::acceptance::{key_forms_from, opener, restored_update, seated_keys};
+        let seed = self.verified().map(|l| seated_keys(&l.state)).unwrap_or_default();
+        let forms = key_forms_from(&fresh, &seed);
+        let whole = opener(&fresh).is_some();
+        fresh.into_iter().map(|u| restored_update(u, &forms, whole)).collect()
+    }
+
     /// Take `fresh`, authentic and in the order to judge them, and keep those worth it. Whether
     /// everything has to be read again ([`deposits_core::chain::Taken::reread`]).
     fn take(&mut self, fresh: Vec<SignedLedgerUpdate>) -> bool {
+        let fresh = self.in_form(fresh);
         let (mut reread, mut whole, mut settled) = (false, false, false);
         let mut fresh = fresh.into_iter().peekable();
         loop {
