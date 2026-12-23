@@ -1623,7 +1623,16 @@ fn newest_quorum_begin(
 ) -> Option<LedgerOperation> {
     updates
         .iter()
-        .filter(|u| by.is_none_or(|k| u.operator_id == *k && u.verify_operator_signature().is_ok()))
+        // by x: a window of a ledger we do not hold names no forms, so its header keys came restored
+        // to the even one, and an odd-keyed operator's own QuorumBegin was not its (no collateral
+        // read, no stranger of an odd key ever seated; acquisition_tests, on this branch since the
+        // windowed restore)
+        .filter(|u| {
+            by.is_none_or(|k| {
+                deposits_core::acceptance::same_party(&u.operator_id, k)
+                    && u.verify_operator_signature().is_ok()
+            })
+        })
         .filter_map(|u| match LedgerOperation::tlv_decode(&u.message) {
             Ok(op @ LedgerOperation::QuorumBegin { .. }) => Some((u.sequence_number, op)),
             _ => None,
