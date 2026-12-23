@@ -400,6 +400,8 @@ pub struct DepositsHandler {
     /// read back from the relays in this process, or read back and not followed
     /// ([`Self::own_ledger_refusal`]).
     pub own_unread: Mutex<HashMap<String, String>>,
+    /// Ledgers of ours opened in this process: relays that hold nothing of one are no surprise.
+    pub opened_here: Mutex<std::collections::HashSet<String>>,
     /// The splice a pending rotation spends (txid internal order, vout, sats).
     pub pending_rotation_splices: Mutex<HashMap<String, ([u8; 32], u32, u64)>>,
 
@@ -719,6 +721,7 @@ impl DepositsHandler {
             pending_rotation_cutoffs: Mutex::new(HashMap::new()),
             requested_splices: Mutex::new(HashMap::new()),
             own_unread: Mutex::new(own_unread),
+            opened_here: Mutex::new(std::collections::HashSet::new()),
             pending_rotation_splices: Mutex::new(HashMap::new()),
             inflight_rotations: Mutex::new(HashMap::new()),
             pending_rotation_plans: Mutex::new(HashMap::new()),
@@ -4251,6 +4254,17 @@ impl DepositsHandler {
     /// behind what we signed (an older backup, a lost write) would otherwise have us sign a
     /// sequence a second time: an Equivocation (DEP-06 proof 3). As cl-deposits'
     /// read-own-ledger-back.
+    /// A ledger of ours opened in this process is read back like any other before its next
+    /// signature: from an empty data dir, at the block it was first opened at, it is the same
+    /// ledger again, and the relays hold what the key signed on it.
+    pub fn own_ledger_opened(&self, ledger_id: &str) {
+        self.opened_here.lock().unwrap().insert(ledger_id.to_string());
+        self.own_unread
+            .lock()
+            .unwrap()
+            .insert(ledger_id.to_string(), OWN_NOT_READ_YET.to_string());
+    }
+
     pub fn own_ledger_refusal(&self, ledger_id: &str) -> Option<String> {
         self.own_unread.lock().unwrap().get(ledger_id).map(|why| {
             format!(
@@ -4311,6 +4325,10 @@ impl DepositsHandler {
                         &ledger_id[..16.min(ledger_id.len())]
                     );
                 }
+            }
+            if fetched.is_empty() && tip == 0 && self.opened_here.lock().unwrap().contains(ledger_id) {
+                // opened in this process and nothing of it anywhere: a new ledger
+                return None;
             }
             if fetched.is_empty() {
                 return match mark {

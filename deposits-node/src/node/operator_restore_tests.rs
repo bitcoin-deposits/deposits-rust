@@ -872,14 +872,17 @@ async fn a_mark_with_no_ledger_signs_nothing_on_it() {
             assert!(op2.node.get_ledger(&id).is_none(), "the refused ledger is not held");
             assert!(!second.0, "{second:?}");
             assert!(twice.is_empty(), "{twice:?}");
-        } else {
-            // no mark: the relays hold the ledger, and it is read back before anything is signed
-            assert!(twice.is_empty(), "{twice:?}");
             assert!(
                 held.iter().all(|u| u.verify_operator_signature().is_err()
                     || full.iter().any(|f| f.content_hash == u.content_hash)),
                 "nothing new is signed at or below the mark"
             );
+        } else {
+            // no mark: the relays hold the ledger; it is taken back whole before anything is
+            // signed, and the next update is at sequence 4
+            assert!(twice.is_empty(), "{twice:?}");
+            assert!(second.0, "{second:?}");
+            assert_eq!(held.iter().map(|u| u.sequence_number).collect::<Vec<_>>(), vec![0, 1, 2, 3, 4]);
         }
     }
 }

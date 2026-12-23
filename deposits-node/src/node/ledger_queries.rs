@@ -51,9 +51,25 @@ impl Node {
     /// `collateral_bps` is reserved for callers that supply a pre-known
     /// split; under the genesis-only flow the first `quorum begin` is
     /// authoritative, so this is currently unused.
-    /// [`Self::open_ledger`] as a running node does it (stub).
+    /// [`Self::open_ledger`] as a running node does it: the ledger is then read back from the
+    /// relays before anything more is signed on it. Its id is our key, `genesis:<key>` and the
+    /// block height, so a node restored with an empty data dir that opens a ledger at the block
+    /// it first did has the same ledger, at sequence 0, and would sign its sequence 1 a second
+    /// time. Where the relays hold more of it than we could follow, this is an error and nothing
+    /// is signed on it.
     pub(crate) async fn open_ledger_read(&self, collateral_bps: Option<u16>) -> Result<Ledger, Error> {
-        self.open_ledger(collateral_bps)
+        let ledger = self.open_ledger(collateral_bps)?;
+        let id = ledger.ledger_id_hex();
+        self.handler.own_ledger_opened(&id);
+        let read = self.catch_up_owned_ledger(&id).await;
+        if let Some(why) = self.handler.own_ledger_refusal(&id) {
+            return Err(Error::Protocol(format!(
+                "ledger {} is held and not signed on: {why}{}; it is read again at the next start",
+                &id[..16.min(id.len())],
+                read.err().map(|e| format!(" ({e})")).unwrap_or_default()
+            )));
+        }
+        self.get_ledger(&id).ok_or_else(|| Error::Protocol("the opened ledger is gone".into()))
     }
 
     pub fn open_ledger(&self, _collateral_bps: Option<u16>) -> Result<Ledger, Error> {

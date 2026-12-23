@@ -1119,7 +1119,7 @@ impl Node {
             .and_then(|v| v.as_u64())
             .map(|v| v as u16);
 
-        let ledger = match self.open_ledger(collateral_bps) {
+        let ledger = match self.open_ledger_read(collateral_bps).await {
             Ok(l) => l,
             Err(e) => return (false, None, Some(format!("open_ledger: {}", e))),
         };
