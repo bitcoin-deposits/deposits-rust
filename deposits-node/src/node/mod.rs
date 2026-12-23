@@ -1002,6 +1002,8 @@ mod manifests;
 mod relays_gone;
 #[cfg(test)]
 mod manifests_tests;
+#[cfg(test)]
+mod self_by_x_tests;
 mod missed;
 #[cfg(test)]
 mod missed_tests;

@@ -1,0 +1,408 @@
+//! A node knows itself, and its seat, by the x-coordinate of its key (DEP-02 "Keys are compared by
+//! x"). An operator may write a member's key into a `QuorumAddMember` / `QuorumBegin` in the parity
+//! that member's node does not use. The vault's scripts are x-only, so the member's key IS in the
+//! vault, and its node must act as the member it is: by whole nodes (test_net.rs).
+
+use super::acquisition_rules::VaultSpec;
+use super::acquisition_tests::{add, begin, kp};
+use super::test_net::{ask, Chain, FakeChain, TestNet, TestNode};
+use bitcoin::secp256k1::{Keypair, Message, PublicKey, Secp256k1};
+use bitcoin::{OutPoint, Transaction};
+use deposits_core::messages::{LedgerOperation, QuorumMemberRef};
+use deposits_core::{CosignEntry, SignedLedgerUpdate, TlvDecode, TlvEncode};
+
+const RES: u64 = 20_000_000_000;
+const EXPIRY: u32 = 1000;
+
+fn flip(k: &PublicKey) -> PublicKey {
+    let mut b = k.serialize();
+    b[0] ^= 1;
+    PublicKey::from_slice(&b).unwrap()
+}
+
+fn x(k: &PublicKey) -> [u8; 32] {
+    k.x_only_public_key().0.serialize()
+}
+
+/// `Chain::push`, each cosigner's entry under the key given for it.
+fn push(c: &mut Chain, by: &Keypair, op: LedgerOperation, height: u32, cosigners: &[(Keypair, PublicKey)]) {
+    let secp = Secp256k1::new();
+    let mut u = SignedLedgerUpdate {
+        message: op.tlv_encode(),
+        message_type: op.message_type(),
+        operator_id: by.public_key(),
+        ledger_id: c.id,
+        sequence_number: c.updates.last().map_or(0, |u| u.sequence_number + 1),
+        previous_hash: c.tip(),
+        content_hash: [0; 32],
+        block_height: height,
+        block_hash: FakeChain::hash_at(height),
+        operator_signature: [0; 64],
+        cosignatures: Vec::new(),
+    };
+    for (k, named) in cosigners {
+        let msg = Message::from_digest(u.cosign_digest(&[0; 32]));
+        u.cosignatures.push(CosignEntry {
+            cosigner_pubkey: *named,
+            cosign_signature: secp.sign_schnorr_no_aux_rand(&msg, k).serialize(),
+            member_ledger_hash: [0; 32],
+        });
+    }
+    u.operator_signature = secp
+        .sign_schnorr_no_aux_rand(&Message::from_digest(u.operator_digest()), by)
+        .serialize();
+    u.content_hash = u.compute_hash();
+    c.updates.push(u);
+}
+
+/// An operator and three members, all running, on a ledger with a funded vault and one deposit.
+/// Member 0 is seated only under the other parity of its key: `seat`.
+struct Seated {
+    net: TestNet,
+    op: TestNode,
+    ms: Vec<TestNode>,
+    seeds: Vec<u8>,
+    id: String,
+    chain: Chain,
+    deposit: String,
+    seat: PublicKey,
+    vault: OutPoint,
+}
+
+impl Seated {
+    /// `odd`: member 0's own key is a 03 key (seated as 02); else a 02 key (seated as 03).
+    async fn new(odd: bool) -> Self {
+        static WORLDS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(7000);
+        let n = WORLDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let net = TestNet::new(100).await;
+        net.chain.world.store(n, std::sync::atomic::Ordering::Relaxed);
+        let mut op = net.node(1).await;
+        let (mut ms, mut seeds) = (Vec::new(), Vec::new());
+        for seed in 10.. {
+            let m = net.node(seed).await;
+            // member 0 of the parity asked for; the others as they come
+            if !ms.is_empty() || (m.pk().serialize()[0] == 3) == odd {
+                ms.push(m);
+                seeds.push(seed);
+            }
+            if ms.len() == 3 {
+                break;
+            }
+        }
+        let seat = flip(&ms[0].pk());
+        let own = |t: &TestNode| Chain::open(&t.kp, "bcrt1qown", 0, 0);
+        let named: Vec<(Keypair, PublicKey, String)> = ms
+            .iter()
+            .enumerate()
+            .map(|(i, m)| (m.kp, if i == 0 { seat } else { m.pk() }, hex::encode(own(m).id)))
+            .collect();
+        let mut c = Chain::open(&op.kp, &format!("bcrt1qseated{n}"), RES, RES);
+        for (k, name, lid) in &named {
+            let mut o = add(&c, &op.kp, k, lid, None);
+            if let LedgerOperation::QuorumAddMember { quorum_member, .. } = &mut o {
+                *quorum_member = *name;
+            }
+            c.push(&op.kp, o, 20, &[]);
+        }
+        let spec = VaultSpec {
+            members: named.iter().map(|(_, k, _)| k.to_string()).collect(),
+            quorum_expiry: EXPIRY,
+            ledger_hash: hex::encode(c.tip()),
+            protocol_version: deposits_core::ruleset::CURRENT.into(),
+        };
+        let out = spec.output(&op.pk(), bitcoin::Network::Regtest).unwrap();
+        let vault = net.chain.fund(out.script_pubkey(), 2 * RES / 1000);
+        let refs = named
+            .iter()
+            .map(|(_, k, l)| QuorumMemberRef::new(*k, l.clone()))
+            .collect();
+        let signers: Vec<(Keypair, PublicKey)> = named.iter().map(|(k, n, _)| (*k, *n)).collect();
+        push(&mut c, &op.kp, begin(out.address.to_string(), vault, &spec, refs, RES, RES), 21, &signers);
+        let descriptor = format!("pk({})", kp(99).public_key());
+        let deposit_id = deposits_core::compute_deposit_id(&descriptor);
+        push(
+            &mut c,
+            &op.kp,
+            LedgerOperation::DepositOpen {
+                deposit_id,
+                descriptor,
+                fees: None,
+                transfer_fees: None,
+                payment_hash: None,
+                invoice: None,
+                cosigner_guarantee_signature: None,
+                receive_requires_sig: false,
+                fee_change_after_blocks: None,
+                fee_change_notice_blocks: None,
+                fee_change_limit_bps: None,
+                commitment: None,
+            },
+            30,
+            &signers,
+        );
+        let id = hex::encode(c.id);
+        op.hold(&c);
+        op.start().await;
+        for m in &mut ms {
+            net.chain.fund(m.script(), 60_000_000);
+            let mut mine = own(m);
+            mine.push(
+                &m.kp,
+                LedgerOperation::QuorumJoin {
+                    operator_id: op.kp.public_key(),
+                    ledger_id: id.clone(),
+                    membership_expires: EXPIRY,
+                },
+                22,
+                &[],
+            );
+            m.hold(&mine);
+            m.hold(&c);
+            m.start().await;
+            m.node.subscribe_to_ledger(&id).await.unwrap();
+        }
+        let s = Seated {
+            net,
+            op,
+            ms,
+            seeds,
+            id,
+            deposit: hex::encode(deposit_id),
+            chain: c,
+            seat,
+            vault,
+        };
+        for u in &s.chain.updates {
+            s.op.node.nostr.broadcast_ledger_update_at(u, None).await.unwrap();
+        }
+        s
+    }
+
+    fn mine(&self, n: u32) {
+        let mut all: Vec<&TestNode> = self.ms.iter().collect();
+        all.push(&self.op);
+        self.net.mine(n, &all);
+    }
+
+    /// The operator credits the deposit on its word, and its quorum cosigns: the update.
+    async fn credit(&self) -> SignedLedgerUpdate {
+        let params = serde_json::json!({"deposit_id": self.deposit, "amount_msats": 1_000_000, "invoice_id": "nothing"});
+        let r = ask(&self.net, &self.op.kp.secret_key(), &self.id, "deposit_credit", params, 30)
+            .await
+            .expect("the operator answers");
+        assert!(r.success, "{:?}", r.error);
+        self.op.ledger(&self.id).history.last().unwrap().clone()
+    }
+
+    /// One pass of a member's own work on a lapsed quorum, as its main loop runs it.
+    async fn pass(&self, m: &TestNode) {
+        m.node.wallet.fetch_block_info().unwrap();
+        m.node.auto_dispute_expired_quorums().await;
+    }
+
+    /// The fork of member `m`'s own that it knows of, as held.
+    fn fork(&self, m: &TestNode) -> Option<deposits_core::ledger::Ledger> {
+        let k = m.node.handler.find_our_fork(&self.id)?;
+        let l = m.node.handler.ledgers.lock().unwrap().get(&k)?.clone();
+        let l = l.read().unwrap().clone();
+        // "ours over another key's": what it returns may be somebody else's
+        (x(&l.state.parent_pubkey) == x(&m.pk())).then_some(l)
+    }
+}
+
+fn count(history: &[SignedLedgerUpdate], by: &PublicKey, is: fn(&LedgerOperation) -> bool) -> usize {
+    history
+        .iter()
+        .filter(|u| x(&u.operator_id) == x(by))
+        .filter(|u| LedgerOperation::tlv_decode(&u.message).is_ok_and(|o| is(&o)))
+        .count()
+}
+
+fn enters(o: &LedgerOperation) -> bool {
+    matches!(o, LedgerOperation::DisputeEnter { .. })
+}
+
+fn arms(o: &LedgerOperation) -> bool {
+    matches!(o, LedgerOperation::DisputeArmed { .. })
+}
+
+/// (a) (b): the member seated under its other form holds its seat and cosigns as a member, under the
+/// key the ledger names for it.
+async fn cosigns(odd: bool) {
+    let s = Seated::new(odd).await;
+    let m = &s.ms[0];
+    assert_eq!(m.pk().serialize()[0] == 3, odd);
+    let held = m.ledger(&s.id);
+    assert!(
+        held.state.quorum_members.iter().any(|q| q.pubkey == s.seat)
+            && !held.state.quorum_members.iter().any(|q| q.pubkey == m.pk()),
+        "the ledger seats it once, in the other form"
+    );
+    let u = s.credit().await;
+    let named: Vec<PublicKey> = u.cosignatures.iter().map(|c| c.cosigner_pubkey).collect();
+    assert!(
+        named.iter().any(|k| x(k) == x(&m.pk())),
+        "(b) the member seated under its other form cosigned the credit: {named:?}"
+    );
+    assert!(named.contains(&s.seat), "(b) under the key the ledger names for it: {named:?}");
+    assert!(
+        u.cosignatures.iter().all(|c| u.cosignature_verifies(c)),
+        "(b) and every cosignature verifies"
+    );
+    let seats: Vec<PublicKey> = held.state.quorum_members.iter().map(|q| q.pubkey).collect();
+    assert_eq!(u.verify_cosign_signatures(&seats, 3), Ok(()), "(b) all three seats cosigned");
+    // (e) its replica took the update the judges will read
+    for _ in 0..40 {
+        if m.ledger(&s.id).history.last().map(|l| l.sequence_number) == Some(u.sequence_number) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(m.ledger(&s.id).history.last().unwrap().compute_hash(), u.compute_hash());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_02_member_seated_as_03_cosigns_as_the_member_it_is() {
+    cosigns(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_03_member_seated_as_02_cosigns_as_the_member_it_is() {
+    cosigns(true).await;
+}
+
+/// (c) (d) (e): at a lapse it enters and arms for its ledger; after a restart and a re-read from the
+/// relay it knows its fork, its entry and its arm and makes no second one; its replica, the other
+/// members and a judge that reads only the relay name it alike, and the confiscation it takes part
+/// in is excused.
+async fn disputes(odd: bool) {
+    let mut s = Seated::new(odd).await;
+    let me = s.ms[0].pk();
+    s.net.chain.mine(EXPIRY + 145 - s.net.chain.tip());
+    s.mine(1);
+    for _ in 0..3 {
+        for m in &s.ms {
+            s.pass(m).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+    let f = s.fork(&s.ms[0]).expect("(c) it entered a dispute for the ledger it is seated on");
+    assert_eq!(count(&f.history, &me, enters), 1, "(c) one entry");
+    assert_eq!(count(&f.history, &me, arms), 1, "(c) and one arm");
+    assert_eq!(
+        f.state.parent_pubkey, s.seat,
+        "(c) its fork is written under the key the ledger names for it"
+    );
+    s.mine(1);
+    // (e) what the others and a judge that reads only the relay see of it
+    let judge = s.net.node(77).await;
+    for (who, n) in [("a member", &s.ms[1]), ("a judge", &judge), ("itself", &s.ms[0])] {
+        let ups = n.node.fetch_settled_updates(&s.id).await;
+        let armers = super::armers::collect_armers(&ups);
+        let mine: Vec<PublicKey> = armers.iter().map(|a| a.key).filter(|k| x(k) == x(&me)).collect();
+        assert_eq!(mine, [s.seat], "(e) {who} sees it among the armers once, as the ledger names it");
+        assert_eq!(armers.len(), 3, "(e) {who} sees three armers");
+    }
+    // (d) the process ends; another reads its data dir, and then the relay
+    let seed = s.seeds[0];
+    let old = s.ms.remove(0);
+    drop(old);
+    let mut again = s.net.node(seed).await;
+    assert_eq!(again.pk(), me);
+    again.start().await;
+    again.node.subscribe_to_ledger(&s.id).await.unwrap();
+    s.ms.insert(0, again);
+    let f = s.fork(&s.ms[0]).expect("(d) after a restart it knows its fork");
+    assert_eq!((count(&f.history, &me, enters), count(&f.history, &me, arms)), (1, 1));
+    for _ in 0..2 {
+        s.pass(&s.ms[0]).await;
+        s.ms[0].node.auto_rearm_disputes().await;
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+    let ups = judge.node.fetch_settled_updates(&s.id).await;
+    assert_eq!(count(&ups, &me, enters), 1, "(d) no second entry after the restart and the re-read");
+    assert_eq!(count(&ups, &me, arms), 1, "(d) and no second arm");
+    let forks = {
+        let ledgers = s.ms[0].node.handler.ledgers.lock().unwrap();
+        ledgers
+            .iter()
+            .filter(|(k, l)| k.len() > 64 && k.starts_with(&s.id) && x(&l.read().unwrap().state.parent_pubkey) == x(&me))
+            .count()
+    };
+    assert_eq!(forks, 1, "(d) it holds one fork of its own");
+    // it takes part: a confiscation with its arm in the draw, signed by it, is excused by a judge
+    s.mine(5);
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(300);
+    let taken = |s: &Seated| -> Option<Transaction> { s.net.chain.spender(s.vault) };
+    while taken(&s).is_none() && std::time::Instant::now() < until {
+        s.ms[0].node.initiate_confiscations().await;
+        s.ms[0].node.collect_confiscation_signatures().await;
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    let tx = taken(&s).expect("(e) the member seated under its other form confiscates with the others");
+    s.mine(1);
+    let h = s.net.chain.tip();
+    assert!(
+        judge.node.authorised_confiscation_spend(&s.id, &tx, Some(h)).await,
+        "(e) and a judge that reads only the relay excuses it"
+    );
+}
+
+/// (d) with nothing kept: a new process of the member's key that holds the ledger and none of its
+/// fork reads the relay, where its entry and its arm are under the key the ledger names for it.
+/// It knows them for its own and neither enters nor arms again.
+async fn reads_its_dispute_back(odd: bool) {
+    let s = Seated::new(odd).await;
+    let me = s.ms[0].pk();
+    s.net.chain.mine(EXPIRY + 145 - s.net.chain.tip());
+    s.mine(1);
+    for _ in 0..3 {
+        for m in &s.ms {
+            s.pass(m).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+    s.mine(1);
+    let judge = s.net.node(77).await;
+    let ups = judge.node.fetch_settled_updates(&s.id).await;
+    assert_eq!((count(&ups, &me, enters), count(&ups, &me, arms)), (1, 1), "it entered and armed");
+    let elsewhere = s.net.on(s.net.relay.clone());
+    let mut fresh = elsewhere.node(s.seeds[0]).await;
+    assert_eq!(fresh.pk(), me);
+    fresh.hold(&Chain::open(&fresh.kp, "bcrt1qown", 0, 0));
+    fresh.hold(&s.chain);
+    fresh.start().await;
+    fresh.node.subscribe_to_ledger(&s.id).await.unwrap();
+    for _ in 0..3 {
+        s.pass(&fresh).await;
+        fresh.node.auto_rearm_disputes().await;
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+    let ups = judge.node.fetch_settled_updates(&s.id).await;
+    assert_eq!(
+        (count(&ups, &me, enters), count(&ups, &me, arms)),
+        (1, 1),
+        "(d) it read its entry and its arm back and made no second one"
+    );
+    assert!(s.fork(&fresh).is_some(), "(d) and holds its fork again");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_02_member_seated_as_03_reads_its_dispute_back_from_the_relay() {
+    reads_its_dispute_back(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_03_member_seated_as_02_reads_its_dispute_back_from_the_relay() {
+    reads_its_dispute_back(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_02_member_seated_as_03_disputes_arms_and_knows_its_fork_again() {
+    disputes(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_03_member_seated_as_02_disputes_arms_and_knows_its_fork_again() {
+    disputes(true).await;
+}
