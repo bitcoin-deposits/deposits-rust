@@ -1,5 +1,5 @@
 {
-  "about": "DEP-03 'A re-sent update is labelled': the tags of a Kind 9100 event carrying `update`, published by its signer (`own`) and re-sent under another's key (`resent`): t is the operation's number, or r and the number. `reads`: the t values a judge asks a member's own acts by, and everyone's.",
+  "about": "DEP-03 'A re-sent update is labelled': the tags of a Kind 9100 event carrying `update`, published by its signer (`own`) and re-sent under another's key (`resent`): t is the operation's number, or r and the number. `reads`: the t values a judge asks a member's own acts by, and everyone's. `urgency`: where an outbox puts the event when much waits, as its signer publishes it and re-sent (0: a dispute act or a challenge, first; 2: any other update).",
   "cases": [
     {
       "update": "0021031b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f0220910d92d1a1b5224681e5b03ce57d740bce60251d0e6b76c4d328e95ab0b6aa93040800000000000000010620c2d44f1bd348f1fbe2b6527fb60b89910483b1ca41d65b743e48ebf8aded0c61080300013c0a04000000640c2029c6cf7c6224e18387a54e46051bfc51fa6a61aa59bdc3dbb4117dd6c83354541440130fa1a058a743423c8860809bda6c8c3806a428a1ec4b9031486d9ab80eaf9d70d8542f252bd6fc994589cbf0c541fabfe04cf6667d396e52fc90d3f24fddc1",
@@ -30,7 +30,11 @@
           "t",
           "r60"
         ]
-      ]
+      ],
+      "urgency": {
+        "own": 2,
+        "resent": 2
+      }
     },
     {
       "update": "0021024d4b6cd1361032ca9bd2aeb9d900aa4d45d9ead80ac9423374c451a7254d07660220910d92d1a1b5224681e5b03ce57d740bce60251d0e6b76c4d328e95ab0b6aa930408000000000000000206206199dfa754ba762cfc2f5f1a1d84814ded1dd263a94a9a5eb564e32ca6b68154081d000136640e71756f72756d5f65787069726564660800000000000000000a04000000640c2029c6cf7c6224e18387a54e46051bfc51fa6a61aa59bdc3dbb4117dd6c83354541440eb4b1c0a8a8fdb9cea2d036da00d5a89d66bc6cb44c0f4d5635569c8130433aa2578ad54d210a8afc68ae2d57cfde389e33fb2fb7f09d3db06f5873ba1e094b7",
@@ -61,7 +65,11 @@
           "t",
           "r54"
         ]
-      ]
+      ],
+      "urgency": {
+        "own": 0,
+        "resent": 0
+      }
     }
   ],
   "reads": {
