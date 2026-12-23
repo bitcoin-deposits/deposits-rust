@@ -367,14 +367,16 @@ async fn read_whole_does_not_assume_a_relay_cap() {
     let f = nostr_sdk::Filter::new()
         .kind(Kind::Custom(9100))
         .custom_tag(nostr_sdk::SingleLetterTag::lowercase(nostr_sdk::Alphabet::D), [&l[..16]]);
-    for cap in [1usize, 20, 99, 100, 500] {
+    for cap in [1usize, 19, 20, 21, 99, 100, 500] {
         // one crowded second (300), and an older one: crowded unless the relay gives all 301
         let mut held: Vec<Event> = (0..300).map(|i| ev(now - 5, i)).collect();
         let target = ev(now - 50, 9999);
         held.push(target.clone());
         // and 40 seconds of one event each: whole, unless the relay gives one at a time
         let spread: Vec<Event> = (0..40).map(|i| ev(now - 1000 - i, 20_000 + i)).collect();
-        for (name, held, whole) in [("crowded", held, cap > 300), ("spread", spread, cap > 1)] {
+        // a relay giving fewer than RELAY_GIVES_AT_LEAST is seen to, and cannot be read whole
+        let k = crate::nostr::RELAY_GIVES_AT_LEAST;
+        for (name, held, whole) in [("crowded", held, cap > 300), ("spread", spread, cap >= k)] {
             let n = held.len();
             let url = super::test_net::spawn_small_relay(held, u64::MAX, cap).await;
             let t = crate::nostr::NostrTransport::new(
@@ -495,11 +497,21 @@ async fn a_co_disputant_cannot_crowd_out_the_ad_naming_a_delegate() {
         "member_pubkey": hex::encode(kp(11).public_key().serialize()),
         "ledger_id": l, "preimage_hex": hex::encode(pre_a), "signature": "00".repeat(64),
     });
-    let real = EventBuilder::new(Kind::Custom(REVEAL), content.to_string())
-        .tag(Tag::parse(["l", &l]).unwrap())
-        .tag(Tag::parse(["d", &l[..16]]).unwrap())
-        .custom_created_at((now - 10).into())
-        .sign_with_keys(&delegate)
+    // in the stranger's crowded second, past what the relay gives of it (ids order a second)
+    let flood = reveal_flood(&l, now - 10);
+    let mut ids: Vec<_> = flood.iter().map(|e| e.id).collect();
+    ids.sort();
+    let real = (0u64..)
+        .map(|nonce| {
+            EventBuilder::new(Kind::Custom(REVEAL), content.to_string())
+                .tag(Tag::parse(["l", &l]).unwrap())
+                .tag(Tag::parse(["d", &l[..16]]).unwrap())
+                .tag(Tag::parse(["n", &nonce.to_string()]).unwrap())
+                .custom_created_at((now - 10).into())
+                .sign_with_keys(&delegate)
+                .unwrap()
+        })
+        .find(|e| e.id > ids[520])
         .unwrap();
     let op = |k: u8| Keys::new(nostr_sdk::SecretKey::from_slice(&kp(k).secret_key().secret_bytes()).unwrap());
     let (op_a, op_m) = (op(11), op(13));
@@ -513,7 +525,7 @@ async fn a_co_disputant_cannot_crowd_out_the_ad_naming_a_delegate() {
         .sign_with_keys(k)
         .unwrap()
     };
-    let mut held = reveal_flood(&l, now - 10);
+    let mut held = flood;
     held.push(real.clone());
     held.push(ad_of(&op_a, "ef".repeat(32), now - 5000, Some("02".to_string() + &delegate.public_key().to_hex())));
     held.push(reveal_by(13, &l, &pre_m));
@@ -601,4 +613,43 @@ async fn a_relay_giving_one_at_a_time_is_cannot_tell_quickly() {
     let r = crate::nostr::read_whole(t.fetch_client(), &of_tag("dddd"), 5_000, 64 << 20).await.unwrap();
     assert!(!r.finished);
     assert!(from.elapsed() < std::time::Duration::from_secs(10), "{:?}", from.elapsed());
+}
+
+/// RELAY_GIVES_AT_LEAST (20, decision 72): a single event, and 19 in one second, are whole; 20 in
+/// one second from a relay that gives 20 at once is not (cl-deposits: `*least-cap*`, the same).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fewer_than_a_relay_must_give_is_all_there_is() {
+    let now = nostr_sdk::Timestamp::now().as_u64();
+    let keys = Keys::generate();
+    for (tag, n, cap, whole) in [("e1", 1u64, 500usize, true), ("e19", 19, 500, true), ("e20", 20, 20, false)] {
+        let held: Vec<Event> = (0..n).map(|i| tagged(tag, &keys, now - 77, i)).collect();
+        let url = super::test_net::spawn_small_relay(held, u64::MAX, cap).await;
+        let t = reader(&url).await;
+        let r = crate::nostr::read_whole(t.fetch_client(), &of_tag(tag), 5_000, 64 << 20).await.unwrap();
+        assert_eq!((r.events.len() as u64, r.finished), (n, whole), "{n} in one second, cap {cap}");
+    }
+}
+
+/// vectors/relay_gives_at_least.json (cl-deposits: the missed gate of the same name): what a
+/// reader may call whole from a relay that gives `cap` at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn relay_gives_at_least_vector() {
+    let v: serde_json::Value =
+        serde_json::from_str(include_str!("../../tests/vectors/relay_gives_at_least.json")).unwrap();
+    assert_eq!(v["least_cap"].as_u64(), Some(crate::nostr::RELAY_GIVES_AT_LEAST as u64));
+    let now = nostr_sdk::Timestamp::now().as_u64();
+    let keys = Keys::generate();
+    for (i, c) in v["cases"].as_array().unwrap().iter().enumerate() {
+        let n = |k: &str| c[k].as_u64().unwrap();
+        let tag = format!("v{i}");
+        let mut held: Vec<Event> = (0..n("in_one_second")).map(|j| tagged(&tag, &keys, now - 100, j)).collect();
+        held.extend((0..n("older")).map(|j| tagged(&tag, &keys, now - 200 - j, 1000 + j)));
+        let url = super::test_net::spawn_small_relay(held, u64::MAX, n("cap") as usize).await;
+        let t = reader(&url).await;
+        let r = crate::nostr::read_whole(t.fetch_client(), &of_tag(&tag), 5_000, 64 << 20).await.unwrap();
+        assert_eq!(r.finished, c["whole"].as_bool().unwrap(), "{}", c["name"]);
+        if r.finished {
+            assert_eq!(r.events.len() as u64, n("in_one_second") + n("older"), "{}", c["name"]);
+        }
+    }
 }

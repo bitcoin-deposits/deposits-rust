@@ -477,6 +477,28 @@ pub struct RevealRead {
     pub everyone_whole: bool,
 }
 
+/// The fewest events a relay a node reads MUST give in one answer to any filter (DEP-04, "A read
+/// that must be whole is by name"; decision 72, cl-deposits `*least-cap*`): a page shorter than
+/// asked and shorter than this is all the relay holds there. A relay seen giving fewer where more
+/// existed cannot be read whole, for the rest of the process.
+pub const RELAY_GIVES_AT_LEAST: usize = 20;
+
+/// Relays (by URL) seen giving fewer than [`RELAY_GIVES_AT_LEAST`] where more existed.
+fn too_small() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
+    static M: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
+    M.get_or_init(Default::default)
+}
+
+fn seen_too_small(url: &str, gave: usize) {
+    if too_small().lock().unwrap().insert(url.to_string()) {
+        tracing::warn!(
+            "relay {url} gave {gave} where more existed, fewer than the {RELAY_GIVES_AT_LEAST} a \
+             relay must give at once: its reads are not whole from now on"
+        );
+    }
+}
+
 /// What [`read_whole`] read. `finished`: there is no more; else the bounds given were reached.
 pub struct WholeRead {
     pub events: Vec<Event>,
@@ -508,15 +530,18 @@ pub async fn read_whole(
         }
         asked = true;
         let url = relay.url().to_string();
-        // No relay is assumed to give any number at once, nor the same number to every filter or
-        // every time: what this relay gave this filter in this read is all that is known of its cap.
+        // A relay gives at least RELAY_GIVES_AT_LEAST at once; beyond that nothing is assumed, nor
+        // the same to every filter or every time: what it gave this filter in this read is all
+        // that is known of its cap.
         let mut gave = 0usize;
+        if too_small().lock().unwrap().contains(&url) {
+            out.finished = false;
+        }
         // Requests to this relay in this read, and the most it may take: one too small to read
         // whole says so soon, not after thousands of pages.
         let (mut reqs, most_reqs) = (0usize, 16 + 3 * max_events.div_ceil(32));
-        // The oldest seconds already asked for alone, and the sizes already probed for.
-        let (mut confirmed, mut probed) =
-            (std::collections::HashSet::new(), std::collections::HashSet::new());
+        // The oldest seconds already asked for alone.
+        let mut confirmed = std::collections::HashSet::new();
         let (mut here, mut bytes) = (std::collections::HashSet::new(), 0);
         let mut until: Option<Timestamp> = None;
         let (mut page, mut starved) = (8usize, 0);
@@ -539,7 +564,7 @@ pub async fn read_whole(
                 out.finished = false;
                 break;
             }
-            if reqs >= most_reqs || (reqs >= 16 && gave <= 1) {
+            if reqs >= most_reqs {
                 tracing::warn!(
                     "relay {url} gives too few at once to be read whole ({gave} at most, {reqs} \
                      requests): cannot tell"
@@ -576,12 +601,31 @@ pub async fn read_whole(
             let before = here.len();
             take!(got);
             let fresh = here.len() > before;
-            if n < limit {
-                // Fewer than asked: all there is, or cut at a cap not known. Its oldest second,
-                // asked for alone: fewer than this relay has given this filter in one answer is all
-                // of that second. As many is either; then the filter's newest one more, from any
-                // second: if that comes, the relay gives more than the second held. Else that second
-                // may hold more than we can see. Then what is older is read on, to an empty page.
+            if n < limit && n < RELAY_GIVES_AT_LEAST {
+                // Fewer than asked and than any relay gives at once: all it holds there. Below it
+                // must be nothing; if something is, the relay gave fewer than it must.
+                if oldest.as_u64() == 0 {
+                    break;
+                }
+                reqs += 1;
+                let below = base.clone().limit(1).until(oldest - 1u64);
+                let Ok(older) = fetch_page(&relay, below, PAGE_TIME).await else {
+                    return Err(cut("a page was cut"));
+                };
+                if older.is_empty() {
+                    break;
+                }
+                // What it holds cannot be read whole from it: said at once, not after a page an event.
+                seen_too_small(&url, n);
+                out.finished = false;
+                take!(older);
+                break;
+            } else if n < limit {
+                // Fewer than asked: all there is, or cut at a cap above RELAY_GIVES_AT_LEAST. Its
+                // oldest second, asked for alone: fewer than RELAY_GIVES_AT_LEAST, or than this
+                // relay gave this filter in one answer of this read, is all of that second; else it
+                // may hold more than we see (cl-deposits: a one-second page of *least-cap* or more
+                // is :crowded). Then what is older is read on, to an empty page.
                 if confirmed.insert(oldest) {
                     reqs += 1;
                     let one = base.clone().limit(limit).since(oldest).until(oldest);
@@ -589,17 +633,15 @@ pub async fn read_whole(
                         return Err(cut("a page was cut"));
                     };
                     let c = second.len();
+                    let in_page = (out.events.iter())
+                        .filter(|e| e.created_at == oldest && here.contains(&e.id))
+                        .count();
                     take!(second);
-                    if c >= gave && probed.insert(c) {
-                        reqs += 1;
-                        let Ok(wider) = fetch_page(&relay, base.clone().limit(c + 1), PAGE_TIME).await
-                        else {
-                            return Err(cut("a page was cut"));
-                        };
-                        gave = gave.max(wider.len());
-                        take!(wider);
+                    if c < in_page && c < RELAY_GIVES_AT_LEAST {
+                        seen_too_small(&url, c);
+                        out.finished = false;
                     }
-                    if c >= gave {
+                    if c >= RELAY_GIVES_AT_LEAST && c >= gave {
                         out.finished = false;
                     }
                 }
