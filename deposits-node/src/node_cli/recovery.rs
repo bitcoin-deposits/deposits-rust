@@ -2645,9 +2645,19 @@ pub async fn recovery_claim_new(args: &[String]) -> Result<(), Box<dyn std::erro
     // The ledger's ruleset as its latest QuorumBegin / QuorumUpgrade names it (by sequence).
     let mut ruleset_named: Option<(u64, String)> = None;
 
-    for event in events.iter() {
-        if let Ok(tlv_bytes) = BASE64.decode(&event.content) {
-            if let Ok(update) = SignedLedgerUpdate::decode_authentic(&tlv_bytes) {
+    // One update per update, under the key the ledger's records name: a candidate's score hashes
+    // its 33-byte key, so a stranger's parity copy of an arm was one more candidate, and when it
+    // scored lowest the winner was a key nobody signs as.
+    let read: Vec<SignedLedgerUpdate> = deposits_core::acceptance::one_per_update(
+        events
+            .iter()
+            .filter_map(|e| BASE64.decode(&e.content).ok())
+            .filter_map(|b| SignedLedgerUpdate::decode_authentic(&b).ok())
+            .collect(),
+    );
+    for update in read {
+        {
+            {
                 if let Ok(op) = LedgerOperation::tlv_decode(&update.message) {
                     let named = match &op {
                         LedgerOperation::QuorumBegin {
