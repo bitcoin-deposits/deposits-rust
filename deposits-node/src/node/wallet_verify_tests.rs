@@ -2218,3 +2218,71 @@ async fn a_reader_given_only_the_copy_of_the_ledger_open_reads_the_ledger() {
     assert_eq!(wallet, Some(last), "the wallet reads the ledger");
     assert_eq!(operator, Some(kp(OP).public_key()), "the judge's read has its origin");
 }
+
+/// A disputant the ledger seats nowhere, with an odd key, that wins: its `DisputeAcquire` names it
+/// as it signs (03), and a whole read gives a key nobody names its even form (02). Custody must
+/// still move to it: who acquired is the acquire's signer by x (DEP-02 "Keys are compared by x";
+/// cl-deposits 8692287, custody-of).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unseated_odd_keyed_winner_takes_custody_in_a_whole_read() {
+    use deposits_core::acceptance::{one_per_update, same_party};
+    use deposits_core::custody::Custody;
+    let net = TestNet::new(100).await;
+    let acquired = acquired_chain();
+    let ops = super::test_net::ops(&acquired);
+    let pos = |f: fn(&LedgerOperation) -> bool| ops.iter().position(f).unwrap();
+    let fork = pos(|o| matches!(o, LedgerOperation::DisputeEnter { .. }));
+    let won = pos(|o| matches!(o, LedgerOperation::DisputeAcquire { .. }));
+    let begin = ops[..fork].iter().rfind(|o| matches!(o, LedgerOperation::QuorumBegin { .. })).unwrap().clone();
+    let by = (120u8..).map(kp).find(|k| k.public_key().serialize()[0] == 3).unwrap();
+    let mut c = funded(&net);
+    c.id = acquired[0].ledger_id;
+    c.updates = acquired[..fork].to_vec();
+    let mut enter = ops[fork].clone();
+    if let LedgerOperation::DisputeEnter { last_valid_sequence, .. } = &mut enter {
+        *last_valid_sequence = fork as u64 - 1;
+    }
+    c.push(&by, enter, 1100, &[]);
+    for op in &ops[fork + 1..won] {
+        c.push(&by, op.clone(), 1100, &[]);
+    }
+    c.push(
+        &by,
+        LedgerOperation::DisputeAcquire {
+            new_custodian: by.public_key(),
+            claim_txid: [7; 32],
+            new_reserves_address: "bcrt1qwinner".into(),
+            confiscation_txid: Some([7; 32]),
+        },
+        1100,
+        &[],
+    );
+    c.push(&by, begin, 1100, &[]);
+    let raw = Custody::of(&c.updates).map(|c| c.operator());
+    let whole = one_per_update(c.updates.clone());
+    let restored = Custody::of(&whole).map(|c| c.operator());
+    let evened = whole.iter().filter(|u| same_party(&u.operator_id, &by.public_key()) && u.operator_id != by.public_key()).count();
+    println!("WINNER as written {raw:?}; whole read (its header evened in {evened} updates) {restored:?}");
+    assert!(raw.is_some_and(|k| same_party(&k, &by.public_key())), "as written, custody moves");
+    assert!(restored.is_some_and(|k| same_party(&k, &by.public_key())), "in a whole read, custody moves");
+}
+
+/// The same of a first read too long to hold (more than four times what the view keeps, 4,000
+/// updates as a wallet runs): it is spooled to the log and judged from there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_long_first_read_given_only_the_copy_of_the_ledger_open_reads_the_ledger() {
+    let net = TestNet::new(100).await;
+    let (dir, w) = (tempfile::tempdir().unwrap(), publisher(&net).await);
+    let c = longer(funded(&net), 40);
+    let mut held = c.updates.clone();
+    let mut k = held[0].operator_id.serialize();
+    k[0] ^= 1;
+    held[0].operator_id = bitcoin::secp256k1::PublicKey::from_slice(&k).unwrap();
+    assert!(held[0].verify_authentic().is_ok());
+    publish_old(&net, &held).await;
+    let view = LedgerView::read_keeping(&w, &id(&c), Some(dir.path()), 2).await;
+    assert!(std::fs::read_to_string(kept_file(&dir, &c, "log")).unwrap().lines().count() >= 40, "spooled");
+    assert_eq!(view.standing(), "verified through seq 39");
+    // and what a relay's events are shown as (`LedgerView::of`, the wallet's ledger command)
+    assert_eq!(LedgerView::of(&id(&c), &held).standing(), "verified through seq 39");
+}

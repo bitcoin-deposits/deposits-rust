@@ -75,7 +75,8 @@ fn continues_chain(
     }
     matches!(
         LedgerOperation::tlv_decode(&parent.message),
-        Ok(LedgerOperation::DisputeAcquire { new_custodian, .. }) if new_custodian == child.operator_id
+        Ok(LedgerOperation::DisputeAcquire { new_custodian, .. })
+            if crate::acceptance::same_party(&new_custodian, &child.operator_id)
     )
 }
 

@@ -216,7 +216,12 @@ impl Custody {
                 else {
                     continue;
                 };
-                if new_custodian != a.operator_id || !completed(updates, a) {
+                // its signer by x: a whole read gives a key nobody names its even form, while the
+                // field keeps the form the signer wrote (an unseated odd-keyed winner's custody
+                // never moved; cl-deposits 8692287)
+                if !crate::acceptance::same_party(&new_custodian, &a.operator_id)
+                    || !completed(updates, a)
+                {
                     continue;
                 }
                 let judged = Acquisition {

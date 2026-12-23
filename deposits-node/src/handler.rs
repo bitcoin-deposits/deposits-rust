@@ -248,7 +248,8 @@ fn custody_chain(ledger_id: &str, rows: Vec<SignedLedgerUpdate>) -> Vec<SignedLe
     let acquires_for = |u: &SignedLedgerUpdate| {
         matches!(
             LedgerOperation::tlv_decode(&u.message),
-            Ok(LedgerOperation::DisputeAcquire { new_custodian, .. }) if new_custodian == u.operator_id
+            Ok(LedgerOperation::DisputeAcquire { new_custodian, .. })
+                if deposits_core::acceptance::same_party(&new_custodian, &u.operator_id)
         )
     };
     let mut kept: Vec<SignedLedgerUpdate> = Vec::new();

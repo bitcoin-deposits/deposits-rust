@@ -93,7 +93,8 @@ impl LedgerView {
     pub fn of(ledger_id: &str, updates: &[SignedLedgerUpdate]) -> Self {
         let mut view = Self::empty(ledger_id);
         let authentic = updates.iter().filter(|u| u.verify_authentic().is_ok());
-        view.reader.take(authentic.cloned().collect());
+        let authentic = view.in_form(authentic.cloned().collect());
+        view.reader.take(authentic);
         view
     }
 
@@ -293,7 +294,9 @@ impl LedgerView {
         for part in index.chunks(self.at_once()) {
             // checked again: a file is only a file
             let lines = read_at(&log, part).unwrap_or_default();
-            let taken = self.reader.take(decode_authentic_all(&lines));
+            // (the log holds what came as it came: a long first read is spooled before it is judged)
+            let part = self.in_form(decode_authentic_all(&lines));
+            let taken = self.reader.take(part);
             settled |= !taken.settled.is_empty();
             whole = taken.whole;
             self.settle(&taken.settled);
