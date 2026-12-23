@@ -1738,7 +1738,7 @@ const LOTTERY_FETCH_OVERLAP_SECS: u64 = 600;
 /// arm backdated below that on these ledgers either.
 const LOTTERY_SWEEP_EVERY: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 /// A whole-ledger refetch happens only when a pass cannot vouch for what it holds (the
-/// incremental fetch's overlap failed, or a DisputeEnter's fork point is held nowhere), and
+/// incremental fetch's overlap failed), and
 /// then at most this often.
 const LOTTERY_FULL_REFETCH: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 
@@ -1882,14 +1882,12 @@ pub(crate) fn lottery_fetch_counts() -> &'static LotteryFetchCounts {
 }
 
 /// Whether a pass must refetch the whole ledger: its incremental fetch brought events and none
-/// of them was held (the overlap failed), or a DisputeEnter's fork point is held nowhere.
+/// of them was held (the overlap failed).
 pub(crate) fn lottery_needs_whole(
     incremental: Option<Merged>,
     fetched_any: bool,
-    missing_fork_points: bool,
 ) -> bool {
-    let overlap_failed = fetched_any && incremental.is_some_and(|m| !m.overlapped);
-    overlap_failed || missing_fork_points
+    fetched_any && incremental.is_some_and(|m| !m.overlapped)
 }
 
 impl crate::node::Node {
@@ -1935,22 +1933,14 @@ impl crate::node::Node {
                     c.mark_swept(now);
                 }
                 // A fork point can only go missing with a new DisputeEnter: no decode pass over
-                // the whole ledger when nothing arrived.
-                let mut missing = if fresh > 0 {
-                    super::lottery_recovery::missing_fork_points(&c.updates)
-                } else {
-                    Vec::new()
-                };
-                if !missing.is_empty() {
-                    if let Some(found) = self.local_updates_at(ledger_id, &missing) {
-                        c.merge(found, None);
-                        missing.clear();
-                    }
+                // the whole ledger when nothing arrived. The updates missing are asked for, never
+                // the whole ledger: anyone can name one that does not exist.
+                if fresh > 0 || sweep {
+                    c.merge(self.fetch_missing_links(ledger_id, &c.updates).await, None);
                 }
-                if lottery_needs_whole(Some(merged), fetched_any, !missing.is_empty())
-                    && c.full_allowed(now)
+                if lottery_needs_whole(Some(merged), fetched_any) && c.full_allowed(now)
                 {
-                    kind = "whole ledger (overlap or fork point)";
+                    kind = "whole ledger (overlap)";
                     counts.whole.fetch_add(1, Relaxed);
                     let (fetched, newest) =
                         self.fetch_ledger_updates_window(ledger_id, &[], None).await;
@@ -1963,7 +1953,15 @@ impl crate::node::Node {
                 let (fetched, newest) =
                     self.fetch_ledger_updates_window(ledger_id, &[], None).await;
                 if !fetched.is_empty() {
-                    *guard = Some(LotteryUpdates::new(fetched, newest));
+                    let mut c = LotteryUpdates::new(fetched, newest);
+                    // A whole read of a long ledger ends before its oldest updates: the LedgerOpen,
+                    // and the QuorumBegin it is disputed under.
+                    let (swept, newest) = self
+                        .fetch_ledger_updates_window(ledger_id, &LOTTERY_SWEEP_OP_TYPES, None)
+                        .await;
+                    c.merge(swept, newest);
+                    c.merge(self.fetch_missing_links(ledger_id, &c.updates).await, None);
+                    *guard = Some(c);
                 }
             }
         }
@@ -2734,19 +2732,17 @@ mod lottery_updates_cache_tests {
                 overlapped: false
             }
         );
-        // Whole only on a failed overlap that brought events, or a fork point held nowhere.
-        assert!(!lottery_needs_whole(Some(m), true, false));
-        assert!(lottery_needs_whole(Some(gap), true, false));
+        // Whole only on a failed overlap that brought events.
+        assert!(!lottery_needs_whole(Some(m), true));
+        assert!(lottery_needs_whole(Some(gap), true));
         // An empty fetch (relay error, or nothing new and nothing re-served) is no evidence.
         assert!(!lottery_needs_whole(
             Some(Merged {
                 fresh: 0,
                 overlapped: false
             }),
-            false,
             false
         ));
-        assert!(lottery_needs_whole(Some(m), true, true));
         // And rate-limited: not again within LOTTERY_FULL_REFETCH of the last whole fetch.
         let now = std::time::Instant::now();
         assert!(!c.full_allowed(now));
@@ -2796,7 +2792,7 @@ mod lottery_updates_cache_tests {
                     incremental += 1;
                     // The incremental fetch re-serves the newest held event: overlap passes.
                     let m = c.merge_checked(vec![upd(9, 1)], None);
-                    if lottery_needs_whole(Some(m), true, false) && c.full_allowed(now) {
+                    if lottery_needs_whole(Some(m), true) && c.full_allowed(now) {
                         whole += 1;
                         c.mark_full(now);
                     }
