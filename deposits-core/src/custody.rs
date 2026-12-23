@@ -35,6 +35,13 @@ use crate::vault_spend::{
 #[derive(Clone, Debug)]
 struct Span {
     custodian: PublicKey,
+    /// The custodian as its record names it, under that record's hash and signature: the
+    /// `LedgerOpen`'s operator_id, or the `DisputeAcquire`'s new_custodian. What leaves this module
+    /// ([`Custody::operator`] and the like: hashed into scripts and addresses, shown). `custodian`
+    /// is the same party as its updates' headers have it in the set read, for telling its updates;
+    /// the two differ for a custodian no record seats whose key is odd, in a whole read (its
+    /// headers are evened).
+    named: PublicKey,
     /// The sequence of the `DisputeAcquire` that gave custody; `None` for the first operator.
     acquired: Option<u64>,
     /// The `content_hash`es of the winner's fork from its `DisputeEnter` to that acquire.
@@ -180,6 +187,7 @@ impl Custody {
         let mut custody = Custody {
             spans: vec![Span {
                 custodian: origin,
+                named: origin,
                 acquired: None,
                 fork: HashSet::new(),
                 end: None,
@@ -239,6 +247,10 @@ impl Custody {
             custody.spans.last_mut().expect("the first operator's").end = Some(lvs);
             custody.spans.push(Span {
                 custodian: a.operator_id,
+                named: match decode(a) {
+                    Some(LedgerOperation::DisputeAcquire { new_custodian, .. }) => new_custodian,
+                    _ => a.operator_id,
+                },
                 acquired: Some(a.sequence_number),
                 fork: fork.iter().map(|u| u.content_hash).collect(),
                 end: None,
@@ -295,12 +307,12 @@ impl Custody {
 
     /// The operator in force: the latest custodian, else the one `LedgerOpen` names.
     pub fn operator(&self) -> PublicKey {
-        self.spans.last().expect("the first operator's").custodian
+        self.spans.last().expect("the first operator's").named
     }
 
     /// The operator `LedgerOpen` names: whose state a replay from sequence 0 starts with.
     pub fn first_operator(&self) -> PublicKey {
-        self.spans[0].custodian
+        self.spans[0].named
     }
 
     /// Who operated the ledger just before `seq`: the custodian of the latest acquire below it.
@@ -312,12 +324,12 @@ impl Custody {
             .rev()
             .find(|s| s.acquired.is_none_or(|a| a < seq))
             .unwrap_or(&self.spans[0])
-            .custodian
+            .named
     }
 
     /// The operator of the part of the chain that holds `seq`.
     pub fn operator_at(&self, seq: u64) -> PublicKey {
-        self.span_at(seq).custodian
+        self.span_at(seq).named
     }
 
     /// The sequence of the latest acquire that moved custody; 0 with none. A dispute forking

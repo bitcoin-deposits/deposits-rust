@@ -2265,6 +2265,27 @@ async fn an_unseated_odd_keyed_winner_takes_custody_in_a_whole_read() {
     println!("WINNER as written {raw:?}; whole read (its header evened in {evened} updates) {restored:?}");
     assert!(raw.is_some_and(|k| same_party(&k, &by.public_key())), "as written, custody moves");
     assert!(restored.is_some_and(|k| same_party(&k, &by.public_key())), "in a whole read, custody moves");
+    // and the key that leaves custody (hashed into the respectful confiscation's change, the vault's
+    // script, the operator shown) is the one the acquire names, which its signer signed: 03
+    let script = |k: bitcoin::secp256k1::PublicKey| {
+        bitcoin::ScriptBuf::new_p2wpkh(&bitcoin::CompressedPublicKey(k).wpubkey_hash())
+    };
+    assert_eq!(raw.map(script), Some(script(by.public_key())), "as written, the winner's script");
+    assert_eq!(restored.map(script), Some(script(by.public_key())), "in a whole read, the winner's script");
+    let c2 = Custody::of(&whole).unwrap();
+    let last = whole.last().unwrap().sequence_number;
+    assert_eq!(c2.operator_at(last), by.public_key());
+    assert_eq!(c2.operator_before(last + 1), by.public_key());
+    // The acceptance funnel (a replica, a wallet's chain) is another matter and does not depend on
+    // the form: it takes no dispute of one the ledger does not seat, so the ledger it builds stays
+    // its opener's, from the updates as written and from the whole read alike.
+    let lid = hex::encode(c.id);
+    let funnel = |us: &[SignedLedgerUpdate]| {
+        deposits_core::chain::ledger_of_authentic(us, &lid).ok().map(|l| (l.state.parent_pubkey, l.state.sequence))
+    };
+    println!("WINNER the funnel: as written {:?}, whole {:?}", funnel(&c.updates), funnel(&whole));
+    assert_eq!(funnel(&c.updates), funnel(&whole));
+    assert_eq!(funnel(&whole).map(|f| f.0), Some(kp(OP).public_key()));
 }
 
 /// The same of a first read too long to hold (more than four times what the view keeps, 4,000
