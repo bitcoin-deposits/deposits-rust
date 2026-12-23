@@ -774,6 +774,8 @@ pub struct Node {
     chain_health: chain_health::ChainHealth,
     /// Last block the vault-spend watch has scanned (`node::vault_watch`).
     pub(crate) vault_scanned: Mutex<Option<u32>>,
+    /// How long one pass reads blocks, for the live watch and for the read-back each.
+    pub(crate) vault_scan_budget: Mutex<std::time::Duration>,
     /// The block it scanned last, and the vault spends it has read (`node::vault_watch`).
     pub(crate) vault_scan_marks: Mutex<crate::node::vault_watch::ScanMarks>,
     /// Migration proofs whose accused may still answer ([`accusations`]).

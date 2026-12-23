@@ -28,7 +28,7 @@ const VAULT_SCAN_DEPTH: u32 = 30;
 const VAULT_SCAN_CHUNK: u32 = 50;
 /// How long one pass goes on reading chunks. One chunk a pass caught up 720 blocks in 850 s, on
 /// regtest, while a theft in them waited (2026-12-22).
-const VAULT_SCAN_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
+pub(crate) const VAULT_SCAN_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// The vault outpoint of the newest `QuorumBegin` in `history`, with its
 /// sequence.
@@ -178,6 +178,11 @@ pub(crate) struct ScanMarks {
     /// The vaults whose blocks were read from their QuorumBegin's: learned of, not newly made.
     #[serde(default)]
     pub known: std::collections::BTreeSet<String>,
+    /// The blocks still to read for vaults first learned of, beside the live watch: the next, and the
+    /// last (where the live watch stood when they were learned). An upgrade or a new member reads back
+    /// to its oldest QuorumBegin this way, and a theft at the tip is judged meanwhile (review 2026-12-22).
+    #[serde(default)]
+    pub readback: Option<(u32, u32)>,
 }
 
 /// Where a vault was last seen unspent ([`ScanMarks::seen`]).
@@ -191,9 +196,15 @@ pub(crate) struct Seen {
 /// DEP-02: how far below the chain's tip an update's signed height may lie.
 const HEADER_SLACK: u32 = 6;
 
-/// What [`outpoint_check`] found: the lowest block to read again from, and why; the vaults seen
-/// unspent now; the vaults learned of this pass.
-pub(crate) type Checked = (Option<(u32, String)>, std::collections::BTreeMap<String, Seen>, Vec<String>);
+/// What [`outpoint_check`] found: the lowest block to read again from, and why; the lowest block a
+/// vault learned of this pass is read from (beside the live watch: [`ScanMarks::readback`]); the
+/// vaults seen unspent now; the vaults learned of this pass.
+pub(crate) type Checked = (
+    Option<(u32, String)>,
+    Option<(u32, String)>,
+    std::collections::BTreeMap<String, Seen>,
+    Vec<String>,
+);
 
 /// The watch's truth is the outpoint, not the scan (review 2026-12-22): a reorganisation deeper than
 /// the scan goes back, a chain shorter than the scan height, a backend that once answered an empty
@@ -214,6 +225,7 @@ pub(crate) fn outpoint_check(
     tip: u32,
 ) -> Result<Checked, Error> {
     let mut back: Option<(u32, String)> = None;
+    let mut first: Option<(u32, String)> = None;
     let mut seen = marks.seen.clone();
     let mut learned = Vec::new();
     let hash = |h: u32| block_at(chain, h).ok();
@@ -238,7 +250,10 @@ pub(crate) fn outpoint_check(
                     .iter()
                     .find(|u| u.sequence_number == *seq)
                     .map_or(0, |u| u.block_height);
-                from(at.saturating_sub(HEADER_SLACK), format!("{k} is a vault we had not watched"));
+                let h = at.saturating_sub(HEADER_SLACK);
+                if first.as_ref().is_none_or(|(b, _)| h < *b) {
+                    first = Some((h, format!("{k} is a vault we had not watched")));
+                }
                 learned.push(k);
             }
         }
@@ -310,7 +325,21 @@ pub(crate) fn outpoint_check(
         }
     }
     seen.retain(|k, _| !marks.settled.contains_key(k));
-    Ok((back, seen, learned))
+    Ok((back, first, seen, learned))
+}
+
+/// Mark each of `spends` but the `unjudged` as settled: its vault's spender is known and judged.
+fn settle(
+    settled: &mut std::collections::BTreeMap<String, (u32, String)>,
+    spent_by: &mut std::collections::BTreeMap<String, String>,
+    spends: &[ScannedSpend],
+    unjudged: &HashSet<OutPoint>,
+) {
+    for spend in spends.iter().filter(|s| !unjudged.contains(&s.outpoint)) {
+        let block = spend.block_hash.to_string();
+        settled.insert(outpoint_key(&spend.outpoint), (spend.height, block));
+        spent_by.insert(outpoint_key(&spend.outpoint), spend.tx.compute_txid().to_string());
+    }
 }
 
 fn outpoint_key(o: &OutPoint) -> String {
@@ -334,6 +363,7 @@ pub(crate) fn recheck_marks(
         spent_by: marks.spent_by.clone(),
         seen: marks.seen.clone(),
         known: marks.known.clone(),
+        readback: marks.readback,
         ..Default::default()
     };
     if let Some((h, hash)) = &marks.at {
@@ -415,6 +445,14 @@ pub(crate) fn spends_by_outpoint(
             let Some(tx) = chain.find_spending_tx(o, &out.script_pubkey, 0)? else {
                 return Ok(None);
             };
+            // what a backend names is not the spender unless it spends the vault: a wrong one
+            // would settle the vault for good, its theft never judged
+            if !tx.input.iter().any(|i| i.previous_output == *o) {
+                return Err(Error::Wallet(format!(
+                    "the backend named {} as its spender, which does not spend it",
+                    tx.compute_txid()
+                )));
+            }
             let Some(height) = chain.get_tx_block_height(&tx.compute_txid())? else {
                 return Ok(None);
             };
@@ -439,7 +477,7 @@ pub(crate) fn spends_by_outpoint(
             Ok(None) => {}
             Err(e) => {
                 // unsettled, so asked again next pass; no block is held for it
-                tracing::warn!("VAULT WATCH: the spender of {} was not read ({e}); asked again next pass", outpoint_key(o));
+                tracing::error!("VAULT WATCH BLIND: the spender of {} was not read ({e}); asked again next pass", outpoint_key(o));
             }
         }
     }
@@ -811,9 +849,18 @@ impl crate::Node {
             tokio::task::spawn_blocking(move || outpoint_check(&*backend, &begins, &m, tip)).await
         };
         match checked {
-            Ok(Ok((back, seen, learned))) => {
+            Ok(Ok((back, first, seen, learned))) => {
                 marks.seen = seen;
                 marks.known.extend(learned);
+                // a backend that scans no block asks for each vault's spender, whatever its age
+                if let Some((h, why)) = first.filter(|_| backend.scans_blocks()) {
+                    let live = self.vault_scanned.lock().unwrap().unwrap_or(to.saturating_sub(VAULT_SCAN_DEPTH + 1));
+                    if h <= live {
+                        let r = marks.readback.map_or((h, live), |(n, u)| (n.min(h), u.max(live)));
+                        tracing::info!("vault watch: {why}; reading blocks {}..{} beside the live watch", r.0, r.1);
+                        marks.readback = Some(r);
+                    }
+                }
                 if let Some((h, why)) = back {
                     let mut scanned = self.vault_scanned.lock().unwrap();
                     if scanned.is_none_or(|s| s + 1 > h) {
@@ -829,7 +876,7 @@ impl crate::Node {
             Some(done) => done + 1,
             None => to.saturating_sub(VAULT_SCAN_DEPTH),
         };
-        if from > to {
+        if from > to && marks.readback.is_none() {
             *self.vault_scan_marks.lock().unwrap() = marks;
             return;
         }
@@ -837,7 +884,7 @@ impl crate::Node {
         let watched = watched_vaults(&begins);
         // Behind by more than a chunk (after an outage, or blocks mined at once): if no vault we
         // watch can have been spent since `from`, there is nothing in those blocks for us.
-        let quiet = backend.scans_blocks() && to - from >= VAULT_SCAN_CHUNK && {
+        let quiet = backend.scans_blocks() && from <= to && to - from >= VAULT_SCAN_CHUNK && {
             let backend = Arc::clone(&backend);
             let begins = begins.clone();
             let settled = marks.settled.clone();
@@ -852,7 +899,21 @@ impl crate::Node {
         let mut settled = marks.settled.clone();
         let mut spent_by = marks.spent_by.clone();
         let mut to = to;
-        if quiet {
+        // the read-back: none to do when no vault can have been spent since its first block
+        let mut readback = marks.readback;
+        if let Some((next, _)) = readback.filter(|_| backend.scans_blocks()) {
+            let backend = Arc::clone(&backend);
+            let (begins, settled) = (begins.clone(), marks.settled.clone());
+            let none = tokio::task::spawn_blocking(move || vaults_quiet(&*backend, &begins, &settled, next));
+            if matches!(none.await, Ok(Ok(true))) {
+                tracing::info!("vault watch: the blocks read back from {next} hold no spend of our vaults; not read");
+                readback = None;
+            }
+        }
+        if !backend.scans_blocks() {
+            readback = None;
+        }
+        if quiet && readback.is_none() {
             tracing::info!(
                 "vault watch: blocks {from}..{to} hold no spend of our {} vaults (read from the vaults); \
                  not read",
@@ -860,41 +921,66 @@ impl crate::Node {
             );
         } else if !watched.is_empty() {
             let scans = backend.scans_blocks();
+            let live = !quiet && from <= to;
+            let budget = *self.vault_scan_budget.lock().unwrap();
             let scan = {
                 let watched = watched.clone();
                 let backend = Arc::clone(&backend);
                 let settled = marks.settled.clone();
                 tokio::task::spawn_blocking(move || {
                     if !scans {
-                        return (spends_by_outpoint(&*backend, &watched, &settled), to);
+                        return (spends_by_outpoint(&*backend, &watched, &settled), to, BlockScan::default(), None);
                     }
                     // a chunk at a time, for as long as the budget lasts
-                    let start = std::time::Instant::now();
-                    let mut scan = BlockScan::default();
-                    let mut at = from;
-                    loop {
-                        let end = to.min(at + VAULT_SCAN_CHUNK - 1);
-                        let part = spends_in_blocks(&*backend, (at, end, tip), &watched);
-                        scan.spends.extend(part.spends);
-                        scan.blind = part.blind.or(scan.blind);
-                        scan.hold = part.hold;
-                        if scan.hold.is_some() || end == to || start.elapsed() > VAULT_SCAN_BUDGET {
-                            return (scan, end);
+                    let chunks = |from: u32, to: u32| {
+                        let start = std::time::Instant::now();
+                        let mut scan = BlockScan::default();
+                        let mut at = from;
+                        loop {
+                            let end = to.min(at + VAULT_SCAN_CHUNK - 1);
+                            let part = spends_in_blocks(&*backend, (at, end, tip), &watched);
+                            scan.spends.extend(part.spends);
+                            scan.blind = part.blind.or(scan.blind);
+                            scan.hold = part.hold;
+                            if scan.hold.is_some() || end == to || start.elapsed() >= budget {
+                                return (scan, end);
+                            }
+                            at = end + 1;
                         }
-                        at = end + 1;
-                    }
+                    };
+                    let (scan, reached) = if live { chunks(from, to) } else { (BlockScan::default(), to) };
+                    // the read-back beside it, on its own budget: never instead of it
+                    let (back, back_reached) = match readback {
+                        Some((next, last)) if next <= last => {
+                            let (b, r) = chunks(next, last);
+                            (b, Some(r))
+                        }
+                        _ => (BlockScan::default(), None),
+                    };
+                    (scan, reached, back, back_reached)
                 })
                 .await
             };
-            let Ok((scan, reached)) = scan else {
+            let Ok((mut scan, reached, back, back_reached)) = scan else {
                 return;
             };
-            to = reached;
-            for spend in &scan.spends {
-                let block = spend.block_hash.to_string();
-                settled.insert(outpoint_key(&spend.outpoint), (spend.height, block));
-                spent_by.insert(outpoint_key(&spend.outpoint), spend.tx.compute_txid().to_string());
+            if live || !scans {
+                to = reached;
             }
+            // the read-back moves on to the block after what it read, or stays at a block it could not
+            if let (Some((_, last)), Some(r)) = (readback, back_reached) {
+                let next = back.hold.as_ref().map_or(r + 1, |(b, _)| *b);
+                readback = (next <= last).then_some((next, last));
+                if let Some((b, why)) = &back.hold {
+                    tracing::warn!("VAULT WATCH: block {b} read back is not read ({why}); asked again next pass");
+                }
+            }
+            if let Some((block, why)) = back.blind {
+                tracing::error!(
+                    "VAULT WATCH BLIND: block {block}, read back, cannot be read ({why}); a theft in it goes unseen"
+                );
+            }
+            scan.spends.extend(back.spends);
             if let Some((block, why)) = scan.blind {
                 tracing::error!(
                     "VAULT WATCH BLIND: block {block} cannot be read ({why}) and is {} below the tip; a \
@@ -942,6 +1028,8 @@ impl crate::Node {
                     }
                 }
             }
+            // a spend we hold to judge again is not settled: asked for again, and judged then
+            let mut unjudged: HashSet<OutPoint> = HashSet::new();
             let mut skip = self.reported_vault_spends.lock().unwrap().clone();
             skip.extend(self.owed_vault_spends.lock().unwrap().keys().cloned());
             for theft in find_vault_thefts(&histories, &spends, &known, &skip) {
@@ -964,6 +1052,7 @@ impl crate::Node {
                         hold = Some(
                             hold.map_or(theft.spend.height, |h: u32| h.min(theft.spend.height)),
                         );
+                        unjudged.insert(theft.spend.outpoint);
                         continue;
                     }
                     if self.spend_answered(&theft, &anchor, relay).await {
@@ -998,6 +1087,13 @@ impl crate::Node {
                     OwedTheft::from_theft(&theft, tip),
                 );
             }
+            // judged, each: settled now, and not asked for again
+            settle(&mut settled, &mut spent_by, &spends, &unjudged);
+        }
+        if let Some(h) = hold.filter(|h| *h < from) {
+            // a spend found reading back, held to judge again: read back from its block again
+            readback = Some(readback.map_or((h, from.saturating_sub(1)), |(n, l)| (n.min(h), l)));
+            hold = None;
         }
         let scanned = hold.map_or(to, |h| to.min(h.saturating_sub(1)));
         *self.vault_scanned.lock().unwrap() = Some(scanned);
@@ -1019,6 +1115,7 @@ impl crate::Node {
             spent_by,
             seen,
             known,
+            readback,
         };
         self.publish_owed_vault_spends(tip).await;
         self.save_vault_watch();
@@ -2521,7 +2618,7 @@ mod tests {
             let mut marks = ScanMarks::default();
             for pass in 0..3 {
                 let t = std::time::Instant::now();
-                let (_, seen, learned) = outpoint_check(&chain, &begins, &marks, tip).unwrap();
+                let (_, _, seen, learned) = outpoint_check(&chain, &begins, &marks, tip).unwrap();
                 println!("TIMING {n} ledgers x {qbs} QuorumBegins, pass {pass}: {:?} ({} seen)", t.elapsed(), seen.len());
                 marks.seen = seen;
                 marks.known.extend(learned);
@@ -2540,7 +2637,7 @@ mod tests {
         let known = [v1, v2, v3].iter().map(outpoint_key).collect();
         let marks = ScanMarks { known, ..Default::default() };
         let c = Outputs { tip: 1000, fork: 2000, unspent: vec![(v1, 900), (v3, 950)], fails: vec![v3] };
-        let (_, seen, _) = outpoint_check(&c, &begins, &marks, 1000).unwrap();
+        let (_, _, seen, _) = outpoint_check(&c, &begins, &marks, 1000).unwrap();
         assert!(seen.contains_key(&outpoint_key(&v1)), "the other ledger's vault is read");
         assert!(!seen.contains_key(&outpoint_key(&v3)), "the unanswered one is not seen unspent");
     }
@@ -2569,10 +2666,11 @@ mod tests {
         // healthy: unspent, and seen at the tip
         let c = Outputs { tip: 1000, fork: 2000, unspent: vec![(v3, 900)], fails: vec![] };
         let quiet = ScanMarks { known: known.clone(), ..Default::default() };
-        let (b, seen, _) = outpoint_check(&c, &begins, &quiet, 1000).unwrap();
+        let (b, _, seen, _) = outpoint_check(&c, &begins, &quiet, 1000).unwrap();
         assert_eq!((b, seen.get(&outpoint_key(&v3)).map(|e| e.confirmed.clone())), (None, Some(Some((900, main_hash(900))))));
-        // learned of now: read from its QuorumBegin's height, less the slack
-        let (b, _, learned) = outpoint_check(&c, &begins, &ScanMarks::default(), 1000).unwrap();
+        // learned of now: read from its QuorumBegin's height, less the slack, beside the live watch
+        let (live, b, _, learned) = outpoint_check(&c, &begins, &ScanMarks::default(), 1000).unwrap();
+        assert_eq!(live, None, "the live watch does not go back for it");
         let qb_at = begins["l"][1].block_height;
         assert_eq!((b.map(|(h, _)| h), learned.len()), (Some(qb_at - HEADER_SLACK), 3), "learned");
         // a reorganisation 40 deep took it, below the scan: from its confirmation
@@ -2902,5 +3000,87 @@ mod tests {
             find_vault_thefts(&ledgers([9; 32]), &[spend], &HashSet::new(), &skip).len(),
             1
         );
+    }
+
+    /// Review 2026-12-22 (`review_an_outspend_for_another_output_settles_the_vault`): a backend
+    /// that names as a vault's spender a transaction that does not spend it.
+    struct WrongOutspend {
+        vault: OutPoint,
+        other: bitcoin::Transaction,
+        funding: bitcoin::Transaction,
+    }
+    impl crate::chain_backend::ChainBackend for WrongOutspend {
+        fn get_tip_height(&self) -> Result<u32, Error> {
+            Ok(1000)
+        }
+        fn get_block_hash(&self, h: u32) -> Result<bitcoin::BlockHash, Error> {
+            Ok(bitcoin::BlockHash::from_byte_array(sha(format!("main {h}").as_bytes())))
+        }
+        fn get_block_height_if_in_best_chain(&self, _: &bitcoin::BlockHash) -> Result<Option<u32>, Error> {
+            Ok(None)
+        }
+        fn get_tx(&self, _: &bitcoin::Txid) -> Result<Option<bitcoin::Transaction>, Error> {
+            Ok(Some(self.funding.clone()))
+        }
+        fn get_tx_block_height(&self, _: &bitcoin::Txid) -> Result<Option<u32>, Error> {
+            Ok(Some(950))
+        }
+        fn is_output_unspent(&self, t: &bitcoin::Txid, v: u32) -> Result<Option<bool>, Error> {
+            Ok(Some(!(*t == self.vault.txid && v == self.vault.vout)))
+        }
+        fn find_unspent_output_at(&self, _: &bitcoin::Script) -> Result<Option<crate::chain_backend::UnspentOutput>, Error> {
+            Ok(None)
+        }
+        fn find_spending_tx(&self, _: &OutPoint, _: &bitcoin::Script, _: u32) -> Result<Option<bitcoin::Transaction>, Error> {
+            Ok(Some(self.other.clone()))
+        }
+        fn broadcast_tx(&self, _: &bitcoin::Transaction) -> Result<bitcoin::Txid, Error> {
+            Err(Error::Wallet("fake".into()))
+        }
+    }
+
+    fn spending(o: OutPoint) -> bitcoin::Transaction {
+        let out = bitcoin::TxOut { value: bitcoin::Amount::from_sat(1000), script_pubkey: bitcoin::ScriptBuf::new() };
+        bitcoin::Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: vec![bitcoin::TxIn { previous_output: o, ..Default::default() }],
+            output: vec![out],
+        }
+    }
+
+    /// A spender that does not spend the vault is no spend of it: nothing is settled, and the next
+    /// pass asks again.
+    #[test]
+    fn an_outspend_for_another_output_is_no_spend_of_the_vault() {
+        let (_, [_, _, v3]) = three_vaults();
+        let mut funding = spending(OutPoint::null());
+        funding.input.clear();
+        let unrelated = OutPoint::new(bitcoin::Txid::from_byte_array(sha(b"someone else")), 0);
+        let wrong = WrongOutspend { vault: v3, other: spending(unrelated), funding: funding.clone() };
+        let watched: HashSet<OutPoint> = [v3].into();
+        assert!(spends_by_outpoint(&wrong, &watched, &Default::default()).spends.is_empty());
+        // the control: the vault's own spender is taken
+        let right = WrongOutspend { vault: v3, other: spending(v3), funding };
+        let scan = spends_by_outpoint(&right, &watched, &Default::default());
+        assert_eq!(scan.spends.len(), 1);
+        assert_eq!(scan.spends[0].outpoint, v3);
+    }
+
+    /// Only a judged spend is settled: one held to judge again is asked for again next pass.
+    #[test]
+    fn a_spend_held_unjudged_is_not_settled() {
+        let (_, [v1, v2, _]) = three_vaults();
+        let at = |o: OutPoint| ScannedSpend {
+            outpoint: o,
+            block_hash: bitcoin::BlockHash::from_byte_array(sha(b"main 950")),
+            tx: spending(o),
+            prevouts: Vec::new(),
+            height: 950,
+        };
+        let (mut settled, mut spent_by) = Default::default();
+        settle(&mut settled, &mut spent_by, &[at(v1), at(v2)], &[v2].into());
+        assert!(settled.contains_key(&outpoint_key(&v1)) && spent_by.contains_key(&outpoint_key(&v1)));
+        assert!(!settled.contains_key(&outpoint_key(&v2)) && !spent_by.contains_key(&outpoint_key(&v2)));
     }
 }

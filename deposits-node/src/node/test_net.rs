@@ -74,6 +74,8 @@ pub(crate) struct FakeChain {
     pub short: std::sync::atomic::AtomicBool,
     /// Whether it scans no block for spends, as esplora and electrum do not.
     pub no_scans: std::sync::atomic::AtomicBool,
+    /// What it names, once, as the spender of an output once that is spent: a wrong answer.
+    pub wrong_spender: Mutex<Option<(OutPoint, Transaction)>>,
 }
 
 impl FakeChain {
@@ -432,6 +434,11 @@ impl ChainBackend for FakeChain {
         _script: &bitcoin::Script,
         _from: u32,
     ) -> Result<Option<Transaction>, Error> {
+        let mut wrong = self.wrong_spender.lock().unwrap();
+        if wrong.as_ref().is_some_and(|(o, _)| o == outpoint) && self.spender(*outpoint).is_some() {
+            return Ok(wrong.take().map(|(_, tx)| tx));
+        }
+        drop(wrong);
         Ok(self.spender(*outpoint))
     }
     /// As a mempool: every input exists and is unspent, or spent only by unconfirmed
@@ -824,6 +831,7 @@ impl TestNet {
             lies: Default::default(),
             short: Default::default(),
             no_scans: Default::default(),
+            wrong_spender: Default::default(),
         });
         let chain_url = format!(
             "http://127.0.0.1:9/fake{}",
