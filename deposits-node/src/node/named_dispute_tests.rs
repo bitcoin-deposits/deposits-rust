@@ -3055,6 +3055,42 @@ async fn a_theft_a_reorganisation_puts_below_the_scan_is_found() {
     );
 }
 
+/// The watch's truth is the outpoint (review 2026-12-22): a reorganisation forty blocks deep, deeper than
+/// the scan goes back after one, puts a theft of a vault the watch saw unspent below its scan height.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_theft_a_deep_reorganisation_puts_below_the_scan_is_found() {
+    let s = Spread::new().await;
+    for i in 0..3 {
+        s.dispute(i, s.tip).await;
+    }
+    s.mine(1);
+    let (tx, _) = s.confiscate(0).await;
+    // the vault unspent again: the confiscation never happened on this chain
+    s.net.chain.forget(tx.compute_txid());
+    let w = s.net.node(78).await;
+    w.hold(&s.chain);
+    *w.node.vault_scanned.lock().unwrap() = Some(s.net.chain.tip() - 4);
+    s.net.mine(2, &[&w]);
+    w.node.drive_vault_watch().await;
+    assert!(
+        w.node.vault_scan_marks.lock().unwrap().seen.contains_key(&format!("{}:{}", s.vault.txid, s.vault.vout)),
+        "the watch saw the vault unspent"
+    );
+    s.net.mine(45, &[&w]);
+    w.node.drive_vault_watch().await;
+    let theft = resigned_as(&s, &tx, |t| t.output.truncate(1));
+    s.net.chain.reorg(s.net.chain.tip() - 40, Some(theft.clone()));
+    for _ in 0..3 {
+        s.net.mine(1, &[&w]);
+        w.node.drive_vault_watch().await;
+    }
+    let key = super::vault_watch::vault_spend_key(&s.id, &theft);
+    assert!(
+        w.node.owed_vault_spends.lock().unwrap().contains_key(&key),
+        "the theft forty blocks below the scan height is owed"
+    );
+}
+
 /// The drawn winner comes back once the others have armed again: while their window is open (and arms
 /// before it claims), while the spend into the second round waits in the mempool, or after it confirmed.
 /// A claim pays more than that spend, so made while it waits (a node of ours doesn't, one that missed
