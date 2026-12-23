@@ -2010,7 +2010,8 @@ impl Node {
             let accused = (broadcast.proof.accused.parse::<PublicKey>())
                 .map_err(|e| format!("DisputeDereliction: the accused's key: {e}"))?;
             let accused = [accused.x_only_public_key().0.serialize()];
-            let acts = self.nostr.fetch_dispute_acts(&original_proof.ledger_id, &accused).await;
+            let fillers = super::confiscation_rebuild::ledger_parties(&pool);
+            let acts = self.nostr.fetch_dispute_acts(&original_proof.ledger_id, &accused, &fillers).await;
             pool.extend(acts.map_err(|e| {
                 format!("DisputeDereliction: {}who acted: {e}", deposits_core::fraud::NO_VERDICT)
             })?);

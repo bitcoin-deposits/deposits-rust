@@ -252,13 +252,13 @@ async fn a_flood_makes_no_member_lapsed_or_idle() {
     assert_eq!(behind, Some(true), "the operator's next update");
     let of = |k: nostr_sdk::PublicKey| [k.to_bytes()];
     let nostr = &m.node.nostr;
-    let acts = nostr.fetch_dispute_acts(&id, &of(key(&member).public_key())).await.unwrap();
+    let acts = nostr.fetch_dispute_acts(&id, &of(key(&member).public_key()), &[]).await.unwrap();
     assert!(acts.iter().any(|u| u.operator_id == member.public_key()), "the member acted");
     // it holds off no verdict on itself
-    nostr.fetch_dispute_acts(&id, &of(idle.public_key())).await.unwrap();
+    nostr.fetch_dispute_acts(&id, &of(idle.public_key()), &[]).await.unwrap();
     m.node.nostr.fetch_client().disconnect().await.unwrap();
     assert_eq!(m.node.behind_operator(&id, &me.public_key(), 0).await, None);
-    assert!(nostr.fetch_dispute_acts(&id, &of(idle.public_key())).await.is_err());
+    assert!(nostr.fetch_dispute_acts(&id, &of(idle.public_key()), &[]).await.is_err());
 }
 
 /// A judge that was away when the accused entered the dispute asks the relays before it convicts it of
@@ -583,7 +583,7 @@ async fn re_sent_arms_hide_no_senders_own_entry() {
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     }
     assert_eq!(held, 301, "the relay holds the member's entry and its 300 re-sent");
-    let acts = reader.node.nostr.fetch_dispute_acts(&id, &[k.to_bytes()]).await;
+    let acts = reader.node.nostr.fetch_dispute_acts(&id, &[k.to_bytes()], &[]).await;
     let acts = acts.expect("the member's own acts are read to their end");
     let own = acts.iter().filter(|u| u.operator_id == member.pk()).count();
     let others = acts.iter().filter(|u| u.operator_id == other.public_key()).count();
@@ -637,17 +637,67 @@ async fn others_updates_under_a_key_are_read_past_and_a_heap_hides_only_its_own(
     net.relay = spawn_slow_relay(held, 10 * RATE).await;
     let reader = net.node(11).await;
     let k = |kp: &bitcoin::secp256k1::Keypair| Keys::new(kp.secret_key().into()).public_key().to_bytes();
-    let acts = reader.node.nostr.fetch_dispute_acts(&id, &[k(&member)]).await.expect("an answer");
+    let acts = reader.node.nostr.fetch_dispute_acts(&id, &[k(&member)], &[]).await.expect("an answer");
     let own = |acts: &[deposits_core::SignedLedgerUpdate]| acts.iter().filter(|u| u.operator_id == member.public_key()).count();
     assert_eq!(own(&acts), 1, "its entry, read past 600 of another's under its key");
     // 2,100 more: past what a judge reads, at its own loss
     let (_, more) = entered_and_others(&me, &member, &other, 2_100);
     let more: Vec<Event> = more.updates[2..].iter().enumerate().map(|(i, u)| as_event(&member, u, "54", 9_000 + i as u64)).collect();
     super::test_net::give(&net.relay, more);
-    let acts = reader.node.nostr.fetch_dispute_acts(&id, &[k(&member)]).await.expect("an answer");
+    let acts = reader.node.nostr.fetch_dispute_acts(&id, &[k(&member)], &[]).await.expect("an answer");
     assert_eq!(own(&acts), 0, "its heap hid its own entry, and only its own");
-    let acts = reader.node.nostr.fetch_dispute_acts(&id, &[k(&honest)]).await.expect("an answer");
+    let acts = reader.node.nostr.fetch_dispute_acts(&id, &[k(&honest)], &[]).await.expect("an answer");
     assert!(acts.iter().any(|u| u.operator_id == honest.public_key() && entry(u)), "the honest member's entry, below its hundred arms");
+}
+
+/// The reviewer's break of member-fill (2026-12-23): a member's entry is not on the relay under its
+/// own key; another seated key filled it, labelled re-sent (r54). Behind a stranger's junk
+/// events labelled r54 the read of everyone's did not reach it, and the read said it had finished:
+/// the member "did not act". Each filler is read by name now. A hostile filler that heaps junk under
+/// its own key over its fill leaves no answer, never an absence.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_filled_act_is_read_by_name_behind_a_strangers_flood() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use deposits_core::TlvEncode;
+    let mut net = TestNet::new(100).await;
+    let (me, member, filler) = (net.node(10).await.kp, net.node(12).await.kp, net.node(13).await.kp);
+    let (c, _) = entered_and_others(&me, &member, &filler, 0);
+    let id = hex::encode(c.id);
+    let ev = |by: &Keys, content: String, n: &str, t: &str, at: u64| {
+        EventBuilder::new(Kind::Custom(9100), content)
+            .tag(Tag::parse(["d", &id[..16]]).unwrap())
+            .tag(Tag::parse(["n", n]).unwrap())
+            .tag(Tag::parse(["t", t]).unwrap())
+            .custom_created_at(at.into())
+            .sign_with_keys(by)
+            .unwrap()
+    };
+    let keys = |kp: &bitcoin::secp256k1::Keypair| Keys::new(kp.secret_key().into());
+    let entry = c.updates[2].clone();
+    assert!(deposits_core::vault_spend::op_is(&entry.message, 54));
+    // the ledger, and the member's entry only as the filler's copy
+    let mut held = vec![
+        ev(&keys(&me), STANDARD.encode(c.updates[1].tlv_encode()), "1", "1", 1_000),
+        ev(&keys(&filler), STANDARD.encode(entry.tlv_encode()), "2", "r54", 1_001),
+    ];
+    let stranger = Keys::generate();
+    // more than the 500 the read of everyone's asks for (cl asks for 400)
+    held.extend((0..600u64).map(|i| ev(&stranger, format!("junk {i}"), "2", "r54", 5_000 + i)));
+    net.relay = spawn_slow_relay(held, 10 * RATE).await;
+    let reader = net.node(11).await;
+    let k = |kp: &bitcoin::secp256k1::Keypair| keys(kp).public_key().to_bytes();
+    let found = |acts: &[deposits_core::SignedLedgerUpdate]| acts.iter().any(|u| u.chain_hash() == entry.chain_hash());
+    // nobody named: the everyone-read is best effort, and here it did not reach the fill
+    let acts = reader.node.nostr.fetch_dispute_acts(&id, &[k(&member)], &[]).await.expect("an answer");
+    assert!(!found(&acts), "behind 600 junk the read of everyone's does not reach the fill");
+    // the filler named, as the ledger's parties name it: the fill is read
+    let acts = reader.node.nostr.fetch_dispute_acts(&id, &[k(&member)], &[k(&filler)]).await.expect("an answer");
+    assert!(found(&acts), "the filler read by name: the member's entry is found");
+    // the filler, hostile, heaps 600 junk under its own key over its fill: no answer
+    let heap: Vec<Event> = (0..600u64).map(|i| ev(&keys(&filler), format!("heap {i}"), "2", "r54", 9_000 + i)).collect();
+    super::test_net::give(&net.relay, heap);
+    let acts = reader.node.nostr.fetch_dispute_acts(&id, &[k(&member)], &[k(&filler)]).await;
+    assert!(acts.is_err(), "a filler's full read is no answer, never an absence: {:?}", acts.map(|a| found(&a)));
 }
 
 /// DEP-03 "A re-sent update is labelled": the tags of an update's event, published by its signer and

@@ -5780,10 +5780,19 @@ impl NostrTransport {
     /// republishing its ledger's chain publishes them so, the members' entries and arms among them.
     /// Everyone else's, re-sent ones too, are read as far as they come, or any friend of the
     /// accused's could hold the verdict off.
+    ///
+    /// A member's act its own key's copy is missing for is filled by another seated key (the
+    /// members' fill, the operator's heal), labelled re-sent: each of `fillers` (x-only; every key
+    /// the ledger has seated or been operated by) is read by name for the re-sent labels too,
+    /// keeping what `members` signed; a filler's read not finished, or full, is no answer (review
+    /// 2026-12-23: 450 junk events labelled r54 by a stranger hid the act a member had filled, and
+    /// the read said it had finished). The read of everyone's is best effort: `Ok` says nothing of
+    /// it, and nothing may take an absence from it.
     pub async fn fetch_dispute_acts(
         &self,
         ledger_id: &str,
         members: &[[u8; 32]],
+        fillers: &[[u8; 32]],
     ) -> Result<Vec<deposits_protocol::types::SignedLedgerUpdate>, Error> {
         use ::base64::{engine::general_purpose::STANDARD as BASE64, Engine};
         let filter = Filter::new()
@@ -5819,6 +5828,25 @@ impl NostrTransport {
                 }
             }
         }
+        let resent: Vec<String> = DISPUTE_ACTS.iter().map(|k| resent_label(*k)).collect();
+        let mut seen_fillers: Vec<[u8; 32]> = Vec::new();
+        for f in fillers {
+            if seen_fillers.contains(f) {
+                continue;
+            }
+            seen_fillers.push(*f);
+            let key = nostr_sdk::PublicKey::from_slice(f).map_err(|e| Error::Nostr(e.to_string()))?;
+            let filled = filter.clone().custom_tag(TAG_OP_TYPE, resent.clone()).author(key);
+            let got = read_whole(&self.history_client, &filled, ANSWERS_PER_MEMBER, ANSWER_BYTES_PER_MEMBER).await?;
+            if !got.finished || got.events.len() >= ANSWERS_PER_MEMBER {
+                return Err(Error::Nostr(format!("what {} filled is not all read", hex::encode(f))));
+            }
+            out.extend(got.events.iter().filter_map(decode).filter(|u| {
+                members.contains(&u.operator_id.x_only_public_key().0.serialize())
+            }));
+        }
+        // Everyone's: best effort and capped. Nothing rests an absence on it, and a cap reached here
+        // holds no verdict off (ruling 2026-12-22): the reads by name above are what `Ok` stands on.
         let everyone = filter.custom_tag(TAG_OP_TYPE, labels_with_resent(&DISPUTE_ACTS)).limit(500);
         let others = self
             .history_client

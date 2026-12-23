@@ -254,7 +254,9 @@ impl crate::Node {
                 .filter(|m| m.pubkey != self.node_id && !shown.contains(&m.pubkey))
                 .map(|m| m.pubkey.x_only_public_key().0.serialize())
                 .collect();
-            match self.nostr.fetch_dispute_acts(&faulted_ledger_id, &silent).await {
+            // what another seated key filled of theirs is read by name too (review 2026-12-23)
+            let fillers = super::confiscation_rebuild::ledger_parties(&updates);
+            match self.nostr.fetch_dispute_acts(&faulted_ledger_id, &silent, &fillers).await {
                 Ok(acts) => {
                     let seen: HashSet<[u8; 32]> = updates.iter().map(|u| u.chain_hash()).collect();
                     updates.extend(acts.into_iter().filter(|u| !seen.contains(&u.chain_hash())));
