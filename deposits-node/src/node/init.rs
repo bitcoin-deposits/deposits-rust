@@ -563,6 +563,9 @@ impl Node {
 
         let ledger_id_bytes = ledger.ledger_id();
         let our_key = self.node_id;
+        if let Some(why) = self.handler.own_ledger_refusal(ledger_id) {
+            return Err(Error::Protocol(why));
+        }
 
         if let Some(update) = ledger.history.last_mut() {
             if (update.sequence_number, update.content_hash) != appended {

@@ -511,6 +511,12 @@ impl LedgerActor {
     ) -> Result<CommitResult, String> {
         use bitcoin::hashes::{sha256, Hash};
 
+        // 0. Our own ledger, as the disk gave it: nothing drafted, asked for or signed until it
+        //    has been read back from the relays in this process.
+        if let Some(why) = self.handler.own_ledger_refusal(&self.ledger_id) {
+            return Err(why);
+        }
+
         // 1+2. Stage, then cosign. A draft that falls behind the cosigners' window before its
         //      cosignatures are in comes back `CosignFailure::Stale` and is RE-STAGED at our
         //      tip, whole (balance commitments, conformance, tier), and asked for again, at most

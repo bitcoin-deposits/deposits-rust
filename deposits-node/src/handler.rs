@@ -396,6 +396,10 @@ pub struct DepositsHandler {
     pub pending_rotation_cutoffs: Mutex<HashMap<String, u32>>,
     /// DEP-20 §4 splice-in requested for a ledger's next rotation (txid internal order, vout).
     pub requested_splices: Mutex<HashMap<String, ([u8; 32], u32)>>,
+    /// Ledgers of our own, loaded at this start, that we sign nothing on yet, each with why: not
+    /// read back from the relays in this process, or read back and not followed
+    /// ([`Self::own_ledger_refusal`]).
+    pub own_unread: Mutex<HashMap<String, String>>,
     /// The splice a pending rotation spends (txid internal order, vout, sats).
     pub pending_rotation_splices: Mutex<HashMap<String, ([u8; 32], u32, u64)>>,
 
@@ -622,6 +626,19 @@ impl DepositsHandler {
         // RAM cap (below) so the daemon comes back up in the same steady state
         // it maintains after a compaction: full chain on disk, capped in RAM.
         let ledgers = Self::load_ledgers_from_disk(&data_dir);
+        // What the disk holds of a ledger of ours may be older than what we signed (a restored
+        // backup, a lost write): nothing is signed on it until the relays have been read.
+        let own_unread: HashMap<String, String> = ledgers
+            .iter()
+            .filter(|(id, l)| {
+                id.len() == 64
+                    && deposits_core::acceptance::same_party(
+                        &l.read().unwrap().operator_key(),
+                        &our_node_id,
+                    )
+            })
+            .map(|(id, _)| (id.clone(), OWN_NOT_READ_YET.to_string()))
+            .collect();
 
         // Populate event store from the FULL loaded history (before capping RAM)
         // so the resync/heal live cache holds every event up to the store's own
@@ -701,6 +718,7 @@ impl DepositsHandler {
             pending_migration_manifests: Mutex::new(HashMap::new()),
             pending_rotation_cutoffs: Mutex::new(HashMap::new()),
             requested_splices: Mutex::new(HashMap::new()),
+            own_unread: Mutex::new(own_unread),
             pending_rotation_splices: Mutex::new(HashMap::new()),
             inflight_rotations: Mutex::new(HashMap::new()),
             pending_rotation_plans: Mutex::new(HashMap::new()),
@@ -4209,6 +4227,88 @@ impl DepositsHandler {
         Ok(true)
     }
 
+    /// Why we sign nothing on our own ledger `ledger_id` for now, in words a client can show; `None`
+    /// once it has been read back from the relays in this process and followed. A disk that is
+    /// behind what we signed (an older backup, a lost write) would otherwise have us sign a
+    /// sequence a second time: an Equivocation (DEP-06 proof 3). As cl-deposits'
+    /// read-own-ledger-back.
+    pub fn own_ledger_refusal(&self, ledger_id: &str) -> Option<String> {
+        self.own_unread.lock().unwrap().get(ledger_id).map(|why| {
+            format!(
+                "not signing on our ledger {} yet: {why}",
+                &ledger_id[..16.min(ledger_id.len())]
+            )
+        })
+    }
+
+    /// The read of our own ledger `ledger_id` failed: it stays unsigned-on, and says why.
+    pub fn own_ledger_unreadable(&self, ledger_id: &str, why: String) {
+        if let Some(w) = self.own_unread.lock().unwrap().get_mut(ledger_id) {
+            *w = why;
+        }
+    }
+
+    /// A read of our own ledger `ledger_id` from the relays came back whole (`fetched`, what they
+    /// hold of it) and what we could follow of it has been adopted: we sign on it again unless
+    /// they hold nothing of it, hold an update of ours beyond our tip, or hold another update of
+    /// ours than the one we hold at a sequence (same parent, other content).
+    pub fn own_ledger_read(&self, ledger_id: &str, fetched: &[SignedLedgerUpdate]) {
+        if !self.own_unread.lock().unwrap().contains_key(ledger_id) {
+            return;
+        }
+        let verdict = (|| {
+            let ledgers = self.ledgers.lock().unwrap();
+            let l = ledgers.get(ledger_id)?.read().unwrap();
+            if fetched.is_empty() {
+                return Some(
+                    "its relays returned nothing of it (unreachable, or they do not hold it)"
+                        .to_string(),
+                );
+            }
+            let tip = l.state.sequence;
+            let ours = || {
+                fetched.iter().filter(|u| {
+                    deposits_core::acceptance::same_party(&u.operator_id, &self.our_node_id)
+                        && u.verify_authentic().is_ok()
+                })
+            };
+            if let Some(u) = ours().filter(|u| u.sequence_number > tip).max_by_key(|u| u.sequence_number) {
+                return Some(format!(
+                    "its relays hold our update {} and we could follow them only to {tip}",
+                    u.sequence_number
+                ));
+            }
+            for held in &l.history {
+                if let Some(u) = ours().find(|u| {
+                    u.sequence_number == held.sequence_number
+                        && u.previous_hash == held.previous_hash
+                        && u.content_hash != held.content_hash
+                }) {
+                    return Some(format!(
+                        "its relays hold another update of ours at sequence {} ({}) than the one we hold ({})",
+                        held.sequence_number,
+                        &hex::encode(u.content_hash)[..8],
+                        &hex::encode(held.content_hash)[..8]
+                    ));
+                }
+            }
+            None
+        })();
+        let mut unread = self.own_unread.lock().unwrap();
+        match verdict {
+            Some(why) => {
+                tracing::error!(
+                    "our ledger {}: read back from the relays, not signing on it: {why}",
+                    &ledger_id[..16.min(ledger_id.len())]
+                );
+                unread.insert(ledger_id.to_string(), why);
+            }
+            None => {
+                unread.remove(ledger_id);
+            }
+        }
+    }
+
     /// Adopt the relay's newer cosigned updates for a ledger we operate, IN
     /// PLACE on the shared `Arc<RwLock<Ledger>>` (the same one the ledger's
     /// actor holds — so this advances the operator's writer view, never a second
@@ -4370,6 +4470,10 @@ impl HandlerContext for DepositsHandler {
 /// Whether the latest `DisputeEnter` in a fork's history is an expiry dispute
 /// by its own label (an anchor, or the `quorum_expired` reason). Used only to
 /// rank forks; the stand-down judges by `dispute_is_expiry` against the base.
+/// Why an own ledger loaded from disk is not signed on before its first read from the relays.
+pub const OWN_NOT_READ_YET: &str =
+    "this node has not read it back from its relays since it started; ask again shortly";
+
 pub(crate) fn fork_enters_on_expiry(history: &[SignedLedgerUpdate]) -> bool {
     use deposits_core::messages::LedgerOperation;
     use deposits_core::TlvDecode;

@@ -1811,7 +1811,13 @@ impl Node {
                 .fetch_client()
                 .fetch_events(vec![filter], Some(std::time::Duration::from_secs(15)))
                 .await
-                .map_err(|e| Error::Protocol(format!("catch_up fetch: {}", e)))?;
+                .map_err(|e| {
+                    self.handler.own_ledger_unreadable(
+                        ledger_id,
+                        format!("its relays could not be read ({e}); ask again shortly"),
+                    );
+                    Error::Protocol(format!("catch_up fetch: {}", e))
+                })?;
             if events.is_empty() {
                 break;
             }
@@ -1849,10 +1855,11 @@ impl Node {
 
         // a catch-up from the replica's tip holds no LedgerOpen: the keys its state seats name the forms
         let seats = self.held_seats(ledger_id);
-        Ok(self.handler.adopt_owned_updates(
-            ledger_id,
-            deposits_core::acceptance::one_per_update_from(all_fetched, &seats),
-        ))
+        let read = deposits_core::acceptance::one_per_update_from(all_fetched, &seats);
+        let adopted = self.handler.adopt_owned_updates(ledger_id, read.clone());
+        // and only now is anything signed on it
+        self.handler.own_ledger_read(ledger_id, &read);
+        Ok(adopted)
     }
 
     /// Route requests the background poll found (the subscription missed them) to the same
@@ -1990,6 +1997,19 @@ impl Node {
                     &lid[..16.min(lid.len())],
                     e
                 ),
+            }
+        }
+        // A ledger of ours that could not be read back, or not followed, is signed on by nobody
+        // until a read succeeds: keep reading.
+        loop {
+            let unread: Vec<String> =
+                self.handler.own_unread.lock().unwrap().keys().cloned().collect();
+            if unread.is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            for lid in unread {
+                let _ = self.catch_up_owned_ledger(&lid).await;
             }
         }
     }
