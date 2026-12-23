@@ -187,6 +187,21 @@ pub fn receive_refusal(
             witness.expiry, tip, window
         ));
     }
+    // Each key 33 bytes of hex that is a point, each signature 64 bytes of hex, either case: else
+    // refused in so many words, as cl-deposits `cf:receive-refusal` refuses it.
+    let hex_of = |t: &str, n: usize| {
+        (t.len() == 2 * n && t.bytes().all(|b| b.is_ascii_hexdigit()))
+            .then(|| hex::decode(t).ok())
+            .flatten()
+    };
+    if witness.signatures.iter().any(|(k, sig)| {
+        hex_of(k, 33)
+            .and_then(|b| bitcoin::secp256k1::PublicKey::from_slice(&b).ok())
+            .is_none()
+            || hex_of(sig, 64).is_none()
+    }) {
+        return Some("the receive_witness names no key, or no signature, it could".to_string());
+    }
     if Dep16Authorizer::new().authorize_receive_reading(
         descriptor,
         deposit_id,

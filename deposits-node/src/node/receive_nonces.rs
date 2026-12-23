@@ -29,6 +29,9 @@ pub(crate) struct ReceiveNonces {
     memory: Mutex<Spent>,
     /// Rewrite the file when more than this many of its entries are dead.
     compact_after: usize,
+    /// The tip of this instance's last spend: compaction drops an entry only when it is dead at
+    /// both that reading and this one, so one reading of a tip too high purges nothing.
+    last_tip: Mutex<Option<u32>>,
 }
 
 /// Rewrite the file when more than this many of its entries are dead.
@@ -38,16 +41,20 @@ impl ReceiveNonces {
     pub(crate) const FILE: &'static str = "receive-nonces.jsonl";
 
     /// The nonces spent under `data_dir` (none kept but in memory when `None`). A file that does
-    /// not read is an error, not a fresh start, which would take every witness again.
+    /// not read is never a fresh start, which would take every witness again, nor a node that does
+    /// not start: every receive is refused, saying why, until it is repaired (logged here too).
     pub(crate) fn open(data_dir: Option<&Path>) -> std::io::Result<Self> {
         let path = data_dir.map(|d| d.join(Self::FILE));
         if let Some(p) = &path {
-            read_entries(p)?;
+            if let Err(e) = read_entries(p) {
+                tracing::error!("{}", unreadable(&e));
+            }
         }
         Ok(Self {
             path,
             memory: Mutex::new(Spent::new()),
             compact_after: COMPACT_AFTER,
+            last_tip: Mutex::new(None),
         })
     }
 
@@ -97,12 +104,18 @@ impl ReceiveNonces {
             .open(path.with_extension("lock"))
             .map_err(kept)?;
         lock.lock().map_err(kept)?;
-        let all = read_entries(path).map_err(kept)?;
+        cut_torn_tail(path).map_err(kept)?;
+        let all = read_entries(path).map_err(|e| unreadable(&e))?;
         let total = all.len();
-        let alive: Spent = all.into_iter().filter(|(_, e)| live(*e)).collect();
-        if alive.contains_key(&key) {
+        if all.iter().any(|(k, _)| *k == key) {
             return spent();
         }
+        let mut last = self.last_tip.lock().unwrap();
+        let at = last.map_or(0, |p| p.min(tip));
+        let alive: Spent = all
+            .into_iter()
+            .filter(|(_, e)| u64::from(*e) + u64::from(REORG_MARGIN) >= u64::from(at))
+            .collect();
         let entry = Entry {
             ledger: key.0.clone(),
             deposit: key.1.clone(),
@@ -116,8 +129,33 @@ impl ReceiveNonces {
         } else {
             append(path, &entry).map_err(kept)?;
         }
+        *last = Some(tip);
         Ok(())
     }
+}
+
+/// Why every receive is refused while the nonce file does not read: the same words as cl-deposits.
+fn unreadable(e: &std::io::Error) -> String {
+    format!("the receive nonce file does not read ({e}): receives are refused until it is repaired")
+}
+
+/// Truncate `path` back to its last complete line, synced, when a crash left it ending without a
+/// newline: else the next append is written onto the fragment, a line that never reads again.
+/// Returns the bytes cut.
+fn cut_torn_tail(path: &Path) -> std::io::Result<u64> {
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(e),
+    };
+    if bytes.last().is_none_or(|b| *b == b'\n') {
+        return Ok(0);
+    }
+    let keep = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |p| p + 1);
+    let f = std::fs::OpenOptions::new().write(true).open(path)?;
+    f.set_len(keep as u64)?;
+    f.sync_all()?;
+    Ok((bytes.len() - keep) as u64)
 }
 
 /// The entries of `path`, one a line. A last line cut short is an append a crash interrupted
@@ -217,10 +255,93 @@ mod tests {
         assert_eq!(read_entries(&p).unwrap().len(), 1);
         std::fs::write(&p, "{\"ledger\":\"aa\",\"deposit\":\"bb\",\"nonce\":1,\"expiry\":1010}\ngarbage\n{\"ledger\":\"aa\",\"deposit\":\"bb\",\"nonce\":2,\"expiry\":1010}\n").unwrap();
         assert!(read_entries(&p).is_err());
-        assert!(
-            ReceiveNonces::open(Some(dir.path())).is_err(),
-            "a node does not start on it"
-        );
+        let n = ReceiveNonces::open(Some(dir.path())).expect("a node starts on it");
+        let why = n.spend("aa", "bb", 9, 1100, 1000).unwrap_err();
+        assert!(why.contains("receives are refused until it is repaired"), "{why}");
+    }
+
+    /// The shared vector receive_nonce_file.json (cl-deposits passes the same file, rendered as
+    /// its receive-nonces.sexp).
+    #[test]
+    fn receive_nonce_file_vector() {
+        let v: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../deposits-protocol/tests/vectors/receive_nonce_file.json"
+        ))
+        .unwrap();
+        let (l, d) = (v["ledger"].as_str().unwrap(), v["deposit"].as_str().unwrap());
+        let line = |n: &serde_json::Value, e: &serde_json::Value| {
+            serde_json::to_string(&Entry {
+                ledger: l.into(),
+                deposit: d.into(),
+                nonce: n.as_u64().unwrap(),
+                expiry: e.as_u64().unwrap() as u32,
+            })
+            .unwrap()
+        };
+        let cases = v["cases"].as_array().unwrap();
+        assert!(cases.len() >= 10);
+        let mut wrong = Vec::new();
+        for c in cases {
+            let name = c["name"].as_str().unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let p = dir.path().join(ReceiveNonces::FILE);
+            let mut text = String::new();
+            for it in c["file"].as_array().unwrap() {
+                if let Some(e) = it.get("entry") {
+                    text += &format!("{}\n", line(&e[0], &e[1]));
+                } else if let Some(e) = it.get("torn_entry") {
+                    let s = line(&e[0], &e[1]);
+                    text += &s[..s.len() / 2];
+                } else if let Some(e) = it.get("entry_no_newline") {
+                    text += &line(&e[0], &e[1]);
+                } else if let Some(j) = it.get("junk_line") {
+                    text += &format!("{}\n", j.as_str().unwrap());
+                } else if let Some(e) = it.get("entry_then") {
+                    text += &format!("{}{}\n", line(&e[0], &e[1]), e[2].as_str().unwrap());
+                } else if let Some(t) = it.get("two_entries") {
+                    text += &format!("{}{}\n", line(&t[0][0], &t[0][1]), line(&t[1][0], &t[1][1]));
+                }
+            }
+            std::fs::write(&p, text).unwrap();
+            let mut n = ReceiveNonces::open(Some(dir.path())).unwrap();
+            if c["compact_after"].as_u64() == Some(0) {
+                n = n.compacting_always();
+            }
+            for (i, st) in c["steps"].as_array().unwrap().iter().enumerate() {
+                let got = match n.spend(
+                    l,
+                    d,
+                    st["nonce"].as_u64().unwrap(),
+                    st["expiry"].as_u64().unwrap() as u32,
+                    st["tip"].as_u64().unwrap() as u32,
+                ) {
+                    Ok(()) => "taken".to_string(),
+                    Err(m) if m.contains("was used already") => "used".to_string(),
+                    Err(m)
+                        if m.starts_with("the receive nonce file does not read")
+                            && m.ends_with("receives are refused until it is repaired") =>
+                    {
+                        "unreadable".to_string()
+                    }
+                    Err(m) => m,
+                };
+                if got != st["result"].as_str().unwrap() {
+                    wrong.push(format!("{name}, step {}: {got}", i + 1));
+                }
+            }
+            let after = read_entries(&p).ok().map(|es| {
+                let mut ns: Vec<u64> = es.iter().map(|((_, _, n), _)| *n).collect();
+                ns.sort();
+                ns
+            });
+            let want = c["nonces_after"]
+                .as_array()
+                .map(|a| a.iter().map(|x| x.as_u64().unwrap()).collect::<Vec<_>>());
+            if after != want {
+                wrong.push(format!("{name}: reads as {after:?}, not {want:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     #[test]

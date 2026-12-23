@@ -14,6 +14,10 @@ fn offer_terms_vector() {
         if why.is_none() != c["accepted"].as_bool().unwrap() {
             wrong.push(format!("{}: {:?}", c["name"].as_str().unwrap(), why));
         }
+        // the refusal word for word, as cl-deposits gives it
+        if why.as_deref() != c["why"].as_str() {
+            wrong.push(format!("{}: {:?}, not {:?}", c["name"].as_str().unwrap(), why, c["why"]));
+        }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
