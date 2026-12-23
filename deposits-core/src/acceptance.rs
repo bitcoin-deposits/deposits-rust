@@ -273,7 +273,25 @@ pub fn key_forms_from(
     use std::collections::{HashMap, HashSet};
     let x = |k: &PublicKey| k.x_only_public_key().0;
     let mut forms: HashMap<bitcoin::secp256k1::XOnlyPublicKey, PublicKey> = HashMap::new();
-    let open = crate::custody::origin_of(updates);
+    // the LedgerOpen whose fields derive the id, by its signer as a party: a copy with the header's
+    // parity byte flipped is that LedgerOpen (a relay holding only the copy of a 03 opener's lost
+    // the origin); its form is the operator_id inside the hash
+    let open = crate::custody::origin_of(updates).or_else(|| {
+        updates
+            .iter()
+            .filter(|u| u.sequence_number == 0)
+            .find_map(|u| match LedgerOperation::tlv_decode(&u.message).ok()? {
+                LedgerOperation::LedgerOpen { operator_id, .. }
+                    if same_party(&operator_id, &u.operator_id) =>
+                {
+                    let mut c = u.clone();
+                    c.operator_id = operator_id;
+                    deposits_protocol::fraud::update_opens_ledger(&c, &c.ledger_id)
+                        .then_some(operator_id)
+                }
+                _ => None,
+            })
+    });
     let mut roots: Vec<PublicKey> = Vec::new();
     if let Some(o) = open {
         roots.push(o);

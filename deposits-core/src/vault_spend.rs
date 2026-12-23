@@ -245,14 +245,15 @@ pub fn answer_floor(
     answer_cosign_need(&builder, config.tiers.get(tier_index)?, &operator)
 }
 
-/// How many distinct, valid cosignatures on `u` are by `keys` (x-only). Mirrors cl-deposits'
+/// How many distinct, valid cosignatures on `u` are by `keys` (x-only): one per party, by x. The
+/// same signature under both parity forms verifies twice and counted twice towards a tier (review
+/// 2026-12-23, a QuorumBegin seating one party in both forms). Mirrors cl-deposits'
 /// `fr:tier-cosignatures`.
 pub fn tier_cosignatures(u: &SignedLedgerUpdate, keys: &[XOnlyPublicKey]) -> usize {
     let secp = Secp256k1::verification_only();
     let mut seen = std::collections::HashSet::new();
     u.cosignatures
         .iter()
-        .filter(|c| seen.insert(c.cosigner_pubkey.serialize()))
         .filter(|c| keys.contains(&c.cosigner_pubkey.x_only_public_key().0))
         .filter(|c| {
             Signature::from_slice(&c.cosign_signature)
@@ -266,6 +267,7 @@ pub fn tier_cosignatures(u: &SignedLedgerUpdate, keys: &[XOnlyPublicKey]) -> usi
                 })
                 .unwrap_or(false)
         })
+        .filter(|c| seen.insert(c.cosigner_pubkey.x_only_public_key().0))
         .count()
 }
 

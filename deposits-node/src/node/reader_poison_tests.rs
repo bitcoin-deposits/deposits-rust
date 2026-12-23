@@ -448,3 +448,30 @@ async fn a_copy_padded_with_cosignatures_displaces_nothing() {
     let log = std::fs::read_to_string(net.config(10).data_dir.join(format!("wallet/ledgers/{lid}.jsonl"))).unwrap();
     assert!(!log.contains(&hex::encode(kp(60).public_key().serialize())), "kept on disk");
 }
+
+/// A window reads as the whole (review 2026-12-23): the relay holds only what the operator recorded
+/// since the member's tip, with every copy of each update first, and no `LedgerOpen`. The window
+/// fetch takes its key forms from what the member's own replica seats (`held_seats`), so each copy
+/// is restored to the update it copies: the window is exactly those updates, as a set.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_window_without_the_ledger_open_restores_the_copies() {
+    use deposits_core::tlv::TlvEncode;
+    let net = TestNet::new(100).await;
+    let (m, c, us) = behind(&net).await;
+    let lid = id(&c);
+    let held = c.updates.len() - 4;
+    publish_old(&net, &us).await;
+    let mut want: Vec<Vec<u8>> = c.updates[held..].iter().map(|u| u.tlv_encode()).collect();
+    want.sort();
+    let mut got = Vec::new();
+    for _ in 0..10 {
+        let (w, _) = m.node.fetch_ledger_updates_window(&lid, &[], None).await;
+        got = w.iter().map(|u| u.tlv_encode()).collect::<Vec<_>>();
+        got.sort();
+        if got.len() >= want.len() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    }
+    assert_eq!(got, want, "the window holds exactly the updates, every copy restored to its update");
+}
