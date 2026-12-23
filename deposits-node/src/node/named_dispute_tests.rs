@@ -49,6 +49,11 @@ impl Spread {
     /// The same, where the members `behind` hold the chain only to `low`, and so does the relay:
     /// the operator has kept the finished credit from them.
     pub async fn with_behind(behind: &[usize]) -> Spread {
+        Self::sized(behind, 3).await
+    }
+
+    /// The same, of `size` members.
+    pub async fn sized(behind: &[usize], size: usize) -> Spread {
         // A ledger and coins of its own each time: what a node published, what it excused and what it
         // found of a pledge are remembered by txid for the whole process, and two equal worlds would
         // answer for each other.
@@ -65,7 +70,7 @@ impl Spread {
             if m.pk().serialize()[0] == 2 {
                 ms.push(m);
             }
-            if ms.len() == 3 {
+            if ms.len() == size {
                 break;
             }
         }
@@ -4358,5 +4363,118 @@ async fn a_relay_that_lacks_a_reveal_is_sent_a_copy_by_a_fellow_that_holds_it() 
     assert!(!w.claimed_past_the_deadline, "nobody asks anybody: {w:?}");
     assert!(w.copies_on_the_relay >= 1, "{w:?}");
     assert_eq!((w.claimed_at_the_end, w.lacker_holds_at_the_end, w.full_leaf), (true, 3, true), "{w:?}");
+}
+
+/// What `five_world` saw.
+#[derive(Debug)]
+struct Five {
+    /// Whose the draw is over all five, and over the four the lackers hold: "x", "holder", "lacker".
+    draw_over_five: &'static str,
+    draw_over_four: &'static str,
+    voters: usize,
+    threshold: usize,
+    sent_before: usize,
+    claimed: bool,
+    /// How many preimages the claim opened (5: the full-set leaf; 4: a subset that omits X).
+    opens: Option<usize>,
+    held_at_the_end: Vec<usize>,
+}
+
+/// Five honest armers, five recovery voters. All reveal; X's reveal is then held by X and one
+/// fellow (the holder) only: the relay lost it and three members (the lackers) never had it.
+/// `fill_first`: the relays are looked at before the reveal deadline, as a running node does in
+/// every relay-gap pass. `holder_gone`: the holder's node is not there after the reveals.
+async fn five_world(handover: bool, holder_gone: bool, fill_first: bool) -> Five {
+    use deposits_core::tapscript_reserves::{LotteryOutput, LOTTERY_REVEAL_CSV_BLOCKS};
+    use std::sync::atomic::Ordering::Relaxed;
+    let s = Spread::sized(&[], 5).await;
+    for i in 0..5 {
+        s.dispute(i, s.tip).await;
+    }
+    s.settle().await;
+    let (tx, h) = s.confiscate(0).await;
+    s.mine(3);
+    for m in &s.ms {
+        m.node.auto_reveal_on_confiscation().await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let mut ctx = None;
+    for m in &s.ms {
+        ctx = Some(m.node.lottery_context(&s.id).await.unwrap());
+    }
+    let ctx = ctx.unwrap();
+    assert_eq!(ctx.participants.len(), 5, "five armed");
+    let pres: Vec<Vec<u8>> = ctx.preimages.iter().map(|p| p.clone().expect("all revealed")).collect();
+    let node_of = |k: usize| {
+        let x = ctx.participants[k].0.x_only_public_key().0;
+        s.ms.iter().position(|m| m.pk().x_only_public_key().0 == x).unwrap()
+    };
+    let (x, holder) = (0usize, 1usize);
+    let role = |k: usize| if k == x { "x" } else if k == holder { "holder" } else { "lacker" };
+    let four: Vec<usize> = (0..5).filter(|k| *k != x).collect();
+    let four_pre: Vec<Vec<u8>> = four.iter().map(|k| pres[*k].clone()).collect();
+    let gone = hex::encode(&pres[x]);
+    super::test_net::lose(&s.net.relay, |e| e.content.contains(&gone));
+    for k in (0..5).filter(|k| *k != x && *k != holder) {
+        s.ms[node_of(k)].node.forget_reveal(&s.id, &pres[x]);
+    }
+    super::lottery_recovery::REVEAL_HANDOVER.store(handover, Relaxed);
+    let holder_node = &s.ms[node_of(holder)];
+    let there: Vec<&TestNode> = s.ms.iter().filter(|m| !(holder_gone && std::ptr::eq(*m, holder_node))).collect();
+    let mut sent_before = 0;
+    if fill_first {
+        for m in &there {
+            sent_before += m.node.fill_reveals(1_000_000, 0, 0).await.len();
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    }
+    let lottery = OutPoint::new(tx.compute_txid(), 0);
+    s.mine(h + LOTTERY_REVEAL_CSV_BLOCKS + 1 - s.net.chain.tip());
+    let mut claimed = false;
+    for _ in 0..8 {
+        for m in &there {
+            m.node.auto_lottery_claim_or_yield().await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        s.mine(1);
+        if s.net.chain.spender(lottery).is_some() {
+            claimed = true;
+            break;
+        }
+    }
+    let mut held_at_the_end = Vec::new();
+    for m in &s.ms {
+        held_at_the_end.push(m.node.lottery_context(&s.id).await.map(|c| c.preimages.iter().flatten().count()).unwrap_or(0));
+    }
+    // a claim's witness carries each opened preimage: count the stack items that are one
+    let opens = s.net.chain.spender(lottery).map(|t| t.input[0].witness.iter().filter(|i| pres.iter().any(|p| p.as_slice() == *i)).count());
+    let out = Five {
+        draw_over_five: role(LotteryOutput::calculate_winner(&pres).unwrap()),
+        draw_over_four: role(LotteryOutput::subset_winner(&four, &four_pre).unwrap()),
+        voters: ctx.recovery_voters.len(),
+        threshold: ctx.recovery_threshold as usize,
+        sent_before,
+        claimed,
+        opens,
+        held_at_the_end,
+    };
+    super::lottery_recovery::REVEAL_HANDOVER.store(true, Relaxed);
+    println!("FIVE handover {handover} holder gone {holder_gone} relays first {fill_first}: {out:?}");
+    out
+}
+
+/// Condition 115 with five voters, run to see (ADVERSARIAL.md, deposits-rust and cl-deposits): the
+/// three that lack X's reveal reach the attestation threshold by themselves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "a probe that prints: cargo test five_voters -- --ignored --nocapture"]
+async fn five_voters_and_a_reveal_three_of_them_lack() {
+    let _one = HANDOVER_SWITCH.lock().await;
+    for (handover, holder_gone, first) in
+        [(false, false, false), (true, false, false), (true, false, true), (true, true, true), (false, true, false)]
+    {
+        for _ in 0..3 {
+            five_world(handover, holder_gone, first).await;
+        }
+    }
 }
 

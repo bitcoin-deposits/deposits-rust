@@ -2273,19 +2273,6 @@ pub(crate) fn armers_read(
         .collect()
 }
 
-/// Reveals we hold with what their armer signed, to pass on: (our node id, ledger) -> reveals.
-type HeldReveals = std::collections::HashMap<(String, String), Vec<crate::nostr::CustodyLotteryReveal>>;
-fn held_reveals() -> &'static std::sync::Mutex<HeldReveals> {
-    static M: std::sync::OnceLock<std::sync::Mutex<HeldReveals>> = std::sync::OnceLock::new();
-    M.get_or_init(Default::default)
-}
-/// When each relay was first found without a reveal we hold, when it is next sent, and the wait after:
-/// (our node id, ledger, preimage, relay url).
-type RevealFill = std::collections::HashMap<(String, String, String, String), (u64, u64, u64)>;
-fn reveal_fill() -> &'static std::sync::Mutex<RevealFill> {
-    static M: std::sync::OnceLock<std::sync::Mutex<RevealFill>> = std::sync::OnceLock::new();
-    M.get_or_init(Default::default)
-}
 /// Off: a held reveal is passed on to nobody, as until 2026-12-23 (a test's switch, to compare).
 pub(crate) static REVEAL_HANDOVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
@@ -2298,8 +2285,8 @@ impl super::Node {
     /// Keep `reveals` of `ledger_id` that carry their armer's signature.
     pub(crate) fn keep_reveals(&self, ledger_id: &str, reveals: &[crate::nostr::CustodyLotteryReveal]) {
         const KEPT: usize = 64;
-        let mut held = held_reveals().lock().unwrap();
-        let list = held.entry((hex::encode(self.node_id.serialize()), ledger_id.to_string())).or_default();
+        let mut held = self.held_reveals.lock().unwrap();
+        let list = held.entry(ledger_id.to_string()).or_default();
         for r in reveals {
             let signed = hex::decode(&r.signature).is_ok_and(|s| s.len() == 64 && s.iter().any(|b| *b != 0));
             if signed && r.ledger_id == ledger_id && !list.iter().any(|h| h.preimage_hex.eq_ignore_ascii_case(&r.preimage_hex)) {
@@ -2317,15 +2304,13 @@ impl super::Node {
         if let Some(seen) = self.seen_lottery_reveals.lock().unwrap().get_mut(ledger_id) {
             seen.retain(|p| p != preimage);
         }
-        let mut held = held_reveals().lock().unwrap();
-        if let Some(list) = held.get_mut(&(hex::encode(self.node_id.serialize()), ledger_id.to_string())) {
+        if let Some(list) = self.held_reveals.lock().unwrap().get_mut(ledger_id) {
             list.retain(|r| !r.preimage_hex.eq_ignore_ascii_case(&hex::encode(preimage)));
         }
     }
 
     fn held_reveals_of(&self, ledger_id: &str) -> Vec<crate::nostr::CustodyLotteryReveal> {
-        let held = held_reveals().lock().unwrap();
-        held.get(&(hex::encode(self.node_id.serialize()), ledger_id.to_string())).cloned().unwrap_or_default()
+        self.held_reveals.lock().unwrap().get(ledger_id).cloned().unwrap_or_default()
     }
 
     /// Pass on the reveals of `preimages` now: as the request every node takes a preimage from
@@ -2351,26 +2336,38 @@ impl super::Node {
         n
     }
 
-    /// Send each relay the reveals we hold (with their armer's signature) that it does not give:
-    /// another's as a labelled copy, once its armer has had `wait` and those seated before us
-    /// `step` each. Our own is kept until every relay has it by what is sent once. What was sent:
-    /// (ledger, relay).
+    /// Send each relay the reveals we hold (with their armer's signature) that it does not give,
+    /// as a labelled copy: our own at once, another's once its armer has had `wait` and those
+    /// seated before us `step` each. What was sent: (ledger, relay).
     pub(crate) async fn fill_reveals(&self, now: u64, wait: u64, step: u64) -> Vec<(String, String)> {
         let mut did = Vec::new();
         if !REVEAL_HANDOVER.load(std::sync::atomic::Ordering::Relaxed) {
             return did;
         }
         let me = hex::encode(self.node_id.serialize());
-        let ledgers: Vec<String> =
-            held_reveals().lock().unwrap().keys().filter(|(n, _)| *n == me).map(|(_, l)| l.clone()).collect();
+        let ledgers: Vec<String> = self.held_reveals.lock().unwrap().keys().cloned().collect();
         for ledger_id in ledgers {
+            // Only while the lottery is open to us: once our fork is neither armed nor disputed,
+            // our part is over and the reveals are let go (as `has_no_use` lets our own go).
+            let open = self.handler.find_our_fork(&ledger_id).is_some_and(|key| {
+                let ledgers = self.handler.ledgers.lock().unwrap();
+                ledgers.get(&key).is_some_and(|l| {
+                    use deposits_core::types::DisputeState::{Armed, Disputed};
+                    matches!(l.read().unwrap().state.dispute_state, Armed | Disputed)
+                })
+            });
+            if !open {
+                self.held_reveals.lock().unwrap().remove(&ledger_id);
+                self.reveal_fill.lock().unwrap().retain(|k, _| k.0 != ledger_id);
+                continue;
+            }
             let rank = (self.get_ledger(&ledger_id))
                 .map(|l| super::heal::member_rank(&l.state, &self.node_id).unwrap_or(l.state.quorum_members.len()))
                 .unwrap_or(0) as u64;
             for r in self.held_reveals_of(&ledger_id) {
-                if r.member_pubkey.eq_ignore_ascii_case(&me) {
-                    continue;
-                }
+                // Our own at once: what is sent once is sent again only to a relay that never
+                // confirmed it, and this one may have confirmed it and lost it.
+                let own = r.member_pubkey.eq_ignore_ascii_case(&me);
                 let Some(armer) = hex::decode(&r.member_pubkey).ok().and_then(|b| {
                     let x = if b.len() == 33 { &b[1..] } else { &b[..] };
                     nostr_sdk::PublicKey::from_slice(x).ok()
@@ -2379,18 +2376,18 @@ impl super::Node {
                 };
                 let authors = [armer, self.nostr.messaging_pubkey()];
                 for url in self.nostr.history_relay_urls().await {
-                    let key = (me.clone(), ledger_id.clone(), r.preimage_hex.to_lowercase(), url.clone());
+                    let key = (ledger_id.clone(), r.preimage_hex.to_lowercase(), url.clone());
                     match self.nostr.relay_gives_reveal(&url, &ledger_id, &authors, &r.preimage_hex).await {
                         Some(true) => {
-                            reveal_fill().lock().unwrap().remove(&key);
+                            self.reveal_fill.lock().unwrap().remove(&key);
                             continue;
                         }
                         None => continue, // no answer is no absence
                         Some(false) => {}
                     }
                     let due = {
-                        let mut fill = reveal_fill().lock().unwrap();
-                        let state = fill.entry(key.clone()).or_insert((now, now + wait + rank * step, super::heal::AGAIN.0));
+                        let mut fill = self.reveal_fill.lock().unwrap();
+                        let state = fill.entry(key.clone()).or_insert((now, if own { now } else { now + wait + rank * step }, super::heal::AGAIN.0));
                         now >= state.1
                     };
                     if !due {
@@ -2398,7 +2395,7 @@ impl super::Node {
                     }
                     let target = url.trim_end_matches('/').to_string();
                     let sent = self.nostr.publish_reveal_copy(&r, |u| u.trim_end_matches('/') == target).await;
-                    if let Some(state) = reveal_fill().lock().unwrap().get_mut(&key) {
+                    if let Some(state) = self.reveal_fill.lock().unwrap().get_mut(&key) {
                         state.1 = now + state.2;
                         state.2 = (state.2 * 2).min(super::heal::AGAIN.1);
                     }

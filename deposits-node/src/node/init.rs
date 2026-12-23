@@ -384,6 +384,8 @@ impl Node {
             known_confiscation_txids: Mutex::new(std::collections::HashSet::new()),
             relay_walks: Default::default(),
             seen_lottery_reveals: Mutex::new(HashMap::new()),
+            held_reveals: Mutex::new(HashMap::new()),
+            reveal_fill: Mutex::new(HashMap::new()),
             last_relay_fetch_times: Mutex::new(HashMap::new()),
             auto_dispute_grace_blocks: super::expiry_watch::auto_dispute_grace_blocks().into(),
             last_resync_requests: Mutex::new(HashMap::new()),

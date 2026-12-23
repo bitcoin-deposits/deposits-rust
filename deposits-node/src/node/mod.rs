@@ -799,6 +799,11 @@ pub struct Node {
     /// The request kind is ephemeral: the relay does not keep it to fetch
     /// back later (see `lottery_recovery::revealed_lottery_preimages`).
     seen_lottery_reveals: Mutex<HashMap<String, Vec<Vec<u8>>>>,
+    /// Reveals held with what their armer signed, to pass on: ledger -> reveals (lottery_recovery.rs).
+    held_reveals: Mutex<HashMap<String, Vec<crate::nostr::CustodyLotteryReveal>>>,
+    /// (ledger, preimage, relay url) -> when that relay was first found without the reveal, when
+    /// it is next sent, and the wait after.
+    reveal_fill: Mutex<HashMap<(String, String, String), (u64, u64, u64)>>,
 
     /// Rate-limiter for background relay fetches of stale joined ledgers.
     /// Tracks when each ledger was last fetched from relay (30s cooldown per ledger).
