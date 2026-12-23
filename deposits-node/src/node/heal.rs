@@ -295,6 +295,7 @@ pub(crate) async fn check_acts<R: Relay>(
 ) -> Pass {
     let mut pass = Pass::default();
     known.owed.retain(|seq, _| acts.iter().any(|u| u.sequence_number == *seq));
+    // (owed by sequence; acts that share one, on two forks of their signer, are asked for and sent each)
     if now >= known.acts + ACTS_AGAIN {
         for u in acts {
             if known.owed.contains_key(&u.sequence_number) {
@@ -315,24 +316,29 @@ pub(crate) async fn check_acts<R: Relay>(
     }
     let due: Vec<u64> = (known.owed.iter()).filter(|(_, (_, at))| *at <= now).map(|(s, _)| *s).collect();
     for seq in due {
-        let Some(u) = acts.iter().find(|u| u.sequence_number == seq) else { continue };
-        match relay.read_by_name(u).await {
-            None => {
-                pass.cut = true;
-                return pass;
-            }
-            Some(true) => {
-                known.owed.remove(&seq);
-            }
-            Some(false) => {
-                let times = known.owed.get(&seq).map_or(0, |e| e.0);
-                match relay.publish(u).await {
-                    Ok(()) => pass.sent.push(seq),
-                    Err(why) => pass.refused = Some((pass.refused.map_or(0, |r| r.0) + 1, why)),
+        let mut lacking = false;
+        for u in acts.iter().filter(|u| u.sequence_number == seq) {
+            match relay.read_by_name(u).await {
+                None => {
+                    pass.cut = true;
+                    return pass;
                 }
-                let again = (AGAIN.0 << times.min(16)).min(AGAIN.1);
-                known.owed.insert(seq, (times + 1, now + again));
+                Some(true) => {}
+                Some(false) => {
+                    lacking = true;
+                    match relay.publish(u).await {
+                        Ok(()) => pass.sent.push(seq),
+                        Err(why) => pass.refused = Some((pass.refused.map_or(0, |r| r.0) + 1, why)),
+                    }
+                }
             }
+        }
+        if lacking {
+            let times = known.owed.get(&seq).map_or(0, |e| e.0);
+            let again = (AGAIN.0 << times.min(16)).min(AGAIN.1);
+            known.owed.insert(seq, (times + 1, now + again));
+        } else {
+            known.owed.remove(&seq);
         }
     }
     pass
@@ -508,38 +514,63 @@ impl Relay for OfOurs<'_> {
     }
 }
 
-/// The most dispute acts kept of one signer on one ledger: its entry and its arms, one for each
-/// re-arm round, of the dispute under way. A signer with more (it signed them itself) has its
-/// newest by sequence kept, at its own loss.
-pub const ACTS_PER_SIGNER: usize = 16;
+/// The most `DisputeArmed`s kept of one signer on one ledger: one for each re-arm round of the
+/// dispute under way, its newest by sequence. An arm never displaces an entry.
+pub const ARMS_PER_SIGNER: usize = 16;
+/// The most `DisputeEnter`s kept of one signer on one ledger, its newest by sequence. A signer
+/// lawfully has one on a proof for all the faults under one `QuorumBegin`, and one for an expiry
+/// (DEP-06); four leaves room for a second proof. They are what a judge of dereliction needs, and no
+/// number of arms, its own or copies of them, pushes one out (review 2026-12-23).
+pub const ENTRIES_PER_SIGNER: usize = 4;
 
 /// Other parties' dispute acts we have read, of ledgers we are seated in or operate: by ledger id,
 /// then by signer (x-only, hex), each update's encoding in hex. A deposits-rust node holds no
 /// replica of another member's fork, so without these it had nothing to send when a relay lost a
 /// member's entry and that member was gone (run 2026-12-23: "with its signer gone nobody has it to
 /// send", while a cl-deposits member, which holds the fork, sent its copy). Only what authenticates,
-/// is of the ledger and is signed by a party of it gets in ([`Node::keep_acts`]): at most
-/// [`ACTS_PER_SIGNER`] for each party, so neither a stranger nor a member can grow it.
+/// is of the ledger and is signed by a party of it gets in ([`Node::keep_acts`]), in the form the
+/// ledger seats its signer in, one of each (sequence, chain hash): at most [`ENTRIES_PER_SIGNER`]
+/// entries and [`ARMS_PER_SIGNER`] arms for each party, so neither a stranger nor a member can grow it.
 pub type ActsHeld = BTreeMap<String, BTreeMap<String, Vec<String>>>;
 
-/// `held` with `u` added: the newest [`ACTS_PER_SIGNER`] by sequence, then the lower chain hash.
-/// `false`: nothing changed.
+/// `u` as the ledger seats its signer: with the key in `forms` that has its signer's x-coordinate,
+/// if it then authenticates. A copy of an act under the other parity byte is another encoding with
+/// the same sequence and chain hash, and authenticates too: kept beside the act it pushed the
+/// signer's entry out, and sent in its place it is an act no judge that compares 33 bytes counts
+/// (review 2026-12-23). `None`: no party's, or not authentic in its seated form.
+/// To be reconciled with `acceptance::same_party` / `restored_at_the_door` (branch judge-undecodable)
+/// when the lines meet.
+pub(crate) fn in_seated_form(u: &SignedLedgerUpdate, forms: &[bitcoin::secp256k1::PublicKey]) -> Option<SignedLedgerUpdate> {
+    let x = u.operator_id.x_only_public_key().0;
+    let form = forms.iter().find(|k| k.x_only_public_key().0 == x)?;
+    let mut seated = u.clone();
+    seated.operator_id = *form;
+    (seated.chain_hash() == u.chain_hash() && seated.verify_authentic().is_ok()).then_some(seated)
+}
+
+/// `held` with `u` (authentic, in its seated form) added: one of each (sequence, chain hash); the
+/// newest [`ENTRIES_PER_SIGNER`] entries by sequence and the newest [`ARMS_PER_SIGNER`] other acts,
+/// the lower chain hash first among equals. `false`: nothing changed.
 pub(crate) fn act_kept(held: &mut Vec<String>, u: &SignedLedgerUpdate) -> bool {
     use deposits_core::tlv::TlvEncode;
-    let enc = hex::encode(u.tlv_encode());
-    if held.contains(&enc) {
-        return false;
-    }
     // (what is held was authentic when it was taken; what is sent is checked again: `acts_kept`)
     let decode = |e: &String| <SignedLedgerUpdate as deposits_core::tlv::TlvDecode>::tlv_decode(&hex::decode(e).ok()?).ok();
-    let mut all: Vec<(SignedLedgerUpdate, String)> = held.iter().filter_map(|e| Some((decode(e)?, e.clone()))).collect();
-    all.push((u.clone(), enc.clone()));
-    all.sort_by(|a, b| (b.0.sequence_number, a.0.chain_hash()).cmp(&(a.0.sequence_number, b.0.chain_hash())));
-    all.truncate(ACTS_PER_SIGNER);
-    let now: Vec<String> = all.into_iter().map(|(_, e)| e).collect();
-    let changed = now.contains(&enc);
-    *held = now;
-    changed
+    let mut all: Vec<SignedLedgerUpdate> = held.iter().filter_map(decode).collect();
+    if all.iter().any(|h| h.sequence_number == u.sequence_number && h.chain_hash() == u.chain_hash()) {
+        return false;
+    }
+    all.push(u.clone());
+    all.sort_by(|a, b| (b.sequence_number, a.chain_hash()).cmp(&(a.sequence_number, b.chain_hash())));
+    let entry = |u: &SignedLedgerUpdate| u.message.get(2) == Some(&54);
+    let (mut entries, mut arms) = (0, 0);
+    all.retain(|h| {
+        let n = if entry(h) { &mut entries } else { &mut arms };
+        *n += 1;
+        *n <= if entry(h) { ENTRIES_PER_SIGNER } else { ARMS_PER_SIGNER }
+    });
+    let kept = all.iter().any(|h| h.sequence_number == u.sequence_number && h.chain_hash() == u.chain_hash());
+    *held = all.iter().map(|h| hex::encode(h.tlv_encode())).collect();
+    kept
 }
 
 impl Node {
@@ -556,28 +587,38 @@ impl Node {
         if !read.iter().any(|u| acts(&u)) {
             return;
         }
-        let (mut parties, custody_start) = {
+        // The parties' keys as the ledger seats them: now, next, its operator; then as its
+        // QuorumBegins name them.
+        let (mut forms, custody_start) = {
             let ledgers = self.handler.ledgers.lock().unwrap();
             let Some(l) = ledgers.get(base) else { return };
             let l = l.read().unwrap();
             if l.operator_key() != self.node_id && member_rank(&l.state, &self.node_id).is_none() {
                 return;
             }
-            (seated_parties(&l.state), l.state.custody_start())
+            let seated = l.state.quorum_members.iter().chain(&l.state.next_quorum_members);
+            let forms: Vec<PublicKey> = seated.map(|m| m.pubkey).chain([l.state.operator_key]).collect();
+            (forms, l.state.custody_start())
         };
-        parties.extend(self.parties_held(base));
+        for qb in self.handler.quorum_begins_held(base) {
+            use deposits_core::TlvDecode;
+            forms.push(qb.operator_id);
+            if let Ok(LedgerOperation::QuorumBegin { quorum_members, .. }) = LedgerOperation::tlv_decode(&qb.message) {
+                forms.extend(quorum_members.iter().map(|m| m.pubkey));
+            }
+        }
         let file = self.handler.data_dir.join("dispute_acts.json");
         let mut held = self.handler.acts_held.lock().unwrap();
         let held = held.get_or_insert_with(|| (std::fs::read(&file).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default());
         let mut changed = false;
         for u in read.iter().filter(acts) {
-            let signer = u.operator_id.x_only_public_key().0.serialize();
-            let ours = parties.contains(&signer) && crate::nostr::update_is_of(u, base);
-            if !ours || (custody_start != 0 && u.sequence_number <= custody_start) || u.verify_authentic().is_err() {
+            if !crate::nostr::update_is_of(u, base) || (custody_start != 0 && u.sequence_number <= custody_start) {
                 continue;
             }
+            let Some(u) = in_seated_form(u, &forms) else { continue };
+            let signer = u.operator_id.x_only_public_key().0.serialize();
             let of_signer = held.entry(base.to_string()).or_default().entry(hex::encode(signer)).or_default();
-            changed |= act_kept(of_signer, u);
+            changed |= act_kept(of_signer, &u);
         }
         if changed {
             let kept = serde_json::to_vec(&*held).map_err(std::io::Error::from);
@@ -616,8 +657,8 @@ impl Node {
                 let decode = |e: &String| SignedLedgerUpdate::decode_authentic(&hex::decode(e).ok()?).ok();
                 let mut acts: Vec<SignedLedgerUpdate> = encs.iter().filter_map(decode).collect();
                 acts.retain(|u| start == 0 || u.sequence_number > start);
+                // (two acts of one signer at one sequence, on two forks, are both its signatures: both go)
                 acts.sort_by_key(|u| (u.sequence_number, u.chain_hash()));
-                acts.dedup_by_key(|u| u.sequence_number);
                 if !acts.is_empty() {
                     out.push((format!("{id}:acts:{}", &signer[..16.min(signer.len())]), wait, seated.clone(), acts));
                 }
@@ -863,6 +904,9 @@ mod gap_tests {
         heaped: RefCell<HashSet<u64>>,
         /// Its reads by name do not finish.
         by_name_cut: Cell<bool>,
+        /// A read by name gives only what was published to it since, by chain hash.
+        lost_by_name: Cell<bool>,
+        published: RefCell<Vec<[u8; 32]>>,
     }
 
     impl Fake {
@@ -902,12 +946,16 @@ mod gap_tests {
             }
             if !self.loses.get() {
                 self.events.borrow_mut().push((u.sequence_number, encoding(u), true));
+                self.published.borrow_mut().push(u.chain_hash());
             }
             Ok(())
         }
         async fn read_by_name(&self, u: &SignedLedgerUpdate) -> Option<bool> {
             if self.by_name_cut.get() {
                 return None;
+            }
+            if self.lost_by_name.get() {
+                return Some(self.published.borrow().contains(&u.chain_hash()));
             }
             let ours = self.events.borrow().iter().any(|e| e.0 == u.sequence_number && e.2);
             Some(ours || !self.heaped.borrow().contains(&u.sequence_number))
@@ -1023,24 +1071,105 @@ mod gap_tests {
         assert!(pass.cut && pass.sent.is_empty() && known.owed.is_empty() && known.acts == 0);
     }
 
-    /// What is kept of one signer is its newest [`ACTS_PER_SIGNER`], however many it signs.
+    fn dec(e: &String) -> SignedLedgerUpdate {
+        <SignedLedgerUpdate as deposits_core::tlv::TlvDecode>::tlv_decode(&hex::decode(e).unwrap()).unwrap()
+    }
+    fn flip(u: &SignedLedgerUpdate) -> SignedLedgerUpdate {
+        let mut f = u.clone();
+        let mut b = f.operator_id.serialize();
+        b[0] ^= 1;
+        f.operator_id = bitcoin::secp256k1::PublicKey::from_slice(&b).unwrap();
+        f
+    }
+    /// A chain of the fake signer's whose first update is an entry (54) and the rest arms (57).
+    fn dispute(n: u64) -> Vec<SignedLedgerUpdate> {
+        let mut us = chain(n, 0);
+        for (i, u) in us.iter_mut().enumerate() {
+            u.message[2] = if i == 0 { 54 } else { 57 };
+            u.content_hash = u.compute_hash();
+        }
+        us
+    }
+
+    /// The entry is kept whatever comes after it: forty arm rounds, and copies of them.
     #[test]
-    fn of_one_signer_sixteen_acts_are_kept_and_no_more() {
-        let us = chain(40, 0);
+    fn no_number_of_arms_pushes_an_entry_out() {
+        let us = dispute(41);
         let mut held = Vec::new();
-        for u in &us[..30] {
+        for u in &us {
             assert!(act_kept(&mut held, u));
         }
-        assert_eq!(held.len(), ACTS_PER_SIGNER);
-        assert!(!act_kept(&mut held, &us[29]), "one already kept");
-        assert!(!act_kept(&mut held, &us[3]), "older than the sixteen kept: not taken");
-        assert!(act_kept(&mut held, &us[35]));
-        let seqs: Vec<u64> = (held.iter())
-            .map(|e| <SignedLedgerUpdate as deposits_core::tlv::TlvDecode>::tlv_decode(&hex::decode(e).unwrap()).unwrap().sequence_number)
-            .collect();
-        assert_eq!(seqs.len(), ACTS_PER_SIGNER);
-        assert_eq!((seqs.iter().max(), seqs.iter().min()), (Some(&35), Some(&15)), "{seqs:?}");
-        assert!(!act_kept(&mut held, &us[14]) && held.len() == ACTS_PER_SIGNER);
+        let kept: Vec<SignedLedgerUpdate> = held.iter().map(dec).collect();
+        assert!(kept.iter().any(|u| u.sequence_number == 0), "the entry went out after {} arms", us.len() - 1);
+        assert_eq!(kept.len(), 1 + ARMS_PER_SIGNER);
+        assert_eq!(kept.iter().filter(|u| u.sequence_number > 0).map(|u| u.sequence_number).min(), Some(25), "the newest arms");
+        assert!(!act_kept(&mut held, &us[3]), "an arm older than those kept: not taken");
+        assert!(!act_kept(&mut held, &us[40]), "one already kept");
+    }
+
+    /// The reviewer's break (2026-12-23): a copy of an act under the other parity byte is another
+    /// encoding with the same sequence and chain hash. Keyed by encoding, eight such copies of a
+    /// signer's arms pushed its entry out, and read first they were what was sent. An act is kept in
+    /// the form the ledger seats its signer in, once.
+    #[test]
+    fn a_copy_under_the_other_parity_byte_is_the_act_it_copies() {
+        let us = dispute(9);
+        let forms = [us[0].operator_id];
+        let seated = |u: &SignedLedgerUpdate| {
+            // (the fake chain is not signed: the form is restored as `in_seated_form` restores it)
+            let mut s = u.clone();
+            s.operator_id = forms[0];
+            assert_eq!(s.chain_hash(), u.chain_hash(), "the parity byte is not under the chain hash");
+            s
+        };
+        let mut held = Vec::new();
+        for u in &us {
+            assert!(act_kept(&mut held, &seated(u)));
+        }
+        let took = us[1..].iter().filter(|u| act_kept(&mut held, &seated(&flip(u)))).count();
+        assert_eq!((took, held.len()), (0, 9), "flipped copies of the arms were kept as acts of their own");
+        assert!(held.iter().any(|e| dec(e).sequence_number == 0), "the entry went out");
+        // the flipped copies read first: what is kept, and so sent, is the seated form
+        let mut held = Vec::new();
+        for u in &us {
+            assert!(act_kept(&mut held, &seated(&flip(u))));
+        }
+        for u in &us {
+            assert!(!act_kept(&mut held, &seated(u)));
+        }
+        assert!(held.iter().all(|e| dec(e).operator_id == forms[0]), "a flipped copy is kept, and would be sent");
+        // a key that is no party's has no seated form
+        let stranger = bitcoin::secp256k1::SecretKey::from_slice(&[9; 32]).unwrap().public_key(&bitcoin::secp256k1::Secp256k1::new());
+        assert!(in_seated_form(&us[0], &[stranger]).is_none());
+    }
+
+    /// Two acts of one signer at one sequence (two forks) are both its signatures: both are kept,
+    /// both asked for, and both sent when the relay lost them.
+    #[tokio::test]
+    async fn two_acts_at_one_sequence_are_both_kept_and_sent() {
+        let (a, b) = (dispute(3), {
+            let mut b = chain(3, 9);
+            b.iter_mut().for_each(|u| {
+                u.message[2] = 57;
+                u.content_hash = u.compute_hash();
+            });
+            b
+        });
+        assert_ne!(a[2].chain_hash(), b[2].chain_hash());
+        let mut held = Vec::new();
+        assert!(act_kept(&mut held, &a[2]) && act_kept(&mut held, &b[2]));
+        assert_eq!(held.len(), 2);
+        let acts = vec![a[2].clone(), b[2].clone()];
+        let f = Fake::with(&[]);
+        f.lost_by_name.set(true);
+        let mut known = Checked::default();
+        let mut sent = 0;
+        for now in (DAY..DAY + 2 * 3600).step_by(300) {
+            sent += check_acts(&f, &acts, now, 0, &mut known).await.sent.len();
+        }
+        assert_eq!(f.published.borrow().len(), 2, "both acts at sequence 2 go out: {sent} sent");
+        assert!(f.published.borrow().contains(&a[2].chain_hash()) && f.published.borrow().contains(&b[2].chain_hash()));
+        assert!(known.owed.is_empty(), "and both are read again");
     }
 
     async fn pass(f: &Fake, us: &[SignedLedgerUpdate], now: u64, known: &mut Checked) -> Pass {

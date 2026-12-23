@@ -3089,7 +3089,24 @@ async fn a_forks_dispute_acts_a_relay_lost_are_sent_again_by_the_signer_or_a_mem
     let before = kept();
     s.ms[1].node.keep_acts(&s.id, &[strangers, entry.clone()]);
     assert_eq!(kept(), before, "a key that is no party's, and an act already kept, add nothing");
+    // the entry's copy under the other parity byte authenticates, with the entry's chain hash: it
+    // is the entry, kept once and in its seated form (review 2026-12-23)
+    let mut flipped = entry.clone();
+    let mut key = flipped.operator_id.serialize();
+    key[0] ^= 1;
+    flipped.operator_id = PublicKey::from_slice(&key).unwrap();
+    assert!(flipped.verify_authentic().is_ok() && flipped.chain_hash() == entry.chain_hash() && flipped != entry);
+    s.ms[1].node.keep_acts(&s.id, &[flipped.clone()]);
+    assert_eq!(kept(), before, "the flipped copy of an act kept was kept as another");
+    let restored = super::heal::in_seated_form(&flipped, &[s.ms[0].kp.public_key()]).expect("restored");
+    assert!(restored == entry, "restored, it is the entry as its signer is seated");
     let held = s.ms[1].node.handler.acts_held.lock().unwrap().clone().unwrap();
+    {
+        use deposits_core::TlvDecode;
+        let of_signer = &held[&s.id][&hex::encode(signer)];
+        let forms = of_signer.iter().map(|e| SignedLedgerUpdate::tlv_decode(&hex::decode(e).unwrap()).unwrap().operator_id);
+        assert!(forms.into_iter().all(|k| k == s.ms[0].kp.public_key()), "kept in another form than the seated one");
+    }
     assert_eq!(held.keys().collect::<Vec<_>>(), [&s.id]);
     assert!(held[&s.id].keys().all(|k| parties.iter().any(|p| hex::encode(p) == *k)), "only parties of the ledger");
 }
