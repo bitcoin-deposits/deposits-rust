@@ -531,9 +531,7 @@ pub async fn read_whole(
         asked = true;
         let url = relay.url().to_string();
         // A relay gives at least RELAY_GIVES_AT_LEAST at once; beyond that nothing is assumed, nor
-        // the same to every filter or every time: what it gave this filter in this read is all
-        // that is known of its cap.
-        let mut gave = 0usize;
+        // the same to every filter or every time, and nothing it gave before decides "whole".
         if too_small().lock().unwrap().contains(&url) {
             out.finished = false;
         }
@@ -566,8 +564,7 @@ pub async fn read_whole(
             }
             if reqs >= most_reqs {
                 tracing::warn!(
-                    "relay {url} gives too few at once to be read whole ({gave} at most, {reqs} \
-                     requests): cannot tell"
+                    "relay {url}: {reqs} requests did not read it whole: cannot tell"
                 );
                 out.finished = false;
                 break;
@@ -593,7 +590,6 @@ pub async fn read_whole(
                 break;
             };
             let n = got.len();
-            gave = gave.max(n);
             let took = asked_at.elapsed().as_secs_f64();
             // As many as should come in half the time a page has, at the size of these.
             let fit = ((n as f64 * PAGE_TIME.as_secs_f64() / 2.0 / took.max(0.001)) as usize).max(1);
@@ -621,11 +617,11 @@ pub async fn read_whole(
                 take!(older);
                 break;
             } else if n < limit {
-                // Fewer than asked: all there is, or cut at a cap above RELAY_GIVES_AT_LEAST. Its
-                // oldest second, asked for alone: fewer than RELAY_GIVES_AT_LEAST, or than this
-                // relay gave this filter in one answer of this read, is all of that second; else it
-                // may hold more than we see (cl-deposits: a one-second page of *least-cap* or more
-                // is :crowded). Then what is older is read on, to an empty page.
+                // Fewer than asked: all there is, or cut at a cap of RELAY_GIVES_AT_LEAST or more.
+                // Its oldest second, asked for alone: fewer than RELAY_GIVES_AT_LEAST, and no fewer
+                // than we hold of it, is all of that second; else it may hold more than we see
+                // (cl-deposits: a one-second page of *least-cap* or more is :crowded). Then what is
+                // older is read on, to an empty page.
                 if confirmed.insert(oldest) {
                     reqs += 1;
                     let one = base.clone().limit(limit).since(oldest).until(oldest);
@@ -637,11 +633,14 @@ pub async fn read_whole(
                         .filter(|e| e.created_at == oldest && here.contains(&e.id))
                         .count();
                     take!(second);
+                    // Crowded, as cl's *least-cap*: that second alone came as full as a relay must
+                    // give, or with fewer than we already hold of it. Nothing remembered from
+                    // earlier in the read decides it (a relay may give a one-second ask less than
+                    // a page: 15 events were missed and called whole, the reviewer on d247dd0).
                     if c < in_page && c < RELAY_GIVES_AT_LEAST {
                         seen_too_small(&url, c);
-                        out.finished = false;
                     }
-                    if c >= RELAY_GIVES_AT_LEAST && c >= gave {
+                    if c >= RELAY_GIVES_AT_LEAST || c < in_page {
                         out.finished = false;
                     }
                 }
@@ -4925,9 +4924,12 @@ impl NostrTransport {
         Ok(self.keys.public_key())
     }
 
-    /// Build + sign an event as the operator (signer when wired, else
-    /// `self.keys`). Same path `publish_ledger_advertisement` uses, factored so
-    /// ad retractions are authored by the identical key.
+    /// Build + sign an event as the operator: with the signer when one is wired (the daemon sets
+    /// one at init). Without one, with `self.keys` ONLY while no operator key is set, or the one set
+    /// is `self.keys`'s (a wallet, a tool, a test transport: its own key is the operator's);
+    /// an operator set to another key and no signer is an error, never an event under the wrong
+    /// key (finding 110). Same path `publish_ledger_advertisement` uses, factored so ad retractions
+    /// are authored by the identical key. Test: `sign_as_operator_tests`.
     async fn sign_as_operator(&self, builder: EventBuilder) -> Result<Event, Error> {
         #[cfg(feature = "signer")]
         {
@@ -7573,6 +7575,28 @@ mod batch_tag_tests {
             LedgerOperation::Batch(vec![credit(1), LedgerOperation::LedgerClose, credit(2)]);
         assert_eq!(credited_payment_hashes(&batch), vec![[1; 32], [2; 32]]);
         assert!(credited_payment_hashes(&LedgerOperation::LedgerClose).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod sign_as_operator_tests {
+    use super::*;
+
+    /// No signer: our own key while no operator is set, or the one set is ours; an error when the
+    /// operator is another key.
+    #[tokio::test]
+    async fn without_a_signer_only_our_own_key_signs_as_the_operator() {
+        let secp = bitcoin::secp256k1::Secp256k1::new();
+        let ours = bitcoin::secp256k1::SecretKey::from_slice(&[7; 32]).unwrap();
+        let other = bitcoin::secp256k1::SecretKey::from_slice(&[8; 32]).unwrap();
+        let t = NostrTransport::new(ours, Vec::new()).await.unwrap();
+        let note = || EventBuilder::text_note("x");
+        let e = t.sign_as_operator(note()).await.unwrap();
+        assert_eq!(e.pubkey, t.keys.public_key(), "no operator set: our own key");
+        t.set_operator_pubkey(bitcoin::secp256k1::PublicKey::from_secret_key(&secp, &ours));
+        assert_eq!(t.sign_as_operator(note()).await.unwrap().pubkey, t.keys.public_key());
+        t.set_operator_pubkey(bitcoin::secp256k1::PublicKey::from_secret_key(&secp, &other));
+        assert!(t.sign_as_operator(note()).await.is_err(), "another operator, no signer");
     }
 }
 

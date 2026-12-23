@@ -630,26 +630,108 @@ async fn fewer_than_a_relay_must_give_is_all_there_is() {
     }
 }
 
+// The caps of the relay of the case being read (relay_gives_at_least_vector reads its cases one
+// after another): per answer, to one second alone, and after the first two answers.
+static V_CAP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static V_ALONE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static V_AFTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static V_ANSWERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// vectors/relay_gives_at_least.json (cl-deposits: the missed gate of the same name): what a
 /// reader may call whole from a relay that gives `cap` at once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn relay_gives_at_least_vector() {
+    use std::sync::atomic::Ordering::SeqCst;
     let v: serde_json::Value =
         serde_json::from_str(include_str!("../../tests/vectors/relay_gives_at_least.json")).unwrap();
     assert_eq!(v["least_cap"].as_u64(), Some(crate::nostr::RELAY_GIVES_AT_LEAST as u64));
     let now = nostr_sdk::Timestamp::now().as_u64();
     let keys = Keys::generate();
     for (i, c) in v["cases"].as_array().unwrap().iter().enumerate() {
-        let n = |k: &str| c[k].as_u64().unwrap();
+        let n = |k: &str| c[k].as_u64().unwrap_or(0);
         let tag = format!("v{i}");
-        let mut held: Vec<Event> = (0..n("in_one_second")).map(|j| tagged(&tag, &keys, now - 100, j)).collect();
+        let mut held: Vec<Event> = (0..n("newer")).map(|j| tagged(&tag, &keys, now - 10 - j, 2000 + j)).collect();
+        held.extend((0..n("in_one_second")).map(|j| tagged(&tag, &keys, now - 100, j)));
         held.extend((0..n("older")).map(|j| tagged(&tag, &keys, now - 200 - j, 1000 + j)));
+        let all = held.len() as u64;
         let url = super::test_net::spawn_small_relay(held, u64::MAX, n("cap") as usize).await;
         let t = reader(&url).await;
+        V_CAP.store(n("cap") as usize, SeqCst);
+        V_ALONE.store(c["cap_alone"].as_u64().map_or(usize::MAX, |x| x as usize), SeqCst);
+        V_AFTER.store(c["cap_after_two"].as_u64().map_or(usize::MAX, |x| x as usize), SeqCst);
+        V_ANSWERS.store(0, SeqCst);
+        super::test_net::cap_by(&url, |f| {
+            let k = V_CAP.load(SeqCst);
+            let alone = serde_json::to_string(f).unwrap().contains("since");
+            let k = if alone { k.min(V_ALONE.load(SeqCst)) } else { k };
+            Some(if V_ANSWERS.fetch_add(1, SeqCst) >= 2 { k.min(V_AFTER.load(SeqCst)) } else { k })
+        });
         let r = crate::nostr::read_whole(t.fetch_client(), &of_tag(&tag), 5_000, 64 << 20).await.unwrap();
         assert_eq!(r.finished, c["whole"].as_bool().unwrap(), "{}", c["name"]);
         if r.finished {
-            assert_eq!(r.events.len() as u64, n("in_one_second") + n("older"), "{}", c["name"]);
+            assert_eq!(r.events.len() as u64, all, "{}", c["name"]);
         }
     }
+}
+
+/// Within RELAY_GIVES_AT_LEAST: no finished read misses anything, at caps 20 to 25 over a crowded
+/// second of 19 to 30 between newer and older singles, and over two adjacent crowded seconds
+/// (the reviewer's sweep on d247dd0).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_read_within_the_least_cap_is_called_whole_short() {
+    let now = nostr_sdk::Timestamp::now().as_u64();
+    let keys = Keys::generate();
+    for cap in 20usize..=25 {
+        for crowd in [19u64, 20, 21, 22, 25, 30] {
+            let tag = format!("b{cap}x{crowd}");
+            let mut held: Vec<Event> = (0..3).map(|i| tagged(&tag, &keys, now - 10 - i, i)).collect();
+            held.extend((0..crowd).map(|i| tagged(&tag, &keys, now - 50, 100 + i)));
+            held.extend((0..5).map(|i| tagged(&tag, &keys, now - 100 - i, 1000 + i)));
+            let all = held.len();
+            let url = super::test_net::spawn_small_relay(held, u64::MAX, cap).await;
+            let t = reader(&url).await;
+            let r = crate::nostr::read_whole(t.fetch_client(), &of_tag(&tag), 5_000, 64 << 20).await.unwrap();
+            assert!(!r.finished || r.events.len() == all, "cap {cap} crowd {crowd}: {}/{all}", r.events.len());
+        }
+    }
+    let mut held: Vec<Event> = (0..30).map(|i| tagged("adj", &keys, now - 50, i)).collect();
+    held.extend((0..30).map(|i| tagged("adj", &keys, now - 51, 100 + i)));
+    held.push(tagged("adj", &keys, now - 200, 999));
+    let url = super::test_net::spawn_small_relay(held, u64::MAX, 22).await;
+    let t = reader(&url).await;
+    let r = crate::nostr::read_whole(t.fetch_client(), &of_tag("adj"), 5_000, 64 << 20).await.unwrap();
+    assert!(!r.finished || r.events.len() == 61);
+}
+
+static MID_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// A relay within the MUST whose answer to one second alone is smaller than an earlier page (25
+/// for a page, 20 with `since`), or whose cap drops mid-read (25, then 20): the crowded second is
+/// not whole. On d247dd0 both read 31 of 46 and called it whole (the reviewer's RUN).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_smaller_answer_to_one_second_alone_is_crowded() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let now = nostr_sdk::Timestamp::now().as_u64();
+    let keys = Keys::generate();
+    let layout = |tag: &str| {
+        let mut held: Vec<Event> = (0..5).map(|i| tagged(tag, &keys, now - 10 - i, i)).collect();
+        held.extend((0..40).map(|i| tagged(tag, &keys, now - 50, 100 + i)));
+        let target = tagged(tag, &keys, now - 200, 999);
+        held.push(target.clone());
+        (held, target)
+    };
+    let (held, target) = layout("pf");
+    let url = super::test_net::spawn_small_relay(held, u64::MAX, 25).await;
+    super::test_net::cap_by(&url, |f| Some(if serde_json::to_string(f).unwrap().contains("since") { 20 } else { 25 }));
+    let t = reader(&url).await;
+    let r = crate::nostr::read_whole(t.fetch_client(), &of_tag("pf"), 5_000, 64 << 20).await.unwrap();
+    assert!(!r.finished, "25 a page, 20 alone: {}/46", r.events.len());
+    assert!(r.events.iter().any(|e| e.id == target.id));
+    let (held, _) = layout("mid");
+    let url = super::test_net::spawn_small_relay(held, u64::MAX, 25).await;
+    let t = reader(&url).await;
+    MID_CALLS.store(0, SeqCst);
+    super::test_net::cap_by(&url, |_| Some(if MID_CALLS.fetch_add(1, SeqCst) < 2 { 25 } else { 20 }));
+    let r = crate::nostr::read_whole(t.fetch_client(), &of_tag("mid"), 5_000, 64 << 20).await.unwrap();
+    assert!(!r.finished, "25 then 20: {}/46", r.events.len());
 }

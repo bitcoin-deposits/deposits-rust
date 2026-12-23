@@ -60,8 +60,8 @@ const PAGE: usize = 500;
 /// again, after one that did not finish: a page of 500 events of a megabyte each never does, and whoever published them kept a quorum
 /// from confiscating. Small first, since a relay goes on sending a page we gave up on.
 const FIRST_PAGE: usize = 8;
-/// No relay gives fewer than this of what it has.
-const LEAST_CAP: usize = 100;
+/// A relay a node reads gives at least this many at once (DEP-04; decision 72; cl `*least-cap*`).
+const LEAST_CAP: usize = crate::nostr::RELAY_GIVES_AT_LEAST;
 
 /// Walk the stored events matching `base` back from the newest, on every connected relay, handing
 /// each page's new ones to `take` as it arrives.
@@ -107,6 +107,12 @@ pub(crate) async fn walk_relay(
     let (mut page, mut ceiling) = (FIRST_PAGE, PAGE);
     let mut growing = false;
     let mut bytes = 0;
+    // The last page was shorter than asked and than LEAST_CAP: all the relay holds there, if it gives
+    // what it must; a page after it with anything new shows it did not (cl `short`).
+    let mut short: Option<usize> = None;
+    // How many of each second we hold: a one-second answer with fewer than that is a relay giving
+    // less than it has.
+    let mut of_second: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
     let limits = limits.into();
     for _ in 0..limits.pages {
         let asked = page;
@@ -149,9 +155,14 @@ pub(crate) async fn walk_relay(
             if here.insert(e.id) {
                 fresh = true;
                 bytes += e.content.len();
+                *of_second.entry(e.created_at.as_u64()).or_default() += 1;
                 take(e);
             }
         }
+        if short.is_some() && fresh {
+            end = end.max(Walk::Crowded);
+        }
+        short = (fresh && n < asked && n < LEAST_CAP).then_some(n);
         if here.len() > limits.events || bytes > limits.bytes {
             return Walk::More;
         }
@@ -163,8 +174,8 @@ pub(crate) async fn walk_relay(
                 Some(t)
             }
             (false, Some(t)) if one_second && n > 1 && t > 0 => {
-                if n >= LEAST_CAP {
-                    end = Walk::Crowded;
+                if n >= LEAST_CAP || n < of_second.get(&t).copied().unwrap_or(0) {
+                    end = end.max(Walk::Crowded);
                 }
                 Some(t - 1)
             }
