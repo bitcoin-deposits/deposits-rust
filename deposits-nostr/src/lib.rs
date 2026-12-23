@@ -6639,7 +6639,9 @@ impl NostrTransport {
                         "Gift unwrap: the rumor names another sender than its seal".to_string(),
                     ));
                 }
-                let real_sender = seal_pubkey_hex.to_string();
+                // the key written one way: the denylist and the authorisation checks look the
+                // sender up as text
+                let real_sender = seal_pubkey.to_hex();
                 let content = rumor["content"].as_str().unwrap_or("").to_string();
                 tracing::debug!(
                     "Gift-unwrapped request from {}...",
