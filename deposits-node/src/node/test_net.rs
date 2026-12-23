@@ -72,6 +72,8 @@ pub(crate) struct FakeChain {
     pub lies: Mutex<std::collections::HashSet<u32>>,
     /// Whether it gives no block above its tip (after [`Self::shorten`]).
     pub short: std::sync::atomic::AtomicBool,
+    /// Whether it scans no block for spends, as esplora and electrum do not.
+    pub no_scans: std::sync::atomic::AtomicBool,
 }
 
 impl FakeChain {
@@ -266,6 +268,9 @@ impl ChainBackend for FakeChain {
         let h: [u8; 32] = hash.to_byte_array();
         Ok((0..=self.tip()).rev().find(|n| self.hash_now(*n) == h))
     }
+    fn scans_blocks(&self) -> bool {
+        !self.no_scans.load(std::sync::atomic::Ordering::Relaxed)
+    }
     fn reads_blocks(&self) -> bool {
         true
     }
@@ -383,6 +388,9 @@ impl ChainBackend for FakeChain {
         watched: &std::collections::HashSet<OutPoint>,
     ) -> Result<Vec<crate::chain_backend::ScannedSpend>, Error> {
         self.answers()?;
+        if self.no_scans.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(Error::Wallet("this chain backend cannot scan blocks for outpoint spends".into()));
+        }
         let missing = self.missing.load(std::sync::atomic::Ordering::Relaxed);
         if missing != 0 && (from..=to).contains(&missing) {
             return Err(Error::Wallet(format!("block {missing} was not given")));
@@ -815,6 +823,7 @@ impl TestNet {
             blind: Default::default(),
             lies: Default::default(),
             short: Default::default(),
+            no_scans: Default::default(),
         });
         let chain_url = format!(
             "http://127.0.0.1:9/fake{}",

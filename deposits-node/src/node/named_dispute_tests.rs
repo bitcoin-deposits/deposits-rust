@@ -3105,7 +3105,17 @@ async fn theft_the_scan_misses(how: &str) {
     s.net.chain.forget(tx.compute_txid());
     let w = s.net.node(77).await;
     let theft = resigned_as(&s, &tx, |t| t.output.truncate(1));
-    if how == "joined" {
+    if how == "esplora" {
+        // a backend that scans no block: it names each vault's spender
+        s.net.chain.no_scans.store(true, std::sync::atomic::Ordering::Relaxed);
+        w.hold(&s.chain);
+        *w.node.vault_scanned.lock().unwrap() = Some(s.net.chain.tip() - 4);
+        s.net.mine(2, &[&w]);
+        w.node.drive_vault_watch().await;
+        s.net.mine(1, &[&w]);
+        s.net.chain.confirm(theft.clone());
+        s.net.mine(4, &[&w]);
+    } else if how == "joined" {
         s.net.chain.confirm(theft.clone());
         s.net.mine(10, &[&w]);
         *w.node.vault_scanned.lock().unwrap() = Some(s.net.chain.tip() - 3);
@@ -3155,6 +3165,11 @@ async fn a_theft_on_a_chain_shorter_than_the_scan_is_found() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_theft_the_backend_answered_empty_once_is_found() {
     theft_the_scan_misses("lie").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_theft_is_found_by_a_member_whose_backend_scans_no_block() {
+    theft_the_scan_misses("esplora").await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
