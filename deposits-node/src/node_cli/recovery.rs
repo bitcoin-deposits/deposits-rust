@@ -4014,14 +4014,14 @@ pub async fn recovery_lottery_claim(args: &[String]) -> Result<(), Box<dyn std::
 
     // Who is unheard: no answer then, never "did not reveal" (the node's own rule and function).
     {
-        use crate::node::lottery_recovery::{armers_read, armers_unheard, latest_ruleset};
+        use crate::node::lottery_recovery::{armers_read, armers_unheard, latest_ruleset, legacy_reveals};
         let in_hand: Vec<Vec<u8>> =
             reveals_read.reveals.iter().filter_map(|r| hex::decode(&r.preimage_hex).ok()).collect();
         let unheard = armers_unheard(
             &armers_read(&dispute.updates, &reveals_read.by_name),
             &in_hand,
             reveals_read.everyones_whole,
-            !deposits_core::types::ruleset_reveals_by_name(&latest_ruleset(&dispute.updates)),
+            legacy_reveals(&ledger_id, &latest_ruleset(&dispute.updates)),
         );
         if unheard > 0 {
             return Err(format!(

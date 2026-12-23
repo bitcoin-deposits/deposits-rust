@@ -498,6 +498,26 @@ pub fn update_is_of(
     ledger_id.starts_with(&id) || (ledger_id.len() < id.len() && id.starts_with(ledger_id))
 }
 
+/// Most reveals read of one armer by name, for each of the ledger's two tags: its newest (DEP-04;
+/// the same number in cl-deposits, `*reveals-of-one*`; vectors/reveals_read.json). The most on
+/// record of one key on one ledger: 7 (regtest), 2 (signet).
+pub const REVEALS_PER_ARMER: usize = 64;
+/// And about this much of them.
+pub const REVEAL_BYTES_PER_ARMER: usize = 16 * 1024 * 1024;
+
+/// The `most` newest of `items`, and whether there were more. Newest first as a relay gives them
+/// (NIP-01): by date, and of one second the lower id first. What an author publishes past the cap
+/// buries its own.
+pub fn newest_of_author<T>(mut items: Vec<T>, most: usize, key: impl Fn(&T) -> (u64, [u8; 32])) -> (Vec<T>, bool) {
+    items.sort_by(|a, b| {
+        let ((ta, ia), (tb, ib)) = (key(a), key(b));
+        tb.cmp(&ta).then(ia.cmp(&ib))
+    });
+    let more = items.len() > most;
+    items.truncate(most);
+    (items, more)
+}
+
 /// How the read of one author's own reveals ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NameRead {
@@ -4329,13 +4349,17 @@ impl NostrTransport {
             let mut end = NameRead::Finished;
             for f in &filters {
                 let own = f.clone().author(*a);
-                match read_whole(&self.history_client, &own, ANSWERS_PER_MEMBER, ANSWER_BYTES_PER_MEMBER).await {
+                // one more than the cap is asked for, to know whether there are more
+                match read_whole(&self.history_client, &own, REVEALS_PER_ARMER + 1, REVEAL_BYTES_PER_ARMER).await {
                     Ok(got) => {
-                        if !got.finished && end == NameRead::Finished {
+                        let its: Vec<Event> = got.events.into_iter().filter(|e| e.pubkey == *a).collect();
+                        let (newest, more) =
+                            newest_of_author(its, REVEALS_PER_ARMER, |e| (e.created_at.as_u64(), e.id.to_bytes()));
+                        if (more || !got.finished) && end == NameRead::Finished {
                             end = NameRead::Capped;
                         }
-                        has |= got.events.iter().any(|e| e.pubkey == *a && of_ledger(e));
-                        events.extend(got.events.into_iter().filter(|e| seen.insert(e.id)));
+                        has |= newest.iter().any(of_ledger);
+                        events.extend(newest.into_iter().filter(|e| seen.insert(e.id)));
                     }
                     // a cut read is no answer for this author: it is unheard unless its reveal
                     // is in hand or everyone's read reaches the end

@@ -4065,3 +4065,128 @@ async fn a_member_is_seated_on_the_vault_spent_and_a_reader_is_not() {
     other.input[0].previous_output.vout += 1;
     assert!(!s.ms[1].node.seated_on_spent_vault(&s.id, &other));
 }
+
+/// What there is of the third armer's on the relay, in the second a burst fills (`reveals_world`).
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Third {
+    /// Its reveal under a key that is no party's (as deposits-rust published its own).
+    Stray,
+    /// Its reveal under its own key.
+    Own,
+    /// Nothing: it withheld.
+    Nothing,
+    /// Nothing, and the burst is its own, under its own key.
+    OwnHeap,
+}
+
+/// The world of cl-deposits' gate hidden-reveal, run to the claim: three members arm and confiscate,
+/// two reveal; the relay gives 500 at once and holds 1,200 events of the reveal kind under the
+/// ledger's tags in one second, and no node hears a reveal of the third's live. `by_name`: the ledger
+/// is under a ruleset that carries `ruleset_reveals_by_name`. Whether the lottery was claimed with
+/// the burst on the relay, how many preimages the first member holds, and what it says when it has
+/// no answer.
+async fn reveals_world(third: Third, by_name: bool) -> (bool, usize, Option<String>) {
+    use nostr_sdk::{EventBuilder, Keys, Kind, SecretKey, Tag};
+    let s = Spread::new().await;
+    if by_name {
+        super::lottery_recovery::by_name_for_test().lock().unwrap().insert(s.id.clone());
+    }
+    for i in 0..3 {
+        s.dispute(i, s.tip).await;
+    }
+    s.settle().await;
+    let (tx, h) = s.confiscate(0).await;
+    s.mine(3);
+    for m in &s.ms[..2] {
+        m.node.auto_reveal_on_confiscation().await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let c = &s.ms[2];
+    let own = Keys::new(SecretKey::from_slice(&c.kp.secret_bytes()).unwrap());
+    let stranger = Keys::generate();
+    let second = 4_000_000_000u64;
+    let event = |by: &Keys, content: String| {
+        EventBuilder::new(Kind::Custom(crate::nostr::KIND_CUSTODY_LOTTERY_REVEAL), content)
+            .tag(Tag::parse(["d", &s.id[..16]]).unwrap())
+            .tag(Tag::parse(["l", &s.id]).unwrap())
+            .custom_created_at(second.into())
+            .sign_with_keys(by)
+            .unwrap()
+    };
+    let heaper = if third == Third::OwnHeap { &own } else { &stranger };
+    let mut events: Vec<_> = (0..1200).map(|i| event(heaper, format!("{{\"junk\":{i}}}"))).collect();
+    if matches!(third, Third::Stray | Third::Own) {
+        let pre = c.node.own_lottery_preimage(&s.id).expect("it armed");
+        let content = serde_json::json!({
+            "member_pubkey": hex::encode(c.pk().serialize()), "ledger_id": s.id,
+            "preimage_hex": hex::encode(pre), "signature": hex::encode([0u8; 64]), "event_id": "", "timestamp": 0,
+        });
+        let carrier = Keys::generate();
+        events.push(event(if third == Third::Own { &own } else { &carrier }, content.to_string()));
+    }
+    super::test_net::give(&s.net.relay, events);
+    super::test_net::cap(&s.net.relay, 500);
+    // past the reveal deadline
+    let lottery = OutPoint::new(tx.compute_txid(), 0);
+    s.mine(h + deposits_core::tapscript_reserves::LOTTERY_REVEAL_CSV_BLOCKS + 1 - s.net.chain.tip());
+    // (the third acts for itself only where its reveal is under its own key)
+    let driven = if third == Third::Own { 3 } else { 2 };
+    let mut claimed = false;
+    for _ in 0..10 {
+        for m in &s.ms[..driven] {
+            m.node.auto_lottery_claim_or_yield().await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        s.mine(1);
+        if s.net.chain.spender(lottery).is_some() {
+            claimed = true;
+            break;
+        }
+    }
+    let (held, said) = match s.ms[0].node.lottery_context(&s.id).await {
+        Ok(ctx) => (ctx.preimages.iter().flatten().count(), None),
+        Err(e) => (0, Some(e.to_string())),
+    };
+    println!("WORLD {third:?} by-name ruleset {by_name}: claimed behind the burst {claimed}; the first member holds {held} preimages; says {said:?}");
+    (claimed, held, said)
+}
+
+/// A reveal under its armer's own key behind a stranger's second: read by name, claimed, nobody
+/// held, under either ruleset.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reveal_under_its_armers_own_key_behind_a_burst_is_read_and_the_lottery_claimed() {
+    for by_name in [false, true] {
+        let (claimed, _, said) = reveals_world(Third::Own, by_name).await;
+        assert!(claimed && said.is_none(), "by-name ruleset {by_name}: {said:?}");
+    }
+}
+
+/// An armer that withheld, behind a stranger's second: under `ruleset_reveals_by_name` its read by
+/// name ended, it did not reveal, and the revealers claim past the deadline; under the exception
+/// nobody can tell, and the claim is held for as long as the relay keeps the burst.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_withheld_reveal_behind_a_burst_holds_nobody_once_reveals_are_by_name() {
+    let (claimed, _, said) = reveals_world(Third::Nothing, true).await;
+    assert!(claimed, "by name: {said:?}");
+    let (claimed, _, said) = reveals_world(Third::Nothing, false).await;
+    assert!(!claimed && said.is_some_and(|e| e.contains("not all read")), "the exception: held");
+}
+
+/// An armer's own heap under its own key: it did not reveal, at its own loss.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_armers_own_heap_under_its_own_key_holds_nobody() {
+    let (claimed, _, said) = reveals_world(Third::OwnHeap, true).await;
+    assert!(claimed, "{said:?}");
+}
+
+/// A reveal under a key that is no party's, hidden in a stranger's second: under the exception its
+/// armer is unheard and the claim held; under `ruleset_reveals_by_name` it is not read for and the
+/// revealers claim.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reveal_under_no_partys_key_behind_a_burst_is_unheard_only_by_the_exception() {
+    let (claimed, _, said) = reveals_world(Third::Stray, false).await;
+    assert!(!claimed && said.is_some_and(|e| e.contains("not all read")), "the exception: held");
+    let (claimed, _, said) = reveals_world(Third::Stray, true).await;
+    assert!(claimed, "by name: {said:?}");
+}
+

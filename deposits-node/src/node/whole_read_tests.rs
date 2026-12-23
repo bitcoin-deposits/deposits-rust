@@ -905,3 +905,47 @@ async fn each_armers_read_by_name_says_how_it_ended() {
     assert_eq!(exception, 3, "while reveals under other keys are read, every armer with none in hand is");
 }
 
+/// The cap per author, each side of it, through a relay: a reveal under 63 later events of its
+/// author's own is read by name and the read finishes; under 64 it is not read and the author is
+/// capped: its own loss. The same number in cl-deposits (gate hidden-reveal; reveals_read.json).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_armers_reveal_is_read_among_its_newest_64_and_not_below() {
+    use crate::nostr::NameRead;
+    let mut net = TestNet::new(100).await;
+    let id = hex::encode([0x5fu8; 32]);
+    let armer = net.node(12).await;
+    let keys = Keys::new(nostr_sdk::SecretKey::from_slice(&armer.kp.secret_bytes()).unwrap());
+    let preimage = [3u8; 20];
+    for (later, want_read, want_end) in [(63u64, true, NameRead::Finished), (64, false, NameRead::Capped)] {
+        // a stranger's second beside the reveal; the armer's own are later
+        let mut events = one_second_of_junk(&id);
+        let reveal = {
+            let e = reveal_under_own_key(&armer, &id, &preimage, &["d", "l"]);
+            EventBuilder::new(e.kind, e.content.clone())
+                .tags(e.tags.clone())
+                .custom_created_at(4_000_000_000u64.into())
+                .sign_with_keys(&keys)
+                .unwrap()
+        };
+        events.push(reveal);
+        events.extend((0..later).map(|i| {
+            EventBuilder::new(Kind::Custom(crate::nostr::KIND_CUSTODY_LOTTERY_REVEAL), format!("{{\"own\":{i}}}"))
+                .tag(Tag::parse(["d", &id[..16]]).unwrap())
+                .tag(Tag::parse(["l", &id]).unwrap())
+                .custom_created_at((4_000_000_001u64 + i).into())
+                .sign_with_keys(&keys)
+                .unwrap()
+        }));
+        // the relay answers only what is asked by author: what is in hand here came by name
+        let (relay, _) =
+            super::test_net::spawn_relay_that(events, |_, filters| filters.iter().all(|f| f.authors.is_some())).await;
+        net.relay = relay;
+        super::test_net::cap(&net.relay, 500);
+        let reader = net.node(11).await;
+        let read = reader.node.nostr.read_custody_lottery_reveals_by_name(&id, &[nostr_key(&armer)]).await;
+        let has = read.reveals.iter().any(|r| r.preimage_hex == hex::encode(preimage));
+        println!("CAP {} events under its key: reveal read {has}, by name {:?}, everyone's whole {}", later + 1, read.by_name[0].1, read.everyones_whole);
+        assert_eq!((has, read.by_name[0].1), (want_read, want_end));
+    }
+}
+

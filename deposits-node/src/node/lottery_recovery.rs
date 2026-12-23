@@ -840,7 +840,7 @@ impl Node {
                 &armers_read(updates, &by_name),
                 &revealed,
                 everyones_whole,
-                !deposits_core::types::ruleset_reveals_by_name(&latest_ruleset(updates)),
+                legacy_reveals(ledger_id, &latest_ruleset(updates)),
             );
             if missing > 0 {
                 tracing::warn!(
@@ -2260,6 +2260,24 @@ pub(crate) fn armers_read(
         .collect()
 }
 
+/// Whether reveals under a key that is not their armer's are still read for `ledger_id`, under
+/// `ruleset`: the exception of DEP-04's "A read that must be whole is by name".
+pub(crate) fn legacy_reveals(ledger_id: &str, ruleset: &str) -> bool {
+    #[cfg(test)]
+    if by_name_for_test().lock().unwrap().contains(ledger_id) {
+        return false;
+    }
+    let _ = ledger_id;
+    !deposits_core::types::ruleset_reveals_by_name(ruleset)
+}
+
+/// Ledgers a test has under a ruleset that carries `ruleset_reveals_by_name` (none does yet).
+#[cfg(test)]
+pub(crate) fn by_name_for_test() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
+    static M: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> = std::sync::OnceLock::new();
+    M.get_or_init(Default::default)
+}
+
 /// The ruleset in force at the top of `updates`' chain.
 pub(crate) fn latest_ruleset(updates: &[deposits_core::SignedLedgerUpdate]) -> String {
     super::armers::ruleset_at(updates, u64::MAX)
@@ -2301,6 +2319,25 @@ mod reveals_read_vector {
             let got = super::armers_unheard(&armers, &hexes("preimages"), whole, legacy);
             println!("REVEALS_READ {}: unheard {got}", c["name"].as_str().unwrap());
             assert_eq!(got as u64, c["unheard"].as_u64().unwrap(), "{}", c["name"]);
+        }
+        // which of one author's events a read by name takes
+        let cap = v["by_name_cap"]["cap"].as_u64().unwrap() as usize;
+        assert_eq!((cap, crate::nostr::REVEALS_PER_ARMER, crate::nostr::REVEAL_BYTES_PER_ARMER), (64, 64, 16 << 20));
+        let cases = v["by_name_cap"]["cases"].as_array().unwrap();
+        assert_eq!(cases.len(), 6);
+        for c in cases {
+            let events: Vec<(u64, [u8; 32])> = (c["events"].as_array().unwrap().iter())
+                .map(|e| (e[0].as_u64().unwrap(), hex::decode(e[1].as_str().unwrap()).unwrap().try_into().unwrap()))
+                .collect();
+            let reveal = events.first().map(|e| e.1);
+            let (newest, more) = crate::nostr::newest_of_author(events, cap, |e| *e);
+            let read: Vec<String> = newest.iter().map(|e| hex::encode(e.1)).collect();
+            let want: Vec<String> = c["read"].as_array().unwrap().iter().map(|h| h.as_str().unwrap().to_string()).collect();
+            let reveal_read = reveal.is_some_and(|r| newest.iter().any(|e| e.1 == r));
+            println!("BY_NAME_CAP {}: read {} capped {more} reveal read {reveal_read}", c["name"].as_str().unwrap(), read.len());
+            assert_eq!(read, want, "{}", c["name"]);
+            assert_eq!(if more { "capped" } else { "finished" }, c["by_name"].as_str().unwrap(), "{}", c["name"]);
+            assert_eq!(if reveal_read { "yes" } else { "no" }, c["reveal_read"].as_str().unwrap(), "{}", c["name"]);
         }
     }
 }
