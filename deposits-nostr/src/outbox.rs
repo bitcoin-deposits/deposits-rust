@@ -38,7 +38,7 @@ pub(crate) fn urgency(event: &Event) -> u8 {
         crate::KIND_LEDGER_UPDATE => {
             let is_act = |t: &nostr_sdk::Tag| {
                 let t = t.as_slice();
-                t.len() > 1 && t[0] == "t" && crate::DISPUTE_ACTS.iter().any(|a| t[1] == a.to_string())
+                t.len() > 1 && t[0] == "t" && crate::labels_with_resent(&crate::DISPUTE_ACTS).iter().any(|a| t[1] == *a)
             };
             if event.tags.iter().any(is_act) { 0 } else { 2 }
         }

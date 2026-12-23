@@ -44,7 +44,7 @@ impl From<u32> for Limits {
 }
 
 /// QuorumBegin, DisputeEnter, DisputeAcquire, DisputeYield, DisputeArmed: what a dispute is read from.
-const DISPUTE_OPS: [&str; 5] = ["12", "54", "55", "56", "57"];
+const DISPUTE_OPS: [u8; 5] = [12, 54, 55, 56, 57];
 /// Read of one party to a dispute at most: events, and bytes of them. One that publishes more arms for
 /// nothing there, and holds nobody up: the largest on record is 1,130 events, 1.1 MB, of one key on one
 /// ledger (regtest, every copy counted).
@@ -264,7 +264,11 @@ impl Node {
         let unseen = |end| matches!(end, Walk::More | Walk::Crowded);
         // A deep ledger is longer than the pages allowed: the dispute's own updates must be whole.
         if unseen(end) {
-            let typed = |f: Filter| f.custom_tag(crate::nostr::TAG_OP_TYPE, DISPUTE_OPS);
+            // what each signed and what was re-sent of others' (DEP-03 §"When builder and voter hold
+            // different arms"): of one key, its own acts by themselves, and what it re-sent apart
+            let own = DISPUTE_OPS.map(|o| o.to_string());
+            let resent = DISPUTE_OPS.map(crate::nostr::resent_label);
+            let typed = |f: Filter| f.custom_tag(crate::nostr::TAG_OP_TYPE, crate::nostr::labels_with_resent(&DISPUTE_OPS));
             end = self
                 .walk_updates(
                     ledger_id,
@@ -281,7 +285,7 @@ impl Node {
                     let one = self
                         .walk_updates(
                             ledger_id,
-                            |f| typed(f).author(k),
+                            |f| f.custom_tag(crate::nostr::TAG_OP_TYPE, own.clone()).author(k),
                             MOST_OF_ONE,
                             &mut all,
                             &mut seen,
@@ -291,6 +295,22 @@ impl Node {
                         flooders.insert(k);
                     } else {
                         end = end.max(one);
+                    }
+                    // What it re-sent, as far as the same limit: past it the reading ends and takes no
+                    // arm away, and an arm counts only with its whole chain, under any key.
+                    let again = self
+                        .walk_updates(
+                            ledger_id,
+                            |f| f.custom_tag(crate::nostr::TAG_OP_TYPE, resent.clone()).author(k),
+                            MOST_OF_ONE,
+                            &mut all,
+                            &mut seen,
+                        )
+                        .await;
+                    if again == Walk::More {
+                        tracing::warn!("dispute {}: more re-sent by {k} than we read", ledger_tag_of(ledger_id));
+                    } else {
+                        end = end.max(again);
                     }
                 }
             }

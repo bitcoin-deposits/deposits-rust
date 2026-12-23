@@ -197,23 +197,32 @@ async fn an_arm_resent_under_another_key_is_its_authors() {
     assert!(!arm_of(&all, &s, 2), "read only from member 1's copies");
 }
 
-/// 2: what a member re-sends counts towards its own read: past MOST_OF_ONE its own arm goes. A member
-/// re-sends each update once ([`Node::publish_named_chains`]): asked again, it sends nothing more.
+/// 2: what a member re-sends is labelled apart (review 2026-12-22): it counts against its re-sends,
+/// never against its own acts. And it re-sends each update once ([`Node::publish_named_chains`]):
+/// asked again, or after a restart, it sends nothing more that the relays hold of it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn what_a_member_resends_counts_against_its_own_read() {
+async fn what_a_member_resends_counts_against_its_resends_alone() {
     let s = armed_and_flooded().await;
     let theirs = own_dispute_updates(&s, 2);
     let arm = theirs.iter().filter(|u| deposits_core::vault_spend::op_is(&u.message, 57)).last().unwrap().clone();
     let named: deposits_core::manifest_scope::NamedArm = (arm.operator_id, arm.sequence_number, None);
     let k1 = author_of(&s, 1);
     let before = held_events(&s, |e| e.pubkey == k1).len();
-    for _ in 0..20 {
+    for i in 0..20 {
+        if i % 5 == 4 {
+            // a restart forgets what it published
+            s.ms[1].node.arms_exchange.lock().unwrap().published.clear();
+        }
         s.ms[1].node.publish_named_chains(&s.id, &theirs, &[named], &[named]).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
     tokio::time::sleep(Duration::from_millis(500)).await;
+    let resent: Vec<nostr_sdk::Event> = held_events(&s, |e| e.pubkey == k1).into_iter().skip(before).collect();
     let sent = held_events(&s, |e| e.pubkey == k1).len() - before;
-    assert!(sent >= 1 && sent <= theirs.len(), "twenty asks, each update once: {sent} of {}", theirs.len());
-    // the same updates, re-sent as often as it takes, dated apart: member 1 is a flooder of its own
+    assert!(sent >= 1 && sent <= theirs.len(), "twenty asks and four restarts, each update once: {sent} of {}", theirs.len());
+    let label = |e: &nostr_sdk::Event| e.tags.iter().find(|t| t.as_slice()[0] == "t").map(|t| t.as_slice()[1].clone());
+    assert!(resent.iter().all(|e| label(e).is_some_and(|t| t.starts_with(crate::nostr::RESENT))), "labelled re-sent");
+    // the same updates, re-sent as often as it takes, dated apart: past the limit of its re-sends
     let one = held_events(&s, |e| e.pubkey == k1).into_iter().last().unwrap();
     let keys = who(&s, Some(1));
     let copies: Vec<nostr_sdk::Event> = (0..2_100u64)
@@ -228,7 +237,7 @@ async fn what_a_member_resends_counts_against_its_own_read() {
     give(&s.net.relay, copies);
     flood(&s, &who(&s, None), 3_300, 60);
     let all = s.ms[0].node.fetch_dispute_whole(&s.id).await.expect("read whole");
-    assert!(!arm_of(&all, &s, 1), "past MOST_OF_ONE events under its key, member 1's arm counts for nothing");
+    assert!(arm_of(&all, &s, 1), "member 1's own arm counts: its re-sends are read apart");
     assert!(arm_of(&all, &s, 2), "the arm it re-sent is still its author's");
 }
 

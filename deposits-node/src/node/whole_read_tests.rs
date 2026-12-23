@@ -254,8 +254,9 @@ async fn a_flood_makes_no_member_lapsed_or_idle() {
     let nostr = &m.node.nostr;
     let acts = nostr.fetch_dispute_acts(&id, &of(key(&member).public_key())).await.unwrap();
     assert!(acts.iter().any(|u| u.operator_id == member.public_key()), "the member acted");
-    // it holds off no verdict on itself
-    nostr.fetch_dispute_acts(&id, &of(idle.public_key())).await.unwrap();
+    // what it heaps on its own key, too large to be read, is no answer on it (review 2026-12-22: a
+    // read cut short is never "it sat the dispute out"); it holds off a verdict on itself, at that cost
+    assert!(nostr.fetch_dispute_acts(&id, &of(idle.public_key())).await.is_err());
     m.node.nostr.fetch_client().disconnect().await.unwrap();
     assert_eq!(m.node.behind_operator(&id, &me.public_key(), 0).await, None);
     assert!(nostr.fetch_dispute_acts(&id, &of(idle.public_key())).await.is_err());
@@ -566,16 +567,16 @@ async fn re_sent_arms_hide_no_senders_own_entry() {
     assert_eq!(own, 1, "the member's own DisputeEnter is read: {own} of its own, {others} re-sent");
 }
 
-/// What a member publishes as its own acts past the newest 64 a judge reads of it, re-sent copies of
-/// another's tagged as its own (an old build's re-send, or a hostile member's), leaves the judge no
-/// answer: never "it sat the dispute out".
+/// What a member publishes as its own acts past what a judge reads of it (DISPUTE_ACTS_OF_ONE), copies
+/// of another's tagged as its own (a hostile member's), leaves the judge no answer: never "it sat the
+/// dispute out". Seventy, beyond the newest 64 a judge used to read, are read to the end.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_members_acts_read_cut_short_are_no_answer() {
     use base64::{engine::general_purpose::STANDARD, Engine};
     use deposits_core::TlvEncode;
     let mut net = TestNet::new(100).await;
     let (me, member, other) = (net.node(10).await.kp, net.node(12).await.kp, net.node(13).await.kp);
-    let (c, theirs) = entered_and_others(&me, &member, &other, 70);
+    let (c, theirs) = entered_and_others(&me, &member, &other, 2_100);
     let id = hex::encode(c.id);
     let as_event = |by: &bitcoin::secp256k1::Keypair, u: &deposits_core::SignedLedgerUpdate, t: &str, at: u64| {
         EventBuilder::new(Kind::Custom(9100), STANDARD.encode(u.tlv_encode()))
@@ -587,10 +588,36 @@ async fn a_members_acts_read_cut_short_are_no_answer() {
             .unwrap()
     };
     let mut held = vec![as_event(&me, &c.updates[1], "1", 1_000), as_event(&member, &c.updates[2], "54", 1_001)];
-    held.extend(theirs.updates[2..].iter().enumerate().map(|(i, u)| as_event(&member, u, "54", 2_000 + i as u64)));
-    net.relay = spawn_slow_relay(held, RATE).await;
+    let copies: Vec<Event> =
+        theirs.updates[2..].iter().enumerate().map(|(i, u)| as_event(&member, u, "54", 2_000 + i as u64)).collect();
+    held.extend(copies[..70].iter().cloned());
+    net.relay = spawn_slow_relay(held, 10 * RATE).await;
     let reader = net.node(11).await;
     let k = Keys::new(member.secret_key().into()).public_key();
     let acts = reader.node.nostr.fetch_dispute_acts(&id, &[k.to_bytes()]).await;
-    assert!(acts.is_err(), "70 newer than its entry under its key: no answer, not {:?} acts", acts.map(|a| a.len()));
+    let acts = acts.expect("seventy are read to the end");
+    assert!(acts.iter().any(|u| u.operator_id == member.public_key()), "and its own entry is among them");
+    super::test_net::give(&net.relay, copies[70..].to_vec());
+    let acts = reader.node.nostr.fetch_dispute_acts(&id, &[k.to_bytes()]).await;
+    assert!(acts.is_err(), "2,100 newer than its entry under its key: no answer, not {:?} acts", acts.map(|a| a.len()));
+}
+
+/// DEP-03 "A re-sent update is labelled": the tags of an update's event, published by its signer and
+/// re-sent under another's key, and what a reader asks for. Shared with cl-deposits and the spec.
+#[test]
+fn resent_update_tags_vector() {
+    use deposits_core::TlvDecode;
+    let text = include_str!("../../tests/vectors/resent_update_tags.json");
+    let tags = |u: &deposits_core::SignedLedgerUpdate, resent: bool| -> Vec<Vec<String>> {
+        crate::nostr::update_event_tags(u, resent).iter().map(|t| t.as_slice().to_vec()).collect()
+    };
+    let v: serde_json::Value = serde_json::from_str(text).unwrap();
+    for c in v["cases"].as_array().unwrap() {
+        let u = deposits_core::SignedLedgerUpdate::tlv_decode(&hex::decode(c["update"].as_str().unwrap()).unwrap()).unwrap();
+        let want = |k: &str| -> Vec<Vec<String>> { serde_json::from_value(c[k].clone()).unwrap() };
+        assert_eq!(tags(&u, false), want("own"));
+        assert_eq!(tags(&u, true), want("resent"));
+    }
+    let reads: Vec<String> = serde_json::from_value(v["reads"]["everyone"].clone()).unwrap();
+    assert_eq!(reads, crate::nostr::labels_with_resent(&[54, 57]));
 }

@@ -224,8 +224,8 @@ pub(crate) struct Exchange {
     again: HashMap<String, Vec<std::time::Instant>>,
     /// Who published more of a dispute than we read.
     pub(crate) flooders: HashMap<String, HashSet<[u8; 32]>>,
-    /// The updates of others we have published.
-    published: HashSet<[u8; 32]>,
+    /// The updates of others we have published (in this process; the relays say what they hold).
+    pub(crate) published: HashSet<[u8; 32]>,
     /// Test only: chain hashes the relays keep from us.
     #[cfg(test)]
     pub(crate) hidden: HashSet<[u8; 32]>,
@@ -493,7 +493,9 @@ impl Node {
     }
 
     /// Publish, once, the chains of `manifest`'s arms that a judge may not find under their
-    /// author's key: those that came attached or are `sent` to a voter, and a flooder's.
+    /// author's key: those that came attached or are `sent` to a voter, and a flooder's. Once is
+    /// what the relays hold of ours: an update each of them holds under our key is not sent again,
+    /// so neither a restart nor a voter that asks again and again makes more of them.
     pub(crate) async fn publish_named_chains(
         &self,
         ledger_id: &str,
@@ -523,13 +525,39 @@ impl Node {
                 .filter(|u| ex.published.insert(u.chain_hash()))
                 .collect()
         };
-        for u in due {
+        let held = self.held_of_ours(ledger_id, &due).await;
+        for u in due.into_iter().filter(|u| !held.contains(&u.chain_hash())) {
             if let Err(e) = self.nostr.broadcast_update_of_another(&u).await {
                 let mut ex = self.arms_exchange.lock().unwrap();
                 ex.published.remove(&u.chain_hash());
                 tracing::warn!("an arm of {}: {e}", &ledger_id[..8.min(ledger_id.len())]);
             }
         }
+    }
+
+    /// The chain hashes of `updates` that every relay our updates go to holds under our keys. A relay
+    /// that does not answer holds nothing.
+    async fn held_of_ours(&self, ledger_id: &str, updates: &[SignedLedgerUpdate]) -> HashSet<[u8; 32]> {
+        let mut seqs: Vec<u64> = updates.iter().map(|u| u.sequence_number).collect();
+        seqs.sort();
+        seqs.dedup();
+        let urls = self.nostr.update_relays().await;
+        if seqs.is_empty() || urls.is_empty() {
+            return HashSet::new();
+        }
+        let mut on_all: Option<HashSet<[u8; 32]>> = None;
+        for url in urls {
+            let mut here = HashSet::new();
+            for part in seqs.chunks(64) {
+                let got = self.nostr.updates_held_by(&url, ledger_id, part, true).await.unwrap_or_default();
+                here.extend(got.iter().filter_map(|b| SignedLedgerUpdate::decode_authentic(b).ok()).map(|u| u.chain_hash()));
+            }
+            on_all = Some(match on_all {
+                Some(all) => all.intersection(&here).copied().collect(),
+                None => here,
+            });
+        }
+        on_all.unwrap_or_default()
     }
 
     /// A voter's refusal of our proposal over `manifest`, to which we had attached `sent`: what it

@@ -315,7 +315,48 @@ pub fn ledger_req_filters(
 /// `#x`: the txid of the spend a Challenge Answer (Kind 9112) answers, as its content writes it.
 pub const TAG_SPEND: SingleLetterTag = SingleLetterTag::lowercase(Alphabet::X);
 /// `DisputeEnter` and `DisputeArmed`, by their `#t`.
-const DISPUTE_ACTS: [u8; 2] = [54, 57];
+pub(crate) const DISPUTE_ACTS: [u8; 2] = [54, 57];
+
+/// DEP-03 §"When builder and voter hold different arms": the `#t` of an update published under a
+/// key that is not its signer's (another member's arm, re-sent so that a judge finds it) is its
+/// operation's number after this, `r57` for a re-sent `DisputeArmed`. A read by author is then of
+/// that author's own acts, and the re-sent are read on their own. An older build asks for the
+/// numbers alone, and sees no re-sent update there.
+pub const RESENT: &str = "r";
+
+/// The `#t` of operation `op` re-sent under another's key.
+pub fn resent_label(op: u8) -> String {
+    format!("{RESENT}{op}")
+}
+
+/// The tags of the Kind 9100 event that carries `update`: `d` (the ledger id's first 16 digits), `n`
+/// (its sequence), `t` (its operation's number, or [`resent_label`] when `resent`: another's update
+/// under our key), `i` (each deposit it touches) and `payment_hash` (each credit's). Vector
+/// `resent_update_tags.json`.
+pub fn update_event_tags(update: &SignedLedgerUpdate, resent: bool) -> Vec<Tag> {
+    let mut tags = vec![
+        Tag::custom(TagKind::SingleLetter(TAG_LEDGER_ID), [ledger_tag(&update.ledger_id_hex())]),
+        Tag::custom(TagKind::SingleLetter(TAG_SEQUENCE), [update.sequence_number.to_string()]),
+    ];
+    if let Ok(op) = deposits_protocol::messages::LedgerOperation::tlv_decode(&update.message) {
+        let t = if resent { resent_label(op.discriminant()) } else { op.discriminant().to_string() };
+        tags.push(Tag::custom(TagKind::SingleLetter(TAG_OP_TYPE), [t]));
+        for dep_id in op.affected_deposit_ids() {
+            tags.push(Tag::custom(TagKind::SingleLetter(TAG_DEPOSIT_ID), [hex::encode(dep_id)]));
+        }
+        // Lets clients (the LNURL gateway publishing NIP-57 zap receipts, third-party monitoring)
+        // match a credit back to its BOLT11 without decoding the body.
+        for payment_hash in credited_payment_hashes(&op) {
+            tags.push(Tag::custom(TagKind::custom("payment_hash"), [hex::encode(payment_hash)]));
+        }
+    }
+    tags
+}
+
+/// The `#t` values of `ops`, published by their signers and re-sent.
+pub fn labels_with_resent(ops: &[u8]) -> Vec<String> {
+    ops.iter().map(|o| o.to_string()).chain(ops.iter().map(|o| resent_label(*o))).collect()
+}
 
 /// `n` — sequence number within a ledger's hash chain.
 pub const TAG_SEQUENCE: SingleLetterTag = SingleLetterTag::lowercase(Alphabet::N);
@@ -398,6 +439,11 @@ pub fn delegation_names_at(
 pub const ANSWERS_PER_MEMBER: usize = 64;
 /// How many are read of everyone who is not a member, together.
 pub const ANSWERS_OF_OTHERS: usize = 32;
+/// How many of one member's own dispute acts (`DisputeEnter`, `DisputeArmed`) a judge reads, newest
+/// first, before it says it cannot tell whether the member acted: an honest one publishes one entry
+/// and an arm a round in each dispute of the ledger; whoever publishes more under its own key holds
+/// off a verdict on itself, at that cost.
+pub const DISPUTE_ACTS_OF_ONE: usize = 2_000;
 /// And at most about this much of one member's. The longest on record, all the pieces of one spend's
 /// answer together, are 98 KB.
 pub const ANSWER_BYTES_PER_MEMBER: usize = 16 * 1024 * 1024;
@@ -2787,42 +2833,13 @@ impl NostrTransport {
         // - `t`: operation type discriminant (single-letter, relay-filterable)
         // - `i`: affected deposit IDs (single-letter, relay-filterable)
         // Hash chain data (prev_hash, content_hash) is in the TLV content.
+        // Another's update, under our key: labelled apart (RESENT), so that a read of our own acts by
+        // our key finds only ours.
+        let ours_signed = self.operator_author_pubkey()?.to_bytes()
+            == update.operator_id.x_only_public_key().0.serialize();
+        let resent = as_operator && !ours_signed;
         let mut builder = EventBuilder::new(Kind::Custom(KIND_LEDGER_UPDATE), &content)
-            .tag(Tag::custom(
-                TagKind::SingleLetter(TAG_LEDGER_ID),
-                [ledger_tag(&ledger_id)],
-            ))
-            .tag(Tag::custom(
-                TagKind::SingleLetter(TAG_SEQUENCE),
-                [update.sequence_number.to_string()],
-            ));
-
-        // Tag operation type and affected deposit IDs for relay-side filtering
-        if let Ok(op) = deposits_protocol::messages::LedgerOperation::tlv_decode(&update.message) {
-            // Operation type tag (e.g. "QuorumAddMember", "TransferLock")
-            builder = builder.tag(Tag::custom(
-                TagKind::SingleLetter(TAG_OP_TYPE),
-                [op.discriminant().to_string()],
-            ));
-
-            for dep_id in op.affected_deposit_ids() {
-                builder = builder.tag(Tag::custom(
-                    TagKind::SingleLetter(TAG_DEPOSIT_ID),
-                    [hex::encode(dep_id)],
-                ));
-            }
-
-            // Payment-hash tag for InvoiceCredit. Lets clients (e.g. the
-            // LNURL gateway publishing NIP-57 zap receipts, third-party
-            // monitoring) match a credit back to the originating BOLT11
-            // without TLV-decoding the body.
-            for payment_hash in credited_payment_hashes(&op) {
-                builder = builder.tag(Tag::custom(
-                    TagKind::custom("payment_hash"),
-                    [hex::encode(payment_hash)],
-                ));
-            }
-        }
+            .tags(update_event_tags(update, resent));
 
         if let Some(ts) = override_created_at {
             builder = builder.custom_created_at(nostr_sdk::Timestamp::from(ts));
@@ -2831,9 +2848,7 @@ impl NostrTransport {
         // Our own goes out under our operator key. Who entered a dispute, armed in it or changed a
         // quorum is asked for by that key, or any stranger's flood could hide it
         // ([`Self::fetch_dispute_acts`]), and whoever asks does not know our messaging key.
-        let own = as_operator
-            || self.operator_author_pubkey()?.to_bytes()
-                == update.operator_id.x_only_public_key().0.serialize();
+        let own = as_operator || ours_signed;
         let event = if own {
             self.sign_as_operator(builder).await?
         } else {
@@ -5736,10 +5751,12 @@ impl NostrTransport {
 
     /// The `DisputeEnter`s and `DisputeArmed`s of `ledger_id` the relays hold. `Err` when they did
     /// not finish giving those published under the keys of `members`, whose absence is held against
-    /// them: an honest member's are under its own ([`Self::broadcast_ledger_update`]). Of each the
-    /// newest [`ANSWERS_PER_MEMBER`] or [`ANSWER_BYTES_PER_MEMBER`]: what it heaps on top hides only
-    /// its own. Everyone else's are read as far as they come, or any friend of the accused's could
-    /// hold the verdict off.
+    /// them: an honest member's are under its own ([`Self::broadcast_ledger_update`]), labelled as
+    /// its own acts, and what it re-sent of others' is labelled apart ([`RESENT`]). Of each the
+    /// newest [`DISPUTE_ACTS_OF_ONE`] or [`ANSWER_BYTES_PER_MEMBER`], and only those it signed; more
+    /// than that is no answer: never "it sat the dispute out" (review 2026-12-22). Everyone else's,
+    /// re-sent ones too, are read as far as they come, or any friend of the accused's could hold the
+    /// verdict off.
     pub async fn fetch_dispute_acts(
         &self,
         ledger_id: &str,
@@ -5748,28 +5765,36 @@ impl NostrTransport {
         use ::base64::{engine::general_purpose::STANDARD as BASE64, Engine};
         let filter = Filter::new()
             .kind(Kind::Custom(KIND_LEDGER_UPDATE))
-            .custom_tag(TAG_LEDGER_ID, [ledger_tag(ledger_id)])
-            .custom_tag(TAG_OP_TYPE, DISPUTE_ACTS.map(|t| t.to_string()));
-        let mut events = Vec::new();
+            .custom_tag(TAG_LEDGER_ID, [ledger_tag(ledger_id)]);
+        let decode = |e: &Event| {
+            let b = BASE64.decode(&e.content).ok()?;
+            let u = deposits_protocol::types::SignedLedgerUpdate::decode_authentic(&b).ok()?;
+            update_is_of(&u, ledger_id).then_some(u)
+        };
+        let mut out = Vec::new();
         for m in members {
-            let m = nostr_sdk::PublicKey::from_slice(m).map_err(|e| Error::Nostr(e.to_string()))?;
-            let f = filter.clone().author(m);
-            let got =
-                read_whole(&self.history_client, &f, ANSWERS_PER_MEMBER, ANSWER_BYTES_PER_MEMBER);
-            events.extend(got.await?.events);
+            let key = nostr_sdk::PublicKey::from_slice(m).map_err(|e| Error::Nostr(e.to_string()))?;
+            let own = filter.clone().custom_tag(TAG_OP_TYPE, DISPUTE_ACTS.map(|t| t.to_string()));
+            let got = read_whole(&self.history_client, &own.author(key), DISPUTE_ACTS_OF_ONE, ANSWER_BYTES_PER_MEMBER)
+                .await?;
+            if !got.finished {
+                return Err(Error::Nostr(format!(
+                    "relay read not finished: more acts under {} than a judge reads of one member",
+                    &hex::encode(m)[..16]
+                )));
+            }
+            // its own: what else it published there, as its acts, is no act of its
+            let signed = |u: &deposits_protocol::types::SignedLedgerUpdate| u.operator_id.x_only_public_key().0.serialize() == *m;
+            out.extend(got.events.iter().filter_map(decode).filter(signed));
         }
+        let everyone = filter.custom_tag(TAG_OP_TYPE, labels_with_resent(&DISPUTE_ACTS)).limit(500);
         let others = self
             .history_client
-            .fetch_events(vec![filter.limit(500)], Some(std::time::Duration::from_secs(5)))
+            .fetch_events(vec![everyone], Some(std::time::Duration::from_secs(5)))
             .await
             .map_err(|e| Error::Nostr(e.to_string()))?;
-        events.extend(others);
-        Ok(events
-            .iter()
-            .filter_map(|e| BASE64.decode(&e.content).ok())
-            .filter_map(|b| deposits_protocol::types::SignedLedgerUpdate::decode_authentic(&b).ok())
-            .filter(|u| update_is_of(u, ledger_id))
-            .collect())
+        out.extend(others.iter().filter_map(decode));
+        Ok(out)
     }
 
     /// Fetch a range of ledger updates [from_seq, to_seq] from the relay.

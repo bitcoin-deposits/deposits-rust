@@ -797,9 +797,10 @@ impl Node {
                 )
                 .limit(Self::RELAY_FETCH_PAGE_LIMIT);
             if !op_types.is_empty() {
+                // what a member re-sent of these too (DEP-03 §"When builder and voter hold different arms")
                 filter = filter.custom_tag(
                     crate::nostr::TAG_OP_TYPE,
-                    op_types.iter().map(|t| t.to_string()),
+                    crate::nostr::labels_with_resent(op_types),
                 );
             }
             if let Some(ts) = until_ts {
