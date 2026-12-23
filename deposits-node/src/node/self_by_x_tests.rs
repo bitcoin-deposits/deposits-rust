@@ -719,3 +719,71 @@ async fn the_change_of_a_respectful_confiscation_is_spent_by_the_operator() {
 async fn the_change_of_a_respectful_confiscation_is_spent_by_a_custodian_named_in_its_other_form() {
     the_change_of_a_respectful_confiscation(true).await;
 }
+
+/// A spend of the vault we are seated on is ours to try outcomes for (`seated_on_spent_vault`),
+/// whatever form of our key the QuorumBegin seats. By 33 bytes a member seated in its other
+/// form was no member of the vault spent (merge9's code, found at the merge).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_seated_in_its_other_form_is_seated_on_the_vault_spent() {
+    for odd in [false, true] {
+        let s = Seated::new(odd).await;
+        let tx = bitcoin::Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: vec![bitcoin::TxIn { previous_output: s.vault, ..Default::default() }],
+            output: vec![bitcoin::TxOut {
+                value: bitcoin::Amount::from_sat(1_000),
+                script_pubkey: bitcoin::ScriptBuf::new(),
+            }],
+        };
+        assert!(s.ms[1].node.seated_on_spent_vault(&s.id, &tx), "a member seated as it is");
+        assert!(s.ms[0].node.seated_on_spent_vault(&s.id, &tx), "odd {odd}: the member seated in its other form");
+        assert!(!s.op.node.seated_on_spent_vault(&s.id, &tx), "the operator is no member");
+    }
+}
+
+/// A fault noted before a restart is ours to dispute if we were a member of the quorum it was
+/// signed under (`faults_to_judge_at_start`), whatever form of our key that QuorumBegin seats.
+/// By 33 bytes a member seated in its other form judged it only: "we were no member of the
+/// quorum it was signed under" (merge9's code, found at the merge).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_seated_in_its_other_form_disputes_a_fault_noted_before_a_restart() {
+    use super::inbound::AtStart;
+    for odd in [false, true] {
+        let s = Seated::new(odd).await;
+        let signers: Vec<(Keypair, PublicKey)> =
+            (s.ms.iter().enumerate()).map(|(i, m)| (m.kp, if i == 0 { s.seat } else { m.pk() })).collect();
+        // an update the quorum cosigned, noted as a fault (the start does not judge it again here)
+        let mut noted = s.chain.clone();
+        let descriptor = format!("pk({})", kp(98).public_key());
+        push(
+            &mut noted,
+            &s.op.kp,
+            LedgerOperation::DepositOpen {
+                deposit_id: deposits_core::compute_deposit_id(&descriptor),
+                descriptor,
+                fees: None,
+                transfer_fees: None,
+                payment_hash: None,
+                invoice: None,
+                cosigner_guarantee_signature: None,
+                receive_requires_sig: false,
+                fee_change_after_blocks: None,
+                fee_change_notice_blocks: None,
+                fee_change_limit_bps: None,
+                commitment: None,
+            },
+            31,
+            &signers,
+        );
+        let at = noted.updates.last().unwrap().sequence_number;
+        for (i, m) in s.ms.iter().enumerate().take(2) {
+            m.hold(&noted);
+            m.node.handler.note_non_conforming(&s.id, at);
+            let found = m.node.faults_to_judge_at_start().await;
+            let why: Vec<_> = found.iter().map(|(f, w)| (f.update.sequence_number, *w)).collect();
+            eprintln!("NOTED FAULT odd {odd} member {i}: {why:?}");
+            assert_eq!(why, vec![(at, AtStart::Dispute)], "odd {odd} member {i}");
+        }
+    }
+}
