@@ -2053,6 +2053,8 @@ impl Node {
             });
         }
 
+        self.dispute_faults();
+
         // Actor outbox drainer. `Node::new` parks the rx because the
         // drainer needs `Arc<Node>` for `request_cosign` /
         // `broadcast_ledger_update` callbacks that don't exist until

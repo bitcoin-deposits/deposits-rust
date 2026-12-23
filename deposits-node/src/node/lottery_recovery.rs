@@ -170,66 +170,154 @@ pub(crate) fn parse_unsigned_tx(bytes: &[u8]) -> Result<Transaction, String> {
 /// round 1 never claimed; ref6 last claimed on 2026-11-23).
 pub(crate) const LOTTERY_OP_TYPES: [u8; 9] = [1, 12, 43, 45, 54, 55, 56, 57, 106];
 
-/// Whether some disputant's DisputeArmed in `updates` does not reach a DisputeEnter of its own
-/// through `previous_hash` links within `updates`: an update between the two is missing, so the
-/// arm would not count (DEP-03 §"The dispute"). The ledger's own chain (every custodian's part of
-/// it) is not walked. A chain that reaches another author's update is no gap a fetch can
-/// fill, and is left to `dispute_scope`.
-pub(crate) fn armed_chain_gap(updates: &[deposits_core::SignedLedgerUpdate]) -> bool {
-    use deposits_core::messages::LedgerOperation;
-    use deposits_core::tlv::TlvDecode;
-    let Some(custody) = deposits_core::custody::Custody::of(updates) else {
-        return false;
-    };
-    let by_chain: std::collections::HashMap<[u8; 32], &deposits_core::SignedLedgerUpdate> =
-        updates.iter().map(|u| (u.chain_hash(), u)).collect();
-    let op = |u: &deposits_core::SignedLedgerUpdate| LedgerOperation::tlv_decode(&u.message);
-    let is_enter = |u| matches!(op(u), Ok(LedgerOperation::DisputeEnter { .. }));
-    let is_armed = |u| matches!(op(u), Ok(LedgerOperation::DisputeArmed { .. }));
-    updates
-        .iter()
-        .filter(|&u| custody.disputant(u) && is_armed(u))
-        .any(|armed| {
-            let mut cur = armed;
-            for _ in 0..updates.len() {
-                match by_chain.get(&cur.previous_hash).copied() {
-                    None => return true,
-                    Some(p) if p.operator_id != armed.operator_id => return false,
-                    Some(p) if is_enter(p) => return false,
-                    Some(p) => cur = p,
-                }
-            }
-            false
-        })
+/// An update that others name as the one they follow, and that is not among them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MissingLink {
+    /// Who signed the one that names it.
+    pub by: PublicKey,
+    pub seq: u64,
+    pub hash: [u8; 32],
+    /// What that one follows may be missing too, down to this sequence.
+    pub from: u64,
 }
 
-/// The `last_valid_sequence` of each DisputeEnter in `updates` whose update, the one its
-/// `previous_hash` names, is not among them. Another at that sequence is not it: a ledger that has
-/// changed hands has the earlier dispute's forks there.
-pub(crate) fn missing_fork_points(updates: &[deposits_core::SignedLedgerUpdate]) -> Vec<u64> {
+/// What each DisputeEnter of `updates` forked from, where that is not among them. Another at that
+/// sequence is not it: a ledger that has changed hands has the earlier dispute's forks there.
+fn fork_gaps(updates: &[deposits_core::SignedLedgerUpdate]) -> Vec<MissingLink> {
     use deposits_core::messages::LedgerOperation;
-    use deposits_core::tlv::TlvDecode;
     let changed = deposits_core::custody::Custody::of(updates).is_some_and(|c| c.changed());
-    let mut out: Vec<u64> = updates
+    let mut at: HashMap<u64, Vec<&deposits_core::SignedLedgerUpdate>> = HashMap::new();
+    for u in updates {
+        at.entry(u.sequence_number).or_default().push(u);
+    }
+    updates
         .iter()
+        .filter(|u| deposits_core::vault_spend::op_is(&u.message, 54))
         .filter_map(|u| match LedgerOperation::tlv_decode(&u.message) {
             Ok(LedgerOperation::DisputeEnter {
                 last_valid_sequence,
                 ..
-            }) => Some((last_valid_sequence, u.previous_hash)),
+            }) => Some(MissingLink {
+                by: u.operator_id,
+                seq: last_valid_sequence,
+                hash: u.previous_hash,
+                from: last_valid_sequence,
+            }),
             _ => None,
         })
-        .filter(|(s, prev)| {
-            !updates
-                .iter()
-                .any(|u| u.sequence_number == *s && (!changed || u.chain_hash() == *prev))
+        .filter(|m| {
+            !at.get(&m.seq)
+                .is_some_and(|us| !changed || us.iter().any(|u| u.chain_hash() == m.hash))
         })
-        .map(|(s, _)| s)
-        .collect();
-    out.sort_unstable();
-    out.dedup();
+        .collect()
+}
+
+/// Where a disputant's DisputeArmed in `updates` does not reach a DisputeEnter of its own through
+/// `previous_hash` links within `updates`: the update missing between the two, without which the
+/// arm would not count (DEP-03 §"The dispute"). The ledger's own chain (every custodian's part of
+/// it) is not walked. A chain that reaches another author's update is no gap a fetch can
+/// fill, and is left to `dispute_scope`.
+pub(crate) fn arm_gaps(updates: &[deposits_core::SignedLedgerUpdate]) -> Vec<MissingLink> {
+    use deposits_core::vault_spend::op_is;
+    let Some(custody) = deposits_core::custody::Custody::of(updates) else {
+        return Vec::new();
+    };
+    let by_chain: HashMap<[u8; 32], &deposits_core::SignedLedgerUpdate> =
+        updates.iter().map(|u| (u.chain_hash(), u)).collect();
+    let mut entries: HashMap<PublicKey, Vec<u64>> = HashMap::new();
+    for u in updates.iter().filter(|u| op_is(&u.message, 54)) {
+        entries.entry(u.operator_id).or_default().push(u.sequence_number);
+    }
+    // Each update is walked over once, however many arms someone chains to each other.
+    let mut walked = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for armed in updates
+        .iter()
+        .filter(|u| op_is(&u.message, 57) && custody.disputant(u))
+    {
+        let mut cur = armed;
+        while walked.insert(cur.content_hash) {
+            match by_chain.get(&cur.previous_hash).copied() {
+                None => {
+                    // Back to its entry: a fork has had ten QuorumAddMembers between the two.
+                    let seq = cur.sequence_number.saturating_sub(1);
+                    let entry = entries.get(&armed.operator_id).into_iter().flatten();
+                    let entry = entry.filter(|e| **e < seq).max();
+                    out.push(MissingLink {
+                        by: armed.operator_id,
+                        seq,
+                        hash: cur.previous_hash,
+                        from: entry.map_or(seq, |e| (e + 1).max(seq.saturating_sub(LINK_SPAN - 1))),
+                    });
+                    break;
+                }
+                Some(p) if p.operator_id != armed.operator_id || op_is(&p.message, 54) => break,
+                Some(p) => cur = p,
+            }
+        }
+    }
     out
 }
+
+/// What a lottery's reading still lacks, the seated members' first, at most [`LINKS_PER_SIGNER`] of
+/// each signer's: anyone can sign a DisputeEnter that names an update nobody ever signed, and a
+/// thousand of them under a thousand keys.
+pub(crate) fn missing_links(updates: &[deposits_core::SignedLedgerUpdate]) -> Vec<MissingLink> {
+    use deposits_core::messages::LedgerOperation;
+    let mut all = fork_gaps(updates);
+    all.extend(arm_gaps(updates));
+    if all.is_empty() {
+        return all;
+    }
+    let custody = deposits_core::custody::Custody::of(updates);
+    let seated: std::collections::HashSet<PublicKey> = updates
+        .iter()
+        .filter(|u| deposits_core::vault_spend::op_is(&u.message, 12))
+        .filter(|u| custody.as_ref().is_none_or(|c| c.on_chain(u)))
+        .filter_map(|u| LedgerOperation::tlv_decode(&u.message).ok())
+        .flat_map(|op| match op {
+            LedgerOperation::QuorumBegin { quorum_members, .. } => quorum_members,
+            _ => Vec::new(),
+        })
+        .map(|m| m.pubkey)
+        .collect();
+    // of one signer's the newest: what it heaps up hides only its own
+    all.sort_by_key(|m| (!seated.contains(&m.by), std::cmp::Reverse(m.seq)));
+    let mut seen = std::collections::HashSet::new();
+    let mut of: HashMap<PublicKey, usize> = HashMap::new();
+    all.retain(|m| {
+        seen.insert((m.seq, m.hash)) && {
+            let n = of.entry(m.by).or_default();
+            *n += 1;
+            *n <= LINKS_PER_SIGNER
+        }
+    });
+    let mut seqs = 0;
+    all.retain(|m| {
+        seqs += m.seq - m.from + 1;
+        seqs <= LINKS_PER_PASS
+    });
+    all
+}
+
+/// Add to `updates` those of `more` it does not hold. Returns how many.
+pub(crate) fn add_updates(
+    updates: &mut Vec<deposits_core::SignedLedgerUpdate>,
+    more: Vec<deposits_core::SignedLedgerUpdate>,
+) -> usize {
+    let key = |u: &deposits_core::SignedLedgerUpdate| (u.operator_id, u.content_hash);
+    let mut held: std::collections::HashSet<_> = updates.iter().map(key).collect();
+    let n = updates.len();
+    updates.extend(more.into_iter().filter(|u| held.insert(key(u))));
+    updates.len() - n
+}
+
+const LINKS_PER_SIGNER: usize = 8;
+/// The most updates of a fork asked for below one missing.
+const LINK_SPAN: u64 = 64;
+/// How many sequences a lottery pass asks the relays for, [`SEQS_PER_READ`] at a time.
+const LINKS_PER_PASS: u64 = 1000;
+const SEQS_PER_READ: usize = 100;
 
 /// Whether `updates` hold what a lottery is rebuilt from: the LedgerOpen,
 /// a QuorumBegin, a DisputeEnter and at least one DisputeArmed. A `t`-filtered fetch that
@@ -485,52 +573,162 @@ impl Node {
         &self,
         ledger_id: &str,
     ) -> Vec<deposits_core::SignedLedgerUpdate> {
-        let updates = self
+        let mut updates = self
             .fetch_ledger_updates_paginated_filtered(ledger_id, &LOTTERY_OP_TYPES)
             .await;
-        if lottery_updates_complete(&updates) && !armed_chain_gap(&updates) {
-            // The grounds of a DisputeEnter are judged against the operator of the update at
-            // its `last_valid_sequence` (`dispute_enter_grounds`), which no op-type tag
-            // selects: without it every punitive DisputeEnter read as "its proof does not
-            // accuse the operator at its fork point", nothing was accused, and under
-            // strict-lottery-v8 the voters kept the accused (rearm-mixed, 2026-11-14).
-            let missing = missing_fork_points(&updates);
-            if missing.is_empty() {
-                return updates;
-            }
-            if let Some(found) = self.local_updates_at(ledger_id, &missing) {
-                let mut updates = updates;
-                updates.extend(found);
-                updates.sort_by_key(|u| u.sequence_number);
-                return updates;
+        if !lottery_updates_complete(&updates) {
+            tracing::debug!(
+                "Lottery ops for {} incomplete by op-type tag ({} found); fetching the whole chain",
+                &ledger_id[..16.min(ledger_id.len())],
+                updates.len()
+            );
+            // Beside what is held, never in its place: a whole read of a long ledger ends before its
+            // oldest updates, the LedgerOpen first of them.
+            let whole = self.fetch_all_ledger_updates_paginated(ledger_id).await;
+            add_updates(&mut updates, whole);
+        }
+        // The grounds of a DisputeEnter are judged against the operator of the update at
+        // its `last_valid_sequence` (`dispute_enter_grounds`), which no op-type tag
+        // selects: without it every punitive DisputeEnter read as "its proof does not
+        // accuse the operator at its fork point", nothing was accused, and under
+        // strict-lottery-v8 the voters kept the accused (rearm-mixed, 2026-11-14).
+        // Those updates are asked for, and no more: the whole chain was read instead, every pass,
+        // for anybody's DisputeEnter naming an update that does not exist (2026-12-17).
+        for _ in 0..3 {
+            let links = self.fetch_missing_links(ledger_id, &updates).await;
+            if add_updates(&mut updates, links) == 0 {
+                break;
             }
         }
-        tracing::debug!(
-            "Lottery ops for {} incomplete by op-type tag ({} found); fetching the whole chain",
-            &ledger_id[..16.min(ledger_id.len())],
-            updates.len()
-        );
-        self.fetch_all_ledger_updates_paginated(ledger_id).await
+        updates.sort_by_key(|u| u.sequence_number);
+        updates
     }
 
-    /// The base ledger's updates at `seqs`, from the ledger we hold (its in-memory history,
-    /// then the disk log); `None` unless every one is found.
-    pub(crate) fn local_updates_at(
+    /// The [`missing_links`] of `updates`, from the ledger we hold, then from the relays.
+    pub(crate) async fn fetch_missing_links(
         &self,
         ledger_id: &str,
-        seqs: &[u64],
-    ) -> Option<Vec<deposits_core::SignedLedgerUpdate>> {
+        updates: &[deposits_core::SignedLedgerUpdate],
+    ) -> Vec<deposits_core::SignedLedgerUpdate> {
+        use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
+        use crate::nostr::{KIND_LEDGER_UPDATE, TAG_LEDGER_ID, TAG_SEQUENCE};
+        let mut missing = missing_links(updates);
+        if missing.is_empty() {
+            return Vec::new();
+        }
+        let mut found = self.local_updates_of(ledger_id, &missing);
+        let held: std::collections::HashSet<[u8; 32]> =
+            found.iter().map(|u| u.chain_hash()).collect();
+        missing.retain(|m| !held.contains(&m.hash));
+        let seqs: Vec<u64> = {
+            let mut asked = std::collections::HashSet::new();
+            let all = missing.iter().flat_map(|m| (m.from..=m.seq).rev());
+            all.filter(|s| asked.insert(*s)).collect()
+        };
+        let mut read_here: HashMap<[u8; 32], deposits_core::SignedLedgerUpdate> = HashMap::new();
+        let client = self.nostr.fetch_client();
+        // A pass has ten seconds for everything (`timed_periodic`).
+        let until = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        for some in seqs.chunks(SEQS_PER_READ) {
+            let filter = nostr_sdk::Filter::new()
+                .kind(nostr_sdk::Kind::Custom(KIND_LEDGER_UPDATE))
+                .custom_tag(TAG_LEDGER_ID, [crate::nostr::ledger_tag(ledger_id)])
+                .custom_tag(TAG_SEQUENCE, some.iter().map(|s| s.to_string()));
+            let read = crate::nostr::read_whole(client, &filter, 5_000, 16 << 20);
+            let why = match tokio::time::timeout_at(until, read).await {
+                Ok(Ok(read)) => {
+                    read_here.extend(
+                        read.events
+                            .iter()
+                            .filter_map(|e| BASE64.decode(&e.content).ok())
+                            .filter_map(|b| {
+                                deposits_core::SignedLedgerUpdate::decode_authentic(&b).ok()
+                            })
+                            .filter(|u| crate::nostr::update_is_of(u, ledger_id))
+                            .map(|u| (u.chain_hash(), u)),
+                    );
+                    if read.finished {
+                        continue;
+                    }
+                    "there are more at those sequences than are read".to_string()
+                }
+                Ok(Err(e)) => e.to_string(),
+                Err(_) => "no time left".to_string(),
+            };
+            tracing::warn!(
+                "lottery {}: {} sequences its disputes rest on were not all read: {}",
+                &ledger_id[..16.min(ledger_id.len())],
+                some.len(),
+                why
+            );
+            if tokio::time::Instant::now() >= until {
+                break;
+            }
+        }
+        // Only what the disputes chain to: anyone publishes at any sequence.
+        for m in &missing {
+            let mut hash = m.hash;
+            while let Some(u) = read_here.remove(&hash) {
+                hash = u.previous_hash;
+                let on = u.sequence_number > m.from;
+                found.push(u);
+                if !on {
+                    break;
+                }
+            }
+        }
+        found
+    }
+
+    /// Those of `links` on the ledger we hold: its in-memory history, then the disk log, which is
+    /// read once for a link that is not there.
+    fn local_updates_of(
+        &self,
+        ledger_id: &str,
+        links: &[MissingLink],
+    ) -> Vec<deposits_core::SignedLedgerUpdate> {
+        use std::sync::{Mutex, OnceLock};
+        static NOT_ON_DISK: OnceLock<Mutex<std::collections::HashSet<[u8; 32]>>> = OnceLock::new();
         let history = {
             let ledgers = self.handler.ledgers.lock().unwrap();
-            let l = ledgers.get(ledger_id)?.read().unwrap();
+            let Some(l) = ledgers.get(ledger_id) else {
+                return Vec::new();
+            };
+            let l = l.read().unwrap();
             l.history.clone()
         };
-        let pick = |h: &[deposits_core::SignedLedgerUpdate]| -> Option<Vec<_>> {
-            seqs.iter()
-                .map(|s| h.iter().find(|u| u.sequence_number == *s).cloned())
-                .collect()
+        let Some(first) = history.first().map(|u| u.sequence_number) else {
+            return Vec::new();
         };
-        pick(&history).or_else(|| pick(&self.handler.complete_history(ledger_id, history)))
+        let pick = |h: &[deposits_core::SignedLedgerUpdate], links: &[&MissingLink]| {
+            let at: HashMap<u64, &deposits_core::SignedLedgerUpdate> =
+                h.iter().map(|u| (u.sequence_number, u)).collect();
+            links
+                .iter()
+                .filter_map(|m| at.get(&m.seq).filter(|u| u.chain_hash() == m.hash))
+                .map(|u| (*u).clone())
+                .collect::<Vec<_>>()
+        };
+        let mut found = pick(&history, &links.iter().collect::<Vec<_>>());
+        let not_there = NOT_ON_DISK.get_or_init(Default::default);
+        let older: Vec<&MissingLink> = {
+            let not_there = not_there.lock().unwrap();
+            let older = links.iter().filter(|m| m.seq < first);
+            older.filter(|m| !not_there.contains(&m.hash)).collect()
+        };
+        if !older.is_empty() {
+            let more = pick(&self.handler.complete_history(ledger_id, history), &older);
+            let mut not_there = not_there.lock().unwrap();
+            if not_there.len() > 100_000 {
+                not_there.clear();
+            }
+            not_there.extend(older.iter().map(|m| m.hash));
+            for u in &more {
+                not_there.remove(&u.chain_hash());
+            }
+            found.extend(more);
+        }
+        found
     }
 
     /// Every preimage revealed for `ledger_id` that we can get at. The
@@ -1505,8 +1703,9 @@ mod tests {
         point.sequence_number = 8;
         // Two DisputeEnters at fork point 8, one at 5: 8 is held, 5 is not.
         let ups = [enter_at(8, 9), enter_at(8, 9), enter_at(5, 6), point];
-        assert_eq!(missing_fork_points(&ups), vec![5]);
-        assert_eq!(missing_fork_points(&ups[3..]), Vec::<u64>::new());
+        let seqs = |ups| fork_gaps(ups).iter().map(|m| m.seq).collect::<Vec<_>>();
+        assert_eq!(seqs(&ups), vec![5]);
+        assert!(seqs(&ups[3..]).is_empty());
     }
 
     /// regtest 1212-212858 (obligations): ref6's fork of Y was DisputeEnter (seq 10), ten
@@ -1578,8 +1777,9 @@ mod tests {
         );
         let whole = vec![open.clone(), enter.clone(), join.clone(), armed.clone()];
         let filtered = vec![open, enter, armed.clone()];
-        assert!(!armed_chain_gap(&whole));
-        assert!(armed_chain_gap(&filtered));
+        assert!(arm_gaps(&whole).is_empty());
+        let gaps = arm_gaps(&filtered);
+        assert_eq!((gaps.len(), gaps[0].seq, gaps[0].hash), (1, 2, armed.previous_hash));
         // The arm counts in the whole fork and not in the filtered one.
         let has_arm = |ups: &[deposits_core::SignedLedgerUpdate]| {
             deposits_core::rotation_order::dispute_scope(ups)

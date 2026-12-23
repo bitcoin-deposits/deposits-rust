@@ -968,6 +968,8 @@ mod flood_stall_tests;
 #[cfg(test)]
 mod named_dispute_tests;
 #[cfg(test)]
+mod outcome_queue_tests;
+#[cfg(test)]
 mod pending_ids_tests;
 #[cfg(test)]
 mod recovery_command_tests;
@@ -999,6 +1001,8 @@ mod wallet_proof_tests;
 mod wallet_verify_tests;
 #[cfg(test)]
 mod rule_break_tests;
+#[cfg(test)]
+mod fork_point_read_tests;
 #[cfg(test)]
 mod whole_read_tests;
 #[cfg(test)]
