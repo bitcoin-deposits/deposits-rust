@@ -666,7 +666,7 @@ pub async fn may_reveal(
     clock::may_reveal(
         lock.timeout_height,
         view.height(),
-        ad.map_or(0, |ad| ad.current_block),
+        ad.map_or(0, |ad| fresh_block(&ad, unix_now())),
         explorer_tip().await,
         made.and_then(|m| m.elapsed().ok()),
     )
@@ -700,23 +700,47 @@ pub async fn told_tip(transport: &deposits_nostr::NostrTransport, ledger_id: &st
     }
 }
 
+/// The block the operator tells: in its signed answer to a balance query of our own (a random `ask` makes it
+/// a request no earlier answer fits), else in an advertisement made within [`AD_FRESH_SECS`], else 0. An
+/// advertisement went first, of any age: a relay that served an old one, really signed, told an old block
+/// (review, 2026-12-22).
 async fn operator_tip(
     transport: &deposits_nostr::NostrTransport,
     ledger_id: &str,
     deposit_id: &[u8; 16],
 ) -> u32 {
-    match operator_ad(transport, ledger_id).await {
-        Ok(Some(ad)) if ad.current_block > 0 => return ad.current_block,
-        _ => {}
+    use bitcoin::secp256k1::rand::{rngs::OsRng, RngCore};
+    let mut ask = [0u8; 16];
+    OsRng.fill_bytes(&mut ask);
+    let params = serde_json::json!({ "deposit_id": hex::encode(deposit_id), "ask": hex::encode(ask) });
+    if let Ok(id) = transport.request(ledger_id, "balance_query", params).await {
+        let told = (transport.wait_for_response(&id, 10_000).await.ok())
+            .and_then(|r| r.result?.get("block_height")?.as_u64())
+            .and_then(|h| u32::try_from(h).ok());
+        if let Some(h) = told.filter(|h| *h > 0) {
+            return h;
+        }
     }
-    let params = serde_json::json!({ "deposit_id": hex::encode(deposit_id) });
-    let Ok(id) = transport.request(ledger_id, "balance_query", params).await else {
-        return 0;
-    };
-    (transport.wait_for_response(&id, 10_000).await.ok())
-        .and_then(|r| r.result?.get("block_height")?.as_u64())
-        .and_then(|h| h.try_into().ok())
-        .unwrap_or(0)
+    match operator_ad(transport, ledger_id).await {
+        Ok(Some(ad)) => fresh_block(&ad, unix_now()),
+        _ => 0,
+    }
+}
+
+/// How long after it was made, by our clock, an advertisement's `current_block` counts.
+pub const AD_FRESH_SECS: u64 = 3600;
+
+/// The block `ad` says, if it was made within [`AD_FRESH_SECS`] of `now` (unix seconds), either way; else 0.
+pub fn fresh_block(ad: &deposits_nostr::LedgerAdvertisement, now: u64) -> u32 {
+    if now.abs_diff(ad.timestamp) <= AD_FRESH_SECS {
+        ad.current_block
+    } else {
+        0
+    }
+}
+
+pub(crate) fn unix_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
 /// The ledger whose id starts with `prefix`. Anybody can open a ledger whose id starts with the few

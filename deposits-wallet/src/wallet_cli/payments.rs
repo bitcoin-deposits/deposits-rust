@@ -939,7 +939,7 @@ pub async fn route_transfer(args: &[String]) -> Result<(), Box<dyn std::error::E
     // The source operator's word for the height would let a lock about to lapse pass for leg 2.
     let seen = |v: &super::view::LedgerView| v.last().map_or(0, |u| u.block_height);
     let dest_height = match super::operator_ad(&transport, to_ledger).await {
-        Ok(Some(ad)) => ad.current_block,
+        Ok(Some(ad)) => super::fresh_block(&ad, super::unix_now()),
         _ => 0,
     };
     let locked_at = block_height.max(dest_height).max(seen(&to_view));

@@ -2100,7 +2100,7 @@ async fn a_wallet_killed_after_signing_signs_no_second_request() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_same_send_run_again_after_a_lost_answer_is_one_payment() {
     use deposits_wallet::wallet_cli::{derive_secret_key_at_index, payments};
-    use nostr_sdk::{Client, Filter, Keys, Kind, RelayPoolNotification as Heard};
+    use nostr_sdk::{Client, EventBuilder, Filter, Keys, Kind, RelayPoolNotification as Heard, Tag};
     use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
     if let Ok(args) = std::env::var(ALONE) {
         let args: Vec<String> = serde_json::from_str(&args).unwrap();
@@ -2273,7 +2273,35 @@ async fn the_same_send_run_again_after_a_lost_answer_is_one_payment() {
     // How near its timeout is goes by the chain, not by the ledger's newest update (review, 2026-12-22): with
     // no height said, or one within 6 blocks of it, the secret is not given.
     let secrets_before = of("transfer_complete").len();
-    for (height, why) in [(0, "no height"), (timeout - 2, "two blocks left")] {
+    // The operator's advertisement, really signed, saying a block far from the timeout: made two hours ago, then
+    // just now. A relay that serves an old one told an old block, and the wallet went on with 2 blocks left
+    // (review, 2026-12-22): an advertisement counts only within the hour, and never over the operator's answer.
+    let ad = |at: u64| {
+        let content = serde_json::json!({
+            "ledger_id": lid, "operator_pubkey": kp(OP).public_key().to_string(),
+            "reserves_address": "", "annual_fee_bps": 0, "deposit_fee_bps": 0, "withdrawal_fee_bps": 0,
+            "invoice_fee_bps": 0, "fee_period_blocks": 0, "min_deposit_msats": 0, "max_deposit_msats": 0,
+            "reserves_amount_msats": 0, "network": "regtest", "current_block": timeout - 100,
+        });
+        EventBuilder::new(Kind::Custom(crate::nostr::KIND_LEDGER_ADVERTISE), content.to_string())
+            .tag(Tag::identifier(lid.clone()))
+            .tag(Tag::parse(["n", "regtest"]).unwrap())
+            .tag(Tag::parse(["o", &kp(OP).public_key().to_string()]).unwrap())
+            .custom_created_at(at.into())
+            .sign_with_keys(&Keys::new(kp(OP).secret_key().into()))
+            .unwrap()
+    };
+    let relay = Client::new(Keys::generate());
+    relay.add_relay(&net.relay).await.unwrap();
+    relay.connect().await;
+    let now = nostr_sdk::Timestamp::now().as_u64();
+    relay.send_event(ad(now - 7200)).await.unwrap();
+    for (height, why, fresh) in
+        [(0, "no height, an advertisement two hours old", false), (timeout - 2, "two blocks left, a fresh advertisement older", true)]
+    {
+        if fresh {
+            relay.send_event(ad(now)).await.unwrap();
+        }
         *word.lock().unwrap() = at(height);
         pause(1100).await;
         assert!(!run_of("6", &[]), "{why}");
