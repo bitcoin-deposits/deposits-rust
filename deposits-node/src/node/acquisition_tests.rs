@@ -634,7 +634,10 @@ async fn a_claim_short_of_the_lottery_gets_no_quorum_until_its_winner_makes_it_u
             assert!((reserves + collateral) / 1000 >= all - all / 50);
             assert!(collateral * 100 / (reserves + collateral) >= 59);
         } else {
-            assert!(!w.claim_spent(), "nothing is moved that could not be recorded");
+            assert!(
+                !w.claim_spent(),
+                "nothing is moved that could not be recorded"
+            );
         }
     }
 }
@@ -660,7 +663,9 @@ async fn members_cosign_no_vault_short_of_what_the_claim_should_have_paid() {
     let at = OutPoint::new(w.net.chain.confirm(short), 0);
     w.mine(1);
     in_step(&w).await;
-    let e = cosign_refusal(&w, &drafted(&w, at, claimed - 1000)).await.unwrap();
+    let e = cosign_refusal(&w, &drafted(&w, at, claimed - 1000))
+        .await
+        .unwrap();
     assert!(e.contains("declared pledge come to"), "{e}");
 }
 
@@ -2103,7 +2108,11 @@ async fn a_request_names_no_sequence_a_ledger_cannot_have() {
         });
         let req = request("consent_request", &own, consent);
         let (ok, _, e) = m.node.process_consent_request(&req).await;
-        assert_eq!(!ok && e == no, refused, "consent_request naming {named}: {e:?}");
+        assert_eq!(
+            !ok && e == no,
+            refused,
+            "consent_request naming {named}: {e:?}"
+        );
         let sign = serde_json::json!({"ledger_sequence": seq});
         let req = request("acquisition_sign", &w.id, sign);
         let (ok, _, e) = m.node.process_acquisition_sign_request(&req).await;
@@ -2883,17 +2892,32 @@ async fn our_old_updates_go_out_once_under_our_operator_key() {
     assert_eq!(m.node.publish_fork(&key).await.unwrap(), 1);
     assert_eq!(by("54").await, was + 1);
     m.node.forks_to_look_for.lock().unwrap().insert(key.clone());
-    assert_eq!(m.node.publish_fork(&key).await.unwrap(), 0, "the relay holds it");
+    assert_eq!(
+        m.node.publish_fork(&key).await.unwrap(),
+        0,
+        "the relay holds it"
+    );
     assert_eq!(by("54").await, was + 1);
     // the dispute over, its fork is no longer live: still sent, once
     let fork = m.node.handler.ledgers.lock().unwrap()[&key].clone();
     fork.write().unwrap().state.dispute_state = deposits_core::types::DisputeState::Normal;
     m.node.handler.persist_ledger_durable(&key, true).unwrap();
     m.node.queue_live_forks_for_publication();
-    assert!(m.node.pending_fork_publications.lock().unwrap().is_empty(), "not live");
-    assert_eq!(m.node.republish_under_our_operator_key().await, Ok(1), "the entry");
+    assert!(
+        m.node.pending_fork_publications.lock().unwrap().is_empty(),
+        "not live"
+    );
+    assert_eq!(
+        m.node.republish_under_our_operator_key().await,
+        Ok(1),
+        "the entry"
+    );
     assert_eq!(by("54").await, was + 2);
-    assert_eq!(m.node.republish_under_our_operator_key().await, Ok(0), "once");
+    assert_eq!(
+        m.node.republish_under_our_operator_key().await,
+        Ok(0),
+        "once"
+    );
     assert_eq!(by("54").await, was + 2);
     // nor does it matter that we dropped the fork since
     let logs = m.node.data_dir.join("wallet").join("ledgers");
@@ -2901,7 +2925,11 @@ async fn our_old_updates_go_out_once_under_our_operator_key() {
     assert!(logs.join(format!("{key}.jsonl.void")).exists());
     let again = m.node.data_dir.join("own-updates-under-operator-key");
     std::fs::remove_file(&again).unwrap();
-    assert_eq!(m.node.republish_under_our_operator_key().await, Ok(1), "a dropped one");
+    assert_eq!(
+        m.node.republish_under_our_operator_key().await,
+        Ok(1),
+        "a dropped one"
+    );
     // a ledger we operate: its newest QuorumBegin
     let mut own = Chain::open(&m.kp, "bcrt1qown", 0, 0);
     let some = m.ledger(&w.id).history.iter().find_map(|u| {
@@ -2920,7 +2948,11 @@ async fn our_old_updates_go_out_once_under_our_operator_key() {
     own.push(&m.kp, begin(1200), 20, &[]);
     m.hold(&own);
     std::fs::remove_file(&again).unwrap();
-    assert_eq!(m.node.republish_under_our_operator_key().await, Ok(2), "the entry and one QuorumBegin");
+    assert_eq!(
+        m.node.republish_under_our_operator_key().await,
+        Ok(2),
+        "the entry and one QuorumBegin"
+    );
     assert_eq!(by("12").await, 1);
 }
 
@@ -3124,7 +3156,11 @@ async fn a_winners_custody_is_followed_before_its_request_takes_its_turn() {
     assert_eq!(operator(), w.w.pk());
     let read = pages();
     let (_, _, e) = m.node.process_consent_request(&asks(w.w.pk(), &own)).await;
-    assert!(!e.clone().is_some_and(|e| e.contains("not yet") || e.contains("mismatch")), "{e:?}");
+    assert!(
+        !e.clone()
+            .is_some_and(|e| e.contains("not yet") || e.contains("mismatch")),
+        "{e:?}"
+    );
     assert_eq!(pages(), read, "the worker read nothing");
 
     // While one ledger is read for an asker, another who asks about it waits for what that finds,
@@ -3132,7 +3168,9 @@ async fn a_winners_custody_is_followed_before_its_request_takes_its_turn() {
     let busy = m.node.relay_walks.follow(&w.id).await;
     let second = asks(kp(78).public_key(), &own);
     let soon = std::time::Duration::from_millis(200);
-    assert!(tokio::time::timeout(soon, m.node.follow_asker(&second)).await.is_err());
+    assert!(tokio::time::timeout(soon, m.node.follow_asker(&second))
+        .await
+        .is_err());
     assert_eq!(m.node.relay_walks.askers.available_permits(), 8);
     drop(busy);
 
@@ -3179,11 +3217,18 @@ async fn a_join_goes_on_a_ledger_of_ours_that_takes_it() {
         let at = result.map(|r| serde_json::from_str::<serde_json::Value>(&r).unwrap());
         let at = at.map(|r| r["member_ledger_id"].as_str().unwrap().to_string());
         assert_eq!(ok, at.is_some());
-        (at.ok_or(e.unwrap_or_default()), began.elapsed().as_secs_f32())
+        (
+            at.ok_or(e.unwrap_or_default()),
+            began.elapsed().as_secs_f32(),
+        )
     };
     let joins = |id: &str, theirs: &str| {
         let l = m.node.get_ledger(id).unwrap();
-        l.state.joined_quorums.iter().filter(|j| j.ledger_id == theirs).count()
+        l.state
+            .joined_quorums
+            .iter()
+            .filter(|j| j.ledger_id == theirs)
+            .count()
     };
     let first = ask(w.w.pk(), &w.chain);
     let other = Chain::open(&kp(55), "bcrt1qother", 0, 0);
@@ -3200,7 +3245,11 @@ async fn a_join_goes_on_a_ledger_of_ours_that_takes_it() {
 
     // it did not
     let long_ago = std::time::Instant::now() - std::time::Duration::from_secs(60);
-    m.node.joins_under_way.lock().unwrap().insert(w.id.clone(), long_ago);
+    m.node
+        .joins_under_way
+        .lock()
+        .unwrap()
+        .insert(w.id.clone(), long_ago);
     assert_eq!(answer(&first).await.0.as_ref(), Ok(&own_id));
     // asked again, the same join stands
     let before = m.node.get_ledger(&own_id).unwrap().state.sequence;
@@ -3211,7 +3260,11 @@ async fn a_join_goes_on_a_ledger_of_ours_that_takes_it() {
     // it did: a third winner's join is recorded on the silent ledger after we stopped waiting
     let late = Chain::open(&kp(56), "bcrt1qlate", 0, 0);
     let (third, late_id) = (ask(kp(56).public_key(), &late), hex::encode(late.id));
-    m.node.joins_under_way.lock().unwrap().insert(late_id.clone(), std::time::Instant::now());
+    m.node
+        .joins_under_way
+        .lock()
+        .unwrap()
+        .insert(late_id.clone(), std::time::Instant::now());
     assert!(answer(&third).await.0.unwrap_err().contains("not yet"));
     let mut silent = silent.clone();
     let join = LedgerOperation::QuorumJoin {
@@ -3219,7 +3272,12 @@ async fn a_join_goes_on_a_ledger_of_ours_that_takes_it() {
         ledger_id: late_id.clone(),
         membership_expires: m.node.wallet.get_block_height().unwrap() + 1000,
     };
-    silent.push(&m.kp, join, 2000, &quorum.iter().map(|(k, _)| k).collect::<Vec<_>>());
+    silent.push(
+        &m.kp,
+        join,
+        2000,
+        &quorum.iter().map(|(k, _)| k).collect::<Vec<_>>(),
+    );
     m.hold(&silent);
     assert_eq!(answer(&third).await.0.as_ref(), Ok(&silent_id));
     assert_eq!(joins(&own_id, &late_id), 0);
@@ -3227,7 +3285,10 @@ async fn a_join_goes_on_a_ledger_of_ours_that_takes_it() {
     // none left that takes one: said at once
     let now = std::time::Instant::now();
     m.node.stalled_joins.lock().unwrap().insert(own_id, now);
-    let fourth = ask(kp(57).public_key(), &Chain::open(&kp(57), "bcrt1qnone", 0, 0));
+    let fourth = ask(
+        kp(57).public_key(),
+        &Chain::open(&kp(57), "bcrt1qnone", 0, 0),
+    );
     let (said, took) = answer(&fourth).await;
     assert!(said.unwrap_err().contains("no ledger of ours takes a join"));
     assert!(took < 1.0, "{took}");
@@ -3257,7 +3318,12 @@ async fn the_days_joins_are_counted_where_they_are_and_a_refusal_waits_for_nobod
             membership_expires: m.node.wallet.get_block_height().unwrap() + 1000,
         };
         let h = m.node.wallet.get_block_height().unwrap();
-        silent.push(&m.kp, join, h, &quorum.iter().map(|(k, _)| k).collect::<Vec<_>>());
+        silent.push(
+            &m.kp,
+            join,
+            h,
+            &quorum.iter().map(|(k, _)| k).collect::<Vec<_>>(),
+        );
     }
     m.hold(&silent);
     let answer = async |i: usize| {
@@ -3275,7 +3341,10 @@ async fn the_days_joins_are_counted_where_they_are_and_a_refusal_waits_for_nobod
         let at = result.map(|r| serde_json::from_str::<serde_json::Value>(&r).unwrap());
         let at = at.map(|r| r["member_ledger_id"].as_str().unwrap().to_string());
         assert_eq!(ok, at.is_some());
-        (at.ok_or(e.unwrap_or_default()), began.elapsed().as_secs_f32())
+        (
+            at.ok_or(e.unwrap_or_default()),
+            began.elapsed().as_secs_f32(),
+        )
     };
     let waits = |i: usize| {
         let id = hex::encode(theirs(i).id);
@@ -3286,22 +3355,183 @@ async fn the_days_joins_are_counted_where_they_are_and_a_refusal_waits_for_nobod
     // over the bound there: refused at once, and its quorum is not asked
     let (said, took) = answer(0).await;
     assert!(said.unwrap_err().starts_with("not now"));
-    assert!(took < 1.0 && !waits(0) && !m.node.joins_stall(&silent_id), "{took}");
+    assert!(
+        took < 1.0 && !waits(0) && !m.node.joins_stall(&silent_id),
+        "{took}"
+    );
     // passed over, its eight count for nothing on our other ledger, which takes a full share too
     let now = std::time::Instant::now();
-    m.node.stalled_joins.lock().unwrap().insert(silent_id.clone(), now);
+    m.node
+        .stalled_joins
+        .lock()
+        .unwrap()
+        .insert(silent_id.clone(), now);
     for i in 0..PER_ASKER {
         assert_eq!(answer(i).await.0.as_ref(), Ok(&own_id), "{i}");
     }
     let before = seq();
     let (said, took) = answer(PER_ASKER).await;
     assert!(said.unwrap_err().starts_with("not now"));
-    assert!(took < 1.0 && !waits(PER_ASKER) && !m.node.joins_stall(&own_id), "{took}");
+    assert!(
+        took < 1.0 && !waits(PER_ASKER) && !m.node.joins_stall(&own_id),
+        "{took}"
+    );
     // one on record is granted as it stands, the bound reached and its ledger silent since
-    m.node.stalled_joins.lock().unwrap().insert(own_id.clone(), now);
+    m.node
+        .stalled_joins
+        .lock()
+        .unwrap()
+        .insert(own_id.clone(), now);
     let (said, took) = answer(3).await;
     assert_eq!(said.as_ref(), Ok(&own_id));
     assert!(took < 1.0 && !waits(3), "{took}");
     assert_eq!(answer(101).await.0.as_ref(), Ok(&silent_id));
     assert_eq!(seq(), before);
+}
+
+/// RUN for decision 62 (seat-consent, awaits the user): the winner has staged, since its acquire, its
+/// own key in the other parity and two strangers whose keys it holds (their blobs signed by those keys,
+/// the consent field zero, as `add` writes it), each with a membership far ahead. What the Rust winner's
+/// own rotation then seats, who cosigns it, and what a former member's replica holds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn run_a_winner_that_staged_its_own_keys() {
+    use deposits_core::TlvDecode as _;
+    let dummy = Chain::open(&kp(1), "bcrt1qx", 0, 0);
+    // a TestNode's key, as TestNet derives it from its seed
+    let tkp = |seed: u8| {
+        let sk = crate::node_cli::derive_operator_secret(&[seed; 32], bitcoin::Network::Regtest)
+            .unwrap();
+        Keypair::from_secret_key(&bitcoin::secp256k1::Secp256k1::new(), &sk)
+    };
+    let flipped = |k: PublicKey| {
+        let mut b = k.serialize();
+        b[0] ^= 1;
+        PublicKey::from_slice(&b).unwrap()
+    };
+    let (me, s1, s2) = (tkp(2), tkp(50), tkp(51));
+    let mut own = add(&dummy, &me, &me, &"ab".repeat(32), Some(9000));
+    if let LedgerOperation::QuorumAddMember { quorum_member, .. } = &mut own {
+        *quorum_member = flipped(me.public_key());
+    }
+    let alone = vec![
+        own,
+        add(&dummy, &me, &s1, &"ab".repeat(32), Some(9000)),
+        add(&dummy, &me, &s2, &"ab".repeat(32), Some(9000)),
+    ];
+    let mut w = World::with(2, 2_000_000_000, 49_000_000, alone).await;
+    assert_eq!(w.w.pk(), me.public_key(), "the winner is node 2");
+    w.stranger(50, 40_000_000_000).await;
+    w.stranger(51, 40_000_000_000).await;
+    assert_eq!(
+        w.outs.iter().map(|o| o.pk()).collect::<Vec<_>>(),
+        vec![s1.public_key(), s2.public_key()]
+    );
+    let staged: Vec<String> =
+        w.w.ledger(&w.id)
+            .state
+            .next_quorum_members
+            .iter()
+            .map(|m| m.pubkey.to_string()[..10].to_string())
+            .collect();
+    println!("RUN staged before the rotation: {staged:?}");
+    println!(
+        "RUN keys: winner {} (flipped {}), strangers {} {}, former members {:?}",
+        &me.public_key().to_string()[..10],
+        &flipped(me.public_key()).to_string()[..10],
+        &s1.public_key().to_string()[..10],
+        &s2.public_key().to_string()[..10],
+        w.ms.iter()
+            .map(|m| m.pk().to_string()[..10].to_string())
+            .collect::<Vec<_>>()
+    );
+    let got = w.settle(8).await;
+    if let Some(plan) = w.w.node.load_acquisition(&w.id) {
+        let keys: Vec<String> = plan
+            .vault
+            .keys()
+            .unwrap_or_default()
+            .iter()
+            .map(|k| k.to_string()[..10].to_string())
+            .collect();
+        println!("RUN the winner's plan funds a vault for {keys:?}");
+    }
+    println!(
+        "RUN the claim is spent by {:?}",
+        w.net.chain.spender(w.claim).map(|t| t.compute_txid())
+    );
+    if let (Err(_), Some(tx)) = (&got, w.net.chain.spender(w.claim)) {
+        in_step(&w).await;
+        let op = drafted(
+            &w,
+            OutPoint::new(tx.compute_txid(), 0),
+            tx.output[0].value.to_sat(),
+        );
+        println!(
+            "RUN a former member asked to cosign that QuorumBegin: {:?}",
+            cosign_refusal(&w, &op).await
+        );
+        // the members caught up: the winner's own rotation again
+        match w.settle(4).await {
+            Ok(qb) => {
+                let (_, _, _, members) = w.vault_of(&qb);
+                println!(
+                    "RUN then the winner's QuorumBegin seats {:?}",
+                    members
+                        .iter()
+                        .map(|m| m.to_string()[..10].to_string())
+                        .collect::<Vec<_>>()
+                );
+                let held = w.w.ledger(&w.id).history;
+                let all = w.w.node.handler.complete_history(&w.id, held);
+                if let Some(u) = all.iter().rev().find(|u| {
+                    matches!(
+                        LedgerOperation::tlv_decode(&u.message),
+                        Ok(LedgerOperation::QuorumBegin { .. })
+                    )
+                }) {
+                    println!(
+                        "RUN cosigned by {:?}",
+                        u.cosignatures
+                            .iter()
+                            .map(|c| c.cosigner_pubkey.to_string()[..10].to_string())
+                            .collect::<Vec<_>>()
+                    );
+                }
+            }
+            Err(e) => println!("RUN still no QuorumBegin: {e}"),
+        }
+    }
+    match &got {
+        Ok(qb) => {
+            let (_, _, _, members) = w.vault_of(qb);
+            let names: Vec<String> = members
+                .iter()
+                .map(|m| m.to_string()[..10].to_string())
+                .collect();
+            println!("RUN the winner's QuorumBegin seats {names:?}");
+            println!(
+                "RUN former members: {:?}",
+                w.ms.iter()
+                    .map(|m| m.pk().to_string()[..10].to_string())
+                    .collect::<Vec<_>>()
+            );
+            let held = w.w.ledger(&w.id).history;
+            let all = w.w.node.handler.complete_history(&w.id, held);
+            if let Some(u) = all.iter().rev().find(|u| {
+                matches!(
+                    LedgerOperation::tlv_decode(&u.message),
+                    Ok(LedgerOperation::QuorumBegin { .. })
+                )
+            }) {
+                println!(
+                    "RUN cosigned by {:?}",
+                    u.cosignatures
+                        .iter()
+                        .map(|c| c.cosigner_pubkey.to_string()[..10].to_string())
+                        .collect::<Vec<_>>()
+                );
+            }
+        }
+        Err(e) => println!("RUN no QuorumBegin: {e}"),
+    }
 }
