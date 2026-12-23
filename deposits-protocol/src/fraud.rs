@@ -34,7 +34,7 @@ use serde::{Deserialize, Serialize};
 ///
 /// This is the hashable part — `proof_hash()` produces the 32-byte value
 /// that gets embedded into a ledger chain.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct FraudProof {
     /// Type of fraud being proven.
     pub proof_type: FraudProofType,
@@ -44,6 +44,50 @@ pub struct FraudProof {
     pub ledger_id: String,
     /// Evidence specific to the proof type.
     pub evidence: FraudEvidence,
+}
+
+/// Why a proof's JSON is no proof by DEP-06 "Hex in a proof is lower-case".
+pub const UPPER_CASE_HEX: &str = "hex in a proof is lower-case";
+
+/// Whether a string of `v`, at any depth, is hex digits and nothing else, not empty, and has a
+/// digit in upper case. By what the string holds, not by the field it is in: both programs refuse
+/// the same set.
+fn has_upper_case_hex(v: &serde_json::Value) -> bool {
+    match v {
+        serde_json::Value::String(s) => {
+            !s.is_empty()
+                && s.bytes().all(|b| b.is_ascii_hexdigit())
+                && s.bytes().any(|b| b.is_ascii_uppercase())
+        }
+        serde_json::Value::Array(a) => a.iter().any(has_upper_case_hex),
+        serde_json::Value::Object(o) => o.values().any(has_upper_case_hex),
+        _ => false,
+    }
+}
+
+/// The one place a proof is read from JSON (a broadcast's, a `DisputeEnter`'s carried proof, an
+/// `ObligationRecord`'s, a proof another carries): the rule is on the JSON, before anything is read
+/// from it, and nothing lower-cases and goes on. Two texts that differ in the case of a hex digit
+/// were one fault with two proof hashes, and for a field `same_fault` does not write one way, two
+/// faults.
+impl<'de> Deserialize<'de> for FraudProof {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        #[derive(Deserialize)]
+        struct Read {
+            proof_type: FraudProofType,
+            accused: String,
+            ledger_id: String,
+            evidence: FraudEvidence,
+        }
+        let v = serde_json::Value::deserialize(d)?;
+        if has_upper_case_hex(&v) {
+            return Err(D::Error::custom(UPPER_CASE_HEX));
+        }
+        let Read { proof_type, accused, ledger_id, evidence } =
+            serde_json::from_value(v).map_err(D::Error::custom)?;
+        Ok(FraudProof { proof_type, accused, ledger_id, evidence })
+    }
 }
 
 /// The five types of fraud from the protocol specification.

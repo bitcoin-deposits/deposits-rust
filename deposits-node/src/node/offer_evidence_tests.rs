@@ -945,8 +945,9 @@ async fn a_payment_named_as_the_watch_reads_it_is_credited_once() {
 }
 
 /// One uncredited payment, its proof on the relays under both forms of the accused's key (DEP-06
-/// "The accused is a party, not 33 bytes") and with its txid in capitals, the form that is not as
-/// made heard first: one `DisputeEnter`, one `ObligationRecord`, one arm.
+/// "The accused is a party, not 33 bytes"), the form that is not as made heard first, and once more
+/// with its txid in capitals, which is no proof (DEP-06 "Hex in a proof is lower-case": read as one
+/// it was a second record of the payment): one `DisputeEnter`, one `ObligationRecord`, one arm.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn one_payment_proven_in_every_form_is_owed_once() {
     let mut w = World::new().await;
@@ -976,7 +977,10 @@ async fn one_payment_proven_in_every_form_is_owed_once() {
         stranger.broadcast_fraud_proof(&b).await.unwrap();
     }
     assert!(w.receives(&other).await, "the member disputes on the other form of the accused");
-    for p in [&made, &capitals, &other, &made] {
+    let text = serde_json::to_string(&capitals).unwrap();
+    let read = serde_json::from_str::<FraudProof>(&text);
+    assert!(read.is_err_and(|e| e.to_string().contains(deposits_core::fraud::UPPER_CASE_HEX)));
+    for p in [&made, &other, &made] {
         w.m.node.auto_rearm_disputes().await;
         w.net.mine(1, &[&w.m]);
         w.receives(p).await;

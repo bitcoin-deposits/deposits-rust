@@ -697,10 +697,15 @@ fn the_winners_acquire_is_not_hidden_by_a_losers() {
     assert_eq!(binds_round(&vault, &found[1].0), Some(1), "the winner's");
 }
 
-/// A stranger's parity copy of every arm, beside the arms and before them: as the CLI reads a
-/// dispute ([`super::armers::cli_dispute`]) each disputant is one armer, under the key its arm is
-/// signed with, which is the key its replacement collateral's script is made of
-/// (`recovery refund`).
+/// A stranger's parity copy of every arm on the relay, as the CLI reads a dispute
+/// ([`super::armers::cli_dispute`]) and cuts its armers (`eligible_armers`): what `recovery refund`
+/// and the lottery commands build a transaction from. Beside the arms, before them or after, the
+/// participants are the disputants under the keys their arms are signed with, each with its one
+/// replacement collateral. (Before the read took one update per update the cut already left the
+/// copies out, as armers that never entered; they were armers only to `collect_armers`.) With an arm
+/// on the relay ONLY under the other form of its signer's key, which is all a member seated under
+/// one form and signing under the other is to a reader, the armer is the member as the ledger seats
+/// it; read as it came there was no participant at all, and the command stopped.
 #[test]
 fn a_copy_of_an_arm_is_no_second_armer() {
     let f = Fixture::load();
@@ -714,28 +719,34 @@ fn a_copy_of_an_arm_is_no_second_armer() {
     };
     for which in ["first", "second"] {
         let arms = f.arms(which);
-        let mut want: Vec<String> = arms.iter().map(|u| u.operator_id.to_string()).collect();
-        want.sort();
-        let mut ups: Vec<SignedLedgerUpdate> = arms.iter().map(copy).collect();
-        ups.extend(f.then(which));
         let chain = f.at(u32::MAX);
-        let read = super::armers::cli_dispute(&chain, ups, None).updates;
-        let mut got: Vec<String> =
-            collect_armers(&read).iter().map(|a| a.key.to_string()).collect();
-        got.sort();
-        assert_eq!(got, want, "{which}");
+        // (key, collateral outpoint) of each participant after the cut, and how many were collected
+        let cut = |ups: Vec<SignedLedgerUpdate>| {
+            let read = super::armers::cli_dispute(&chain, ups, None).updates;
+            let set = super::armers::eligible_armers(&chain, &read, None).unwrap();
+            let mut got: Vec<(String, Option<([u8; 32], u32)>)> = (set.participants.iter())
+                .map(|a| (a.key.to_string(), a.collateral.as_ref().map(|c| (c.txid, c.vout))))
+                .collect();
+            got.sort();
+            (got, set.excluded.len(), collect_armers(&read).len())
+        };
+        let (want, excluded, collected) = cut(f.then(which));
+        let mut keys: Vec<String> = arms.iter().map(|u| u.operator_id.to_string()).collect();
+        keys.sort();
+        assert_eq!(want.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>(), keys, "{which}");
+        assert!(want.iter().all(|(_, c)| c.is_some()), "{which}: each pledged a collateral");
+        assert_eq!((excluded, collected), (0, keys.len()), "{which}");
 
-        // An arm that is on the relays only under the other form of its signer's key (a member
-        // seated under one form whose node signs under the other is nothing else to a reader): the
-        // armer is the member as the ledger seats it.
+        let mut before: Vec<SignedLedgerUpdate> = arms.iter().map(copy).collect();
+        before.extend(f.then(which));
+        let mut after = f.then(which);
+        after.extend(arms.iter().map(copy));
         let hashes: Vec<[u8; 32]> = arms.iter().map(|u| u.chain_hash()).collect();
         let only: Vec<SignedLedgerUpdate> = (f.then(which).iter())
             .map(|u| if hashes.contains(&u.chain_hash()) { copy(u) } else { u.clone() })
             .collect();
-        let read = super::armers::cli_dispute(&chain, only, None).updates;
-        let mut got: Vec<String> =
-            collect_armers(&read).iter().map(|a| a.key.to_string()).collect();
-        got.sort();
-        assert_eq!(got, want, "{which}, only the other form");
+        for (how, ups) in [("copies first", before), ("copies last", after), ("only copies", only)] {
+            assert_eq!(cut(ups), (want.clone(), 0, keys.len()), "{which}, {how}");
+        }
     }
 }

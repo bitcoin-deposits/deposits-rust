@@ -2069,7 +2069,7 @@ impl Node {
                                 )));
                             }
                             Ok(_) => {
-                                seen.push((txid.to_ascii_lowercase(), *vout));
+                                seen.push((txid.clone(), *vout));
                                 if let Ok(j) = serde_json::to_vec(&p) {
                                     proofs.push(j);
                                 }
@@ -2108,7 +2108,7 @@ impl Node {
                             txid,
                             vout,
                             ..
-                        } => Some((txid.to_ascii_lowercase(), vout)),
+                        } => Some((txid, vout)),
                         _ => None,
                     });
                 if let Some(k) = key {
@@ -3877,15 +3877,13 @@ impl Node {
             let FraudEvidence::UncreditedOnchain { txid, vout, .. } = &b.proof.evidence else {
                 continue;
             };
-            // One payment is one payment however its txid is written (hex is read without regard
-            // to case).
-            if b.proof.ledger_id != ledger_id || seen.contains(&(txid.to_ascii_lowercase(), *vout)) {
+            if b.proof.ledger_id != ledger_id || seen.contains(&(txid.clone(), *vout)) {
                 continue;
             }
             if deposits_core::fraud::verify_uncredited_onchain(&b.proof, history, &*self.wallet)
                 .is_ok()
             {
-                seen.push((txid.to_ascii_lowercase(), *vout));
+                seen.push((txid.clone(), *vout));
                 if let Ok(j) = serde_json::to_vec(&b.proof) {
                     out.push(j);
                 }
