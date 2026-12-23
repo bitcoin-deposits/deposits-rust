@@ -2141,6 +2141,21 @@ impl DepositsHandler {
         split_msats: Option<(u64, u64)>,
         outpoint: Option<String>,
     ) -> Arc<RwLock<Ledger>> {
+        self.try_get_or_create_ledger_with_outpoint(operator, reserves_address, split_msats, outpoint)
+            .expect("the LedgerOpen of a new ledger of ours is signed")
+    }
+
+    /// [`Self::get_or_create_ledger_with_outpoint`], for a caller that can be refused: the signer
+    /// may refuse the LedgerOpen of a ledger of ours (a signed mark of this very ledger, whose
+    /// data dir is gone: its sequence 0 is used). The ledger is then not held, and the refusal
+    /// is the error.
+    pub fn try_get_or_create_ledger_with_outpoint(
+        &self,
+        operator: PublicKey,
+        reserves_address: String,
+        split_msats: Option<(u64, u64)>,
+        outpoint: Option<String>,
+    ) -> Result<Arc<RwLock<Ledger>>, String> {
         use deposits_core::types::LedgerState;
 
         // Get current block height for genesis_block
@@ -2205,8 +2220,13 @@ impl DepositsHandler {
                     ledger_guard.append_operation_with_block(operation, genesis_block, genesis_hash)
                 {
                     tracing::error!("Failed to append LedgerOpen: {:?}", e);
-                } else {
-                    self.sign_ledger_update(&mut ledger_guard);
+                } else if let Err(e) = self.sign_ledger_update(&mut ledger_guard) {
+                    drop(ledger_guard);
+                    ledgers.remove(&ledger_id);
+                    return Err(format!(
+                        "ledger {} is not opened: its LedgerOpen was not signed: {e}",
+                        &ledger_id[..16.min(ledger_id.len())]
+                    ));
                 }
             }
 
@@ -2223,7 +2243,7 @@ impl DepositsHandler {
             }
         }
 
-        ledger
+        Ok(ledger)
     }
 
     /// Read the chain tip (last sequence_number and content_hash) from the JSONL file on disk.
@@ -3828,15 +3848,13 @@ impl DepositsHandler {
     /// operator_digest` for the layout and the rationale
     /// (closes the `message ↔ cosignatures` boundary ambiguity and
     /// adds domain separation against cross-protocol sig replay).
-    fn sign_ledger_update(&self, ledger: &mut Ledger) {
+    fn sign_ledger_update(&self, ledger: &mut Ledger) -> Result<(), deposits_signer_api::SignerError> {
         let ledger_id = ledger.ledger_id();
         if let Some(update) = ledger.history.last_mut() {
             let digest = update.operator_digest();
             let ctx = SignContext::operator_update(ledger_id, update.sequence_number);
-            let sig = self
-                .signer
-                .bip340_sign(&ctx, &digest)
-                .expect("LocalSigner cannot fail; RemoteSigner errors propagate when wired");
+            // a signer refuses: its policy (a sequence at or below its mark), or it is gone
+            let sig = self.signer.bip340_sign(&ctx, &digest)?;
 
             update.operator_signature = sig;
             tracing::debug!("Signed update seq={}", update.sequence_number);
@@ -3845,6 +3863,7 @@ impl DepositsHandler {
         // Finalize state.hash = chain_hash = SHA256(content_hash || operator_signature)
         // so the next append_operation uses chain_hash as prev_hash (per protocol spec).
         ledger.finalize_chain_hash();
+        Ok(())
     }
 
     /// Import a ledger from an export file (JSON or binary)

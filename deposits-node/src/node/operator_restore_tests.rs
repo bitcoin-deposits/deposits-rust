@@ -851,7 +851,7 @@ async fn a_mark_with_no_ledger_signs_nothing_on_it() {
         assert!(op2.node.get_ledger(&id).is_none());
         let first = remove(&net, &op2, &id, 4, 8).await;
         // its operator opens a ledger again, at the same block
-        let again = op2.node.open_ledger(None).map(|l| l.ledger_id_hex());
+        let again = op2.node.open_ledger(None).map(|l| l.ledger_id_hex()).map_err(|e| e.to_string());
         let opened = op2.node.get_ledger(&id).map(|l| {
             l.history.iter().map(|u| (u.sequence_number, u.verify_operator_signature().is_ok())).collect::<Vec<_>>()
         });
@@ -860,11 +860,16 @@ async fn a_mark_with_no_ledger_signs_nothing_on_it() {
         let twice = signed_twice(&id, &full, &held);
         eprintln!(
             "A MARK WITH NO LEDGER, marks kept {kept}: asked with no ledger {first:?}; opened again {:?} (the same id: {}), its updates (seq, signed) {opened:?}; asked then {second:?}; signed twice {twice:?}",
-            again.as_ref().map(|i| &i[..16]),
+            again.as_ref().map(|i| &i[..16]).map_err(|e| e.as_str()),
             again.as_ref().is_ok_and(|i| *i == id),
         );
         assert!(!first.0, "{first:?}");
         if kept {
+            assert!(
+                again.as_ref().is_err_and(|e| e.contains("requested seq=0, last signed=3")),
+                "{again:?}"
+            );
+            assert!(op2.node.get_ledger(&id).is_none(), "the refused ledger is not held");
             assert!(!second.0, "{second:?}");
             assert!(twice.is_empty(), "{twice:?}");
             assert!(

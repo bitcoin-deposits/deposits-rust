@@ -78,12 +78,15 @@ impl Node {
         // the activation tx; carry zeros in the handshake.
         let (funding_txid, funding_vout) = ([0u8; 32], 0u16);
 
-        let ledger_arc = self.handler.get_or_create_ledger_with_outpoint(
-            self.node_id,
-            reserves_id.clone(),
-            Some((reserves_msats, collateral_msats)),
-            None,
-        );
+        let ledger_arc = self
+            .handler
+            .try_get_or_create_ledger_with_outpoint(
+                self.node_id,
+                reserves_id.clone(),
+                Some((reserves_msats, collateral_msats)),
+                None,
+            )
+            .map_err(Error::Protocol)?;
 
         // Update state, get ledger_id
         let ledger_id = {

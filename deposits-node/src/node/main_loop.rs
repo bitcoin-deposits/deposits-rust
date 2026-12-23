@@ -1860,10 +1860,9 @@ impl Node {
         // and only now is anything signed on it
         if self.handler.own_ledger_read(ledger_id, &read) {
             // the relays hold nothing of it and the data dir is whole: what we hold, to them
-            let ours: Vec<deposits_core::SignedLedgerUpdate> = self
-                .get_ledger(ledger_id)
-                .map(|l| l.history)
-                .unwrap_or_default();
+            // all of it, from the log: memory holds only the newest updates of a long ledger, and
+            // a relay given those alone holds a ledger nobody can read from its start
+            let ours: Vec<deposits_core::SignedLedgerUpdate> = self.handler.whole_replica(ledger_id);
             for u in &ours {
                 if let Err(e) = self.nostr.broadcast_ledger_update_at(u, None).await {
                     tracing::warn!(
