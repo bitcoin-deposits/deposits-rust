@@ -772,3 +772,106 @@ async fn marks_as_old_as_the_backup_vouch_for_the_used_sequence() {
     let line = crate::signed_marks::inside_the_data_dir(&op2.node.data_dir.join("anti_equivocation.json"));
     assert!(line.contains("must never bring this file back older") && line.contains("--signed-marks"));
 }
+
+/// A wiped relay is given the ledger from its start, read from the log: memory holds only the
+/// newest updates of a long ledger (here: the last one), and a relay sent those alone would hold
+/// a ledger no judge can read. The key is in the daemon and its signed marks are at the tip.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_wiped_relay_is_given_the_whole_ledger_from_the_log_not_from_memory() {
+    let (net, op, id, full) = alone(false).await;
+    super::test_net::lose(&net.relay, |_| true);
+    let (_net2, mut op2) = from_backup(&net, op, &id, &full, 0, Kept::Marks).await;
+    op2.keep_only_the_newest(&id);
+    assert_eq!(op2.ledger(&id).history.len(), 1);
+    op2.start().await;
+    let mut said = (false, String::new());
+    for _ in 0..6 {
+        said = remove(&net, &op2, &id, 4, 10).await;
+        if said.0 {
+            break;
+        }
+    }
+    eprintln!("A WIPED RELAY, marks in the daemon at the tip, memory holds 1 of 4: {said:?}");
+    assert!(said.0, "{said:?}");
+    tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+    let judge = net.node(77).await;
+    let mut back: Vec<u64> = judge
+        .node
+        .fetch_all_ledger_updates_paginated(&id)
+        .await
+        .iter()
+        .map(|u| u.sequence_number)
+        .collect();
+    back.sort();
+    eprintln!("A WIPED RELAY: the relay holds sequences {back:?}");
+    assert_eq!(back, vec![0, 1, 2, 3, 4], "the ledger from its start");
+}
+
+/// A mark with no ledger: the data dir is gone, the signed marks are not. The node holds no
+/// ledger and answers nothing on it; and if its operator opens a ledger again at the same block
+/// (the same id: operator, the synthetic reserves id, the height), the mark stands at every
+/// signature there: nothing is signed at or below it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_mark_with_no_ledger_signs_nothing_on_it() {
+    for kept in [true, false] {
+        let net = super::test_net::TestNet::new(100).await;
+        let mut op = net.node(1).await;
+        let id = op.node.open_ledger(None).unwrap().ledger_id_hex();
+        op.start().await;
+        for u in &op.ledger(&id).history {
+            op.node.nostr.broadcast_ledger_update_at(u, None).await.unwrap();
+        }
+        for n in [1, 2, 3] {
+            let r = remove(&net, &op, &id, n, 20).await;
+            assert!(r.0, "{}", r.1);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        let full = op.ledger(&id).history;
+        assert_eq!(full.len(), 4);
+        let marks = std::fs::read(op.node.data_dir.join("anti_equivocation.json")).unwrap();
+        let gone = std::sync::Arc::downgrade(&op.node);
+        drop(op);
+        for n in 0.. {
+            if gone.upgrade().is_none() {
+                break;
+            }
+            assert!(n < 300, "the first machine is still there");
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        // the second machine: nothing but (with `kept`) the marks
+        let net2 = net.on(net.relay.clone());
+        let dir = net2.config(1).data_dir;
+        std::fs::create_dir_all(&dir).unwrap();
+        if kept {
+            std::fs::write(dir.join("anti_equivocation.json"), &marks).unwrap();
+        }
+        let mut op2 = net2.node(1).await;
+        op2.start().await;
+        op2.node.catch_up_owned_ledgers_at_startup().await;
+        assert!(op2.node.get_ledger(&id).is_none());
+        let first = remove(&net, &op2, &id, 4, 8).await;
+        // its operator opens a ledger again, at the same block
+        let again = op2.node.open_ledger(None).map(|l| l.ledger_id_hex());
+        let opened = op2.node.get_ledger(&id).map(|l| {
+            l.history.iter().map(|u| (u.sequence_number, u.verify_operator_signature().is_ok())).collect::<Vec<_>>()
+        });
+        let second = remove(&net, &op2, &id, 4, 8).await;
+        let held = op2.node.get_ledger(&id).map(|l| l.history).unwrap_or_default();
+        let twice = signed_twice(&id, &full, &held);
+        eprintln!(
+            "A MARK WITH NO LEDGER, marks kept {kept}: asked with no ledger {first:?}; opened again {:?} (the same id: {}), its updates (seq, signed) {opened:?}; asked then {second:?}; signed twice {twice:?}",
+            again.as_ref().map(|i| &i[..16]),
+            again.as_ref().is_ok_and(|i| *i == id),
+        );
+        assert!(!first.0, "{first:?}");
+        if kept {
+            assert!(!second.0, "{second:?}");
+            assert!(twice.is_empty(), "{twice:?}");
+            assert!(
+                held.iter().all(|u| u.verify_operator_signature().is_err()
+                    || full.iter().any(|f| f.content_hash == u.content_hash)),
+                "nothing new is signed at or below the mark"
+            );
+        }
+    }
+}
