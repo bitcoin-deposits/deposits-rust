@@ -437,6 +437,9 @@ pub fn delegation_names_at(
 /// How many of one quorum member's challenge answers are read, newest first: a member publishes one
 /// per rung of each confiscation and re-arm spend it signs.
 pub const ANSWERS_PER_MEMBER: usize = 64;
+/// How many of a member's events of one kind of act a judge reads, at most, to get past others'
+/// updates published under its key with the plain label: what lies below is at its own loss.
+pub const COPIES_READ: usize = 2_000;
 /// How many are read of everyone who is not a member, together.
 pub const ANSWERS_OF_OTHERS: usize = 32;
 /// And at most about this much of one member's. The longest on record, all the pieces of one spend's
@@ -5753,6 +5756,8 @@ impl NostrTransport {
     /// fills either: a member enters a dispute once and arms once a round, and one act is enough. So
     /// what fills them under its key, junk or copies, is its own doing and hides only its own: a
     /// read that reached the bound is read for an answer; only one a relay did not give is none.
+    /// Another's authentic updates under its key are read past, to [`COPIES_READ`]: an operator
+    /// republishing its ledger's chain publishes them so, the members' entries and arms among them.
     /// Everyone else's, re-sent ones too, are read as far as they come, or any friend of the
     /// accused's could hold the verdict off.
     pub async fn fetch_dispute_acts(
@@ -5776,8 +5781,22 @@ impl NostrTransport {
             let signed = |u: &deposits_protocol::types::SignedLedgerUpdate| u.operator_id.x_only_public_key().0.serialize() == *m;
             for kind in DISPUTE_ACTS {
                 let own = filter.clone().custom_tag(TAG_OP_TYPE, [kind.to_string()]).author(key);
-                let got = read_whole(&self.history_client, &own, ANSWERS_PER_MEMBER, ANSWER_BYTES_PER_MEMBER).await?;
-                out.extend(got.events.iter().filter_map(decode).filter(signed));
+                // Past another's updates published under its key with the plain label, as far as
+                // COPIES_READ (review 2026-12-22): an operator republishing its ledger's chain
+                // publishes those, a former winner's entry and arms among them. Junk is not passed.
+                let mut bound = ANSWERS_PER_MEMBER;
+                loop {
+                    let got = read_whole(&self.history_client, &own, bound, ANSWER_BYTES_PER_MEMBER).await?;
+                    let authentic: Vec<_> = got.events.iter().filter_map(decode).collect();
+                    let others = authentic.iter().filter(|u| !signed(u)).count();
+                    let its: Vec<_> = authentic.into_iter().filter(|u| signed(u)).collect();
+                    let enough = its.len() >= ANSWERS_PER_MEMBER || others == 0;
+                    if got.finished || enough || bound >= COPIES_READ {
+                        out.extend(its);
+                        break;
+                    }
+                    bound = (bound * 2).max(ANSWERS_PER_MEMBER + others).min(COPIES_READ);
+                }
             }
         }
         let everyone = filter.custom_tag(TAG_OP_TYPE, labels_with_resent(&DISPUTE_ACTS)).limit(500);
