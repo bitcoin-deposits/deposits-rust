@@ -13,13 +13,16 @@ fn vector(name: &str) -> serde_json::Value {
     serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
 }
 
-fn plain(ws: &[deposits_core::seat_warnings::SeatWarning]) -> Vec<(String, u64, Vec<String>)> {
+fn plain(
+    ws: &[deposits_core::seat_warnings::SeatWarning],
+) -> Vec<(String, u64, Vec<String>, Option<u64>)> {
     ws.iter()
         .map(|w| {
             (
                 w.kind.name().to_string(),
                 w.seq,
                 w.keys.iter().map(|k| hex::encode(k.serialize())).collect(),
+                w.block.map(u64::from),
             )
         })
         .collect()
@@ -54,7 +57,7 @@ fn whose_stage_carries_its_members_consent_and_member_response() {
 fn what_a_wallet_warns_of_in_the_quorums_a_chain_seats() {
     let v = vector("seat_warnings.json");
     let cases = v["cases"].as_array().unwrap();
-    assert_eq!(cases.len(), 6);
+    assert_eq!(cases.len(), 7);
     for c in cases {
         let name = c["name"].as_str().unwrap();
         let id = c["ledger_id"].as_str().unwrap();
@@ -64,7 +67,7 @@ fn what_a_wallet_warns_of_in_the_quorums_a_chain_seats() {
             .iter()
             .map(|h| U::tlv_decode(&hex::decode(h.as_str().unwrap()).unwrap()).unwrap())
             .collect();
-        let want: Vec<(String, u64, Vec<String>)> = c["warnings"]
+        let want: Vec<(String, u64, Vec<String>, Option<u64>)> = c["warnings"]
             .as_array()
             .unwrap()
             .iter()
@@ -78,6 +81,7 @@ fn what_a_wallet_warns_of_in_the_quorums_a_chain_seats() {
                         .iter()
                         .map(|k| k.as_str().unwrap().to_string())
                         .collect(),
+                    w["block"].as_u64(),
                 )
             })
             .collect();
@@ -128,4 +132,31 @@ fn each_warning_says_what_it_is_about() {
             && lines[2].contains("never seated")
     );
     assert!(lines.iter().all(|l| l.contains("seq 13")));
+}
+
+#[test]
+fn a_custodian_alone_is_said_with_how_long() {
+    let v = vector("seat_warnings.json");
+    let c = v["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "a dispute winner that has seated no quorum since its acquire")
+        .unwrap();
+    let us: Vec<U> = c["updates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| U::tlv_decode(&hex::decode(h.as_str().unwrap()).unwrap()).unwrap())
+        .collect();
+    let block = c["warnings"][0]["block"].as_u64().unwrap() as u32;
+    let ws = seat_warnings(&us, c["ledger_id"].as_str().unwrap());
+    assert_eq!(ws.len(), 1);
+    let line = ws[0].line_at(Some(block + 300));
+    assert!(
+        line.contains(&format!(
+            "has not formed a quorum since block {block}, 300 blocks ago"
+        )) && line.contains("your balance is held by one key"),
+        "{line}"
+    );
 }

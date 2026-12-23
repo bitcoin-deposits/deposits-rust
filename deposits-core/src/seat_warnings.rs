@@ -22,6 +22,9 @@ pub enum SeatWarningKind {
     /// On a custodian's first `QuorumBegin` after a `DisputeAcquire`, the members the ledger never
     /// seated before, when they are more than half.
     WinnerStrangers,
+    /// The chain ends in a `DisputeAcquire` no `QuorumBegin` followed: its new custodian holds the
+    /// vault's worth alone, under one key, since the acquire's block.
+    CustodianAlone,
 }
 
 impl SeatWarningKind {
@@ -31,21 +34,29 @@ impl SeatWarningKind {
             Self::CustodianSeated => "custodian_seated",
             Self::Unconsented => "unconsented",
             Self::WinnerStrangers => "winner_strangers",
+            Self::CustodianAlone => "custodian_alone",
         }
     }
 }
 
-/// One warning: of the `QuorumBegin` at `seq`, about `keys`, in its order.
+/// One warning: of the `QuorumBegin` at `seq`, about `keys`, in its order; for
+/// [`SeatWarningKind::CustodianAlone`], of the acquire at `seq`, its custodian, and its `block`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SeatWarning {
     pub kind: SeatWarningKind,
     pub seq: u64,
     pub keys: Vec<PublicKey>,
+    pub block: Option<u32>,
 }
 
 impl SeatWarning {
     /// The sentence a wallet says.
     pub fn line(&self) -> String {
+        self.line_at(None)
+    }
+
+    /// The sentence a wallet says, at `height`, the height it goes by, if known.
+    pub fn line_at(&self, height: Option<u32>) -> String {
         let names = self
             .keys
             .iter()
@@ -70,6 +81,16 @@ impl SeatWarning {
             SeatWarningKind::WinnerStrangers => format!(
                 "the dispute winner's first QuorumBegin, at seq {seq}, seats {n} member{s} this ledger never seated before ({names})"
             ),
+            SeatWarningKind::CustodianAlone => {
+                let block = self.block.unwrap_or(0);
+                let ago = match height {
+                    Some(h) if h > block => format!(", {} blocks ago", h - block),
+                    _ => String::new(),
+                };
+                format!(
+                    "this ledger's custodian ({names}) has not formed a quorum since block {block}{ago}: your balance is held by one key"
+                )
+            }
         }
     }
 }
@@ -123,7 +144,7 @@ pub fn seat_stage_consented(
 
 /// What a wallet warns of in the quorums `chain` seats (the ledger's updates on its chain, any order, a
 /// custody reading's or the whole): for each `QuorumBegin`, by sequence, the warnings of
-/// [`SeatWarningKind`] in that order.
+/// [`SeatWarningKind`] in that order; last, [`SeatWarningKind::CustodianAlone`] when it applies.
 pub fn seat_warnings(chain: &[SignedLedgerUpdate], ledger_id: &str) -> Vec<SeatWarning> {
     let Ok(id) = hex::decode(ledger_id) else {
         return Vec::new();
@@ -145,6 +166,7 @@ pub fn seat_warnings(chain: &[SignedLedgerUpdate], ledger_id: &str) -> Vec<SeatW
         (&[u8; 64], Option<&Vec<u8>>, Option<&[u8; 64]>),
     > = HashMap::new();
     let mut acquired = false;
+    let mut alone: Option<SeatWarning> = None;
     let mut out = Vec::new();
     let decoded: Vec<Option<LedgerOperation>> = us
         .iter()
@@ -172,7 +194,15 @@ pub fn seat_warnings(chain: &[SignedLedgerUpdate], ledger_id: &str) -> Vec<SeatW
                     ),
                 );
             }
-            Some(LedgerOperation::DisputeAcquire { .. }) => acquired = true,
+            Some(LedgerOperation::DisputeAcquire { new_custodian, .. }) => {
+                acquired = true;
+                alone = Some(SeatWarning {
+                    kind: SeatWarningKind::CustodianAlone,
+                    seq: u.sequence_number,
+                    keys: vec![*new_custodian],
+                    block: Some(u.block_height),
+                });
+            }
             Some(LedgerOperation::QuorumBegin { quorum_members, .. }) => {
                 let ms: Vec<PublicKey> = quorum_members.iter().map(|m| m.pubkey).collect();
                 let xs: Vec<XOnlyPublicKey> = ms.iter().map(x).collect();
@@ -182,6 +212,7 @@ pub fn seat_warnings(chain: &[SignedLedgerUpdate], ledger_id: &str) -> Vec<SeatW
                             kind,
                             seq: u.sequence_number,
                             keys,
+                            block: None,
                         });
                     }
                 };
@@ -227,6 +258,7 @@ pub fn seat_warnings(chain: &[SignedLedgerUpdate], ledger_id: &str) -> Vec<SeatW
                 }
                 before = xs.clone();
                 acquired = false;
+                alone = None;
                 seen.insert(x(&by));
                 seen.extend(xs);
                 stages.clear();
@@ -234,5 +266,6 @@ pub fn seat_warnings(chain: &[SignedLedgerUpdate], ledger_id: &str) -> Vec<SeatW
             _ => {}
         }
     }
+    out.extend(alone);
     out
 }

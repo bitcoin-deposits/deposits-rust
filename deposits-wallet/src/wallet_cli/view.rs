@@ -829,7 +829,7 @@ impl LedgerView {
     /// wallet warns of in a quorum", [`deposits_core::seat_warnings`]): said, nothing refused.
     pub fn seat_warnings(&self) -> Vec<String> {
         self.verified().map_or_else(Vec::new, |l| {
-            (deposits_core::seat_warnings::seat_warnings(&l.history, &self.ledger_id).iter()).map(|w| w.line()).collect()
+            (deposits_core::seat_warnings::seat_warnings(&l.history, &self.ledger_id).iter()).map(|w| w.line_at(Some(self.height()))).collect()
         })
     }
 
