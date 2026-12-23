@@ -848,6 +848,7 @@ impl TestNet {
             fast_poll: true,
             skip_nostr_verify: false,
             signer: None,
+            signed_marks: None,
             rotate_before_expiry_days: 3,
             hub: None,
         }

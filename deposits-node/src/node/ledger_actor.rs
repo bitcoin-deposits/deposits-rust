@@ -665,10 +665,18 @@ impl LedgerActor {
             let digest = staged.update.operator_digest();
             let ledger_id_bytes = self.ledger.read().unwrap().ledger_id();
             let ctx = SignContext::operator_update(ledger_id_bytes, staged.update.sequence_number);
-            staged.update.operator_signature = self
-                .signer
-                .bip340_sign(&ctx, &digest)
-                .map_err(|e| format!("operator sign failed: {}", e))?;
+            // a dispute fork is another's ledger at our fork's sequences (signed_marks)
+            let ours = self.ledger_id.len() == 64
+                && deposits_core::acceptance::same_party(
+                    &self.ledger.read().unwrap().operator_key(),
+                    &self.signer.pubkey(),
+                );
+            let sig = match ours {
+                true => self.signer.bip340_sign(&ctx, &digest),
+                false => self.signer.bip340_sign_on_fork(&ctx, &digest),
+            };
+            staged.update.operator_signature =
+                sig.map_err(|e| format!("operator sign failed: {}", e))?;
         }
 
         // 4. Apply on the shared ledger. `self.ledger` is the same

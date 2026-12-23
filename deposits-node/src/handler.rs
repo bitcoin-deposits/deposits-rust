@@ -4295,7 +4295,7 @@ impl DepositsHandler {
                         "its relays gave nothing of it (unreachable, or they do not hold it), and its signed mark (seq {n}) is not this data dir's tip (seq {tip}): nothing says this data dir is whole, not signing"
                     )),
                     Err(deposits_signer_api::SignerError::Unsupported(why)) => Some(format!(
-                        "its relays gave nothing of it (unreachable, or they do not hold it), and its signed mark cannot be asked for: {why}"
+                        "its relays gave nothing of it (unreachable, or they do not hold it), and no signed mark says this data dir is whole: {why}"
                     )),
                     Ok(None) => Some(
                         "its relays gave nothing of it (unreachable, or they do not hold it), and there is no signed mark for it: nothing says this data dir is whole, not signing"

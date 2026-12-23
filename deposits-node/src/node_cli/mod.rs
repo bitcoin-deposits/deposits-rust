@@ -492,6 +492,7 @@ pub fn parse_config(args: &[String]) -> Result<NodeConfig, String> {
     let mut signer_socket: Option<PathBuf> = None;
     let mut signer_pubkey: Option<bitcoin::secp256k1::PublicKey> = None;
     let mut rotate_before_expiry_days: u32 = 3;
+    let mut signed_marks: Option<PathBuf> = None;
     let mut hub_pubkey: Option<String> = None;
     let mut hub_relays: Vec<String> = Vec::new();
     let mut data_dir = dirs::home_dir()
@@ -614,6 +615,13 @@ pub fn parse_config(args: &[String]) -> Result<NodeConfig, String> {
                     bitcoin::secp256k1::PublicKey::from_slice(&bytes)
                         .map_err(|e| format!("--signer-pubkey: {}", e))?,
                 );
+            }
+            "--signed-marks" => {
+                i += 1;
+                if i >= args.len() {
+                    return Err("--signed-marks requires a path".to_string());
+                }
+                signed_marks = Some(PathBuf::from(&args[i]));
             }
             "--rotate-before-expiry-days" => {
                 i += 1;
@@ -759,6 +767,7 @@ pub fn parse_config(args: &[String]) -> Result<NodeConfig, String> {
         fast_poll,
         skip_nostr_verify,
         signer,
+        signed_marks,
         rotate_before_expiry_days,
         hub,
     })

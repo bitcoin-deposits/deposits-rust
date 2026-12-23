@@ -63,6 +63,11 @@ pub(crate) struct SeqState {
     /// `operator_ledger_id (hex) → max seq we've ever cosigned for it`.
     #[serde(default)]
     cosigner: HashMap<String, u64>,
+    /// `ledger_id (hex) → the sequence its operator mark was begun at` from a data dir's tip, by
+    /// a daemon that found no record ([`SeqPolicy::begin_operator`]). While the mark still
+    /// equals it, no signature stands behind the mark. Absent in records that never began one.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    begun: HashMap<String, u64>,
 }
 
 pub struct SeqPolicy {
@@ -140,6 +145,50 @@ impl SeqPolicy {
         }
     }
 
+    /// [`Self::load`] for a record that must not be mistaken: a file that is there and empty is
+    /// torn, not a record of nothing (`load` reads it as no marks at all).
+    pub fn load_strict(path: impl Into<PathBuf>) -> Result<Self, PolicyError> {
+        let path = path.into();
+        if path.exists() && fs::read_to_string(&path)?.trim().is_empty() {
+            return Err(PolicyError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "the file is empty",
+            )));
+        }
+        Self::load(path)
+    }
+
+    /// Whether the record's file is there.
+    pub fn on_disk(&self) -> bool {
+        self.path.exists()
+    }
+
+    /// Whether the operator mark of `ledger_id` is only where [`Self::begin_operator`] put it:
+    /// nothing has been signed past it.
+    pub fn operator_mark_is_begun(&self, ledger_id: &[u8; 32]) -> bool {
+        let guard = self.state.lock().expect("policy mutex poisoned");
+        let key = hex::encode(ledger_id);
+        guard.begun.get(&key).is_some_and(|b| guard.operator.get(&key) == Some(b))
+    }
+
+    /// Every ledger with an operator mark, and the mark.
+    pub fn operator_marks(&self) -> Vec<(String, u64)> {
+        let guard = self.state.lock().expect("policy mutex poisoned");
+        guard.operator.iter().map(|(k, v)| (k.clone(), *v)).collect()
+    }
+
+    /// Begin the record of `ledger_id` at `seq` where it has none (a data dir older than the
+    /// record's file), and write it.
+    pub fn begin_operator(&self, ledger_id: &[u8; 32], seq: u64) -> Result<(), PolicyError> {
+        let mut guard = self.state.lock().expect("policy mutex poisoned");
+        let key = hex::encode(ledger_id);
+        if !guard.operator.contains_key(&key) {
+            guard.operator.insert(key.clone(), seq);
+            guard.begun.insert(key, seq);
+        }
+        self.persist_unlocked(&guard)
+    }
+
     /// The highest sequence signed as the operator of `ledger_id`, if any.
     pub fn operator_mark(&self, ledger_id: &[u8; 32]) -> Option<u64> {
         let guard = self.state.lock().expect("policy mutex poisoned");
@@ -158,6 +207,10 @@ impl SeqPolicy {
             f.sync_all()?;
         }
         fs::rename(&tmp, &self.path)?;
+        // the rename too: a mark that is not on disk when the signature leaves is no mark
+        if let Some(dir) = self.path.parent().filter(|d| !d.as_os_str().is_empty()) {
+            fs::File::open(dir)?.sync_all()?;
+        }
         Ok(())
     }
 

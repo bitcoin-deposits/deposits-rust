@@ -72,6 +72,7 @@ pub use deposits_nostr as nostr;
 pub mod operator_drips;
 pub mod operator_policy;
 pub mod remote_signer;
+pub mod signed_marks;
 // deposits-node/src/cli was split: nostr_commands + recovery moved to
 // node_cli/; handlers.rs was dead code (zero callers) and got deleted.
 pub mod wallet;

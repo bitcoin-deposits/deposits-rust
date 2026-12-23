@@ -492,3 +492,25 @@ async fn a_rotation_splices_in_a_coin_of_the_custodians_key() {
 async fn a_rotation_splices_in_a_coin_of_the_custodians_key_in_its_other_form() {
     splices_a_coin_of_its_key(true).await;
 }
+
+/// The custodian of a ledger it won keeps a signed mark of it as of its own: the highest sequence
+/// it has signed on it as its operator (`signed_marks`), its dispute fork's updates not counted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_custodian_keeps_the_signed_mark_of_the_ledger_it_won() {
+    use deposits_signer_api::Signer as _;
+    let w = World::new(4, 2_000_000_000, 49_000_000).await;
+    rotates_again(&w).await;
+    let l = w.w.ledger(&w.id);
+    let last_of_ours = l
+        .history
+        .iter()
+        .rfind(|u| deposits_core::acceptance::same_party(&u.operator_id, &w.w.pk()))
+        .unwrap()
+        .sequence_number;
+    assert_eq!(last_of_ours, l.state.sequence);
+    let mark = w.w.node.handler.signer.operator_mark(&l.ledger_id()).unwrap();
+    assert_eq!(mark, Some(l.state.sequence), "the mark is its tip");
+    let ctx = deposits_signer_api::SignContext::operator_update(l.ledger_id(), l.state.sequence);
+    let e = w.w.node.handler.signer.bip340_sign(&ctx, &[7; 32]).unwrap_err();
+    assert!(e.to_string().contains("seq regression"), "{e}");
+}

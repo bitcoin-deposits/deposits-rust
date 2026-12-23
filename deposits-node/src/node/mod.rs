@@ -97,6 +97,11 @@ pub struct NodeConfig {
     /// watch-only descriptor split is its own follow-up.
     pub signer: Option<RemoteSignerConfig>,
 
+    /// Where a daemon that holds its own key keeps its signed marks
+    /// (`crate::signed_marks`); `None`: `anti_equivocation.json` in the data dir. Kept where the
+    /// data dir's backups are not, it is what says a restored data dir is behind.
+    pub signed_marks: Option<PathBuf>,
+
     /// How many days before `quorum_expiry` the daemon should auto-rotate
     /// the quorum. The auto-refresh task triggers when
     /// `current_block + rotate_before_expiry_days × 144 ≥ quorum_expiry`,

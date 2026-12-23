@@ -300,6 +300,18 @@ pub trait Signer: Send + Sync {
         ))
     }
 
+    /// [`Self::bip340_sign`] for an update of a dispute fork: the daemon signs it in the operator
+    /// role of another's ledger, at sequences of its own fork, and a record of the ledgers it
+    /// operates kept in the daemon does not count it. A signer that makes no such difference
+    /// (deposits-signer) signs it as any other.
+    fn bip340_sign_on_fork(
+        &self,
+        ctx: &SignContext,
+        digest: &[u8; 32],
+    ) -> Result<[u8; 64], SignerError> {
+        self.bip340_sign(ctx, digest)
+    }
+
     /// The highest sequence this signer has signed as the operator of `ledger_id`, from a record
     /// that outlives the daemon's data dir (deposits-signer's `SeqPolicy`); `Ok(None)`: it keeps
     /// such a record and has none for this ledger. `Unsupported`: it keeps no record (a key held

@@ -408,32 +408,42 @@ fn signed_twice(id: &str, full: &[SignedLedgerUpdate], signed: &[SignedLedgerUpd
     out
 }
 
+/// What the second machine has of the first's record of what it signed.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Kept {
+    /// Nothing: a key held in the daemon, its signed marks gone with the data dir.
+    Nothing,
+    /// A deposits-signer that outlived the data dir, with its `anti_equivocation.json`.
+    Signer,
+    /// A key held in the daemon, its signed marks file kept.
+    Marks,
+    /// That file cut off in the middle.
+    Torn,
+    /// That file there and empty.
+    Empty,
+}
+
 /// (Set the relay as the second machine is to find it first: a node subscribes as it is made.)
 /// A second machine for the operator's key on `net`'s relay, started from a data dir that holds
-/// its ledger less the last `short` updates; with `signer`, its deposits-signer's record
-/// (`anti_equivocation.json`) as the first machine left it.
+/// its ledger less the last `short` updates, and `kept` of the first's signed record.
 async fn from_backup(
     net: &super::test_net::TestNet,
     old: TestNode,
     id: &str,
     full: &[SignedLedgerUpdate],
     short: usize,
-    signer: bool,
+    kept: Kept,
 ) -> (super::test_net::TestNet, TestNode) {
     let net2 = net.on(net.relay.clone());
     let l = old.ledger(id);
     let dir = net2.config(1).data_dir;
     std::fs::create_dir_all(&dir).unwrap();
-    if signer {
-        std::fs::copy(old.node.data_dir.join("anti_equivocation.json"), dir.join("anti_equivocation.json"))
-            .unwrap();
-    }
+    let marks = std::fs::read(old.node.data_dir.join("anti_equivocation.json"));
     // the first machine is gone before the second exists: one that still ran would answer it
     let gone = std::sync::Arc::downgrade(&old.node);
     drop(old);
     for n in 0.. {
         if gone.upgrade().is_none() {
-            eprintln!("the first machine was gone after {n} x 100 ms");
             break;
         }
         assert!(n < 300, "the first machine is still there");
@@ -448,9 +458,21 @@ async fn from_backup(
             updates: full[..full.len() - short].to_vec(),
         });
     }
-    let op2 = match signer {
-        true => net2.node_with_signer(1).await,
-        false => net2.node(1).await,
+    // (the node that wrote the backup began a record of its own: the first machine's replaces it)
+    let file = dir.join("anti_equivocation.json");
+    let _ = std::fs::remove_file(&file);
+    match kept {
+        Kept::Nothing => {}
+        Kept::Signer | Kept::Marks => std::fs::write(&file, marks.expect("the first machine's record")).unwrap(),
+        Kept::Torn => {
+            let m = marks.expect("the first machine's record");
+            std::fs::write(&file, &m[..m.len() / 2]).unwrap()
+        }
+        Kept::Empty => std::fs::write(&file, b"").unwrap(),
+    }
+    let op2 = match kept {
+        Kept::Signer => net2.node_with_signer(1).await,
+        _ => net2.node(1).await,
     };
     (net2, op2)
 }
@@ -465,7 +487,7 @@ async fn with_relays_that_hold_nothing_the_signers_mark_says_whether_the_dir_is_
     // the mark is our tip
     let (net, op, id, full) = alone(true).await;
     super::test_net::lose(&net.relay, |_| true);
-    let (net2, mut op2) = from_backup(&net, op, &id, &full, 0, true).await;
+    let (net2, mut op2) = from_backup(&net, op, &id, &full, 0, Kept::Signer).await;
     op2.start().await;
     let mut said = (false, String::new());
     for _ in 0..6 {
@@ -484,7 +506,7 @@ async fn with_relays_that_hold_nothing_the_signers_mark_says_whether_the_dir_is_
     // the dir is behind the mark
     let (net, op, id, full) = alone(true).await;
     super::test_net::lose(&net.relay, |_| true);
-    let (_net2, mut op2) = from_backup(&net, op, &id, &full, 1, true).await;
+    let (_net2, mut op2) = from_backup(&net, op, &id, &full, 1, Kept::Signer).await;
     op2.start_unread().await;
     let _ = op2.node.catch_up_owned_ledger(&id).await;
     let said = remove(&net, &op2, &id, 4, 10).await;
@@ -495,12 +517,15 @@ async fn with_relays_that_hold_nothing_the_signers_mark_says_whether_the_dir_is_
     // no mark
     let (net, op, id, full) = alone(false).await;
     super::test_net::lose(&net.relay, |_| true);
-    let (_net2, mut op2) = from_backup(&net, op, &id, &full, 0, false).await;
+    let (_net2, mut op2) = from_backup(&net, op, &id, &full, 0, Kept::Nothing).await;
     op2.start_unread().await;
     let _ = op2.node.catch_up_owned_ledger(&id).await;
     let said = remove(&net, &op2, &id, 4, 10).await;
     eprintln!("RELAYS HOLD NOTHING, no mark: {said:?}");
-    assert!(!said.0 && said.1.contains("this signer keeps no record of what it signed"), "{said:?}");
+    assert!(
+        !said.0 && said.1.contains("was begun from this data dir, not by a signature"),
+        "{said:?}"
+    );
 }
 
 fn is_the_third(e: &nostr_sdk::Event) -> bool {
@@ -521,16 +546,17 @@ fn is_the_third(e: &nostr_sdk::Event) -> bool {
 /// valid Equivocation: what remains for a key held in the daemon's own process.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_read_cut_short_is_caught_by_the_signers_mark_and_by_nothing_else() {
-    for signer in [true, false] {
-        let (net, op, id, full) = alone(signer).await;
+    for kept in [Kept::Signer, Kept::Marks, Kept::Nothing] {
+        let signer = kept != Kept::Nothing;
+        let (net, op, id, full) = alone(kept == Kept::Signer).await;
         super::test_net::stall(&net.relay, Some(is_the_third), false);
-        let (_net2, mut op2) = from_backup(&net, op, &id, &full, 2, signer).await;
+        let (_net2, mut op2) = from_backup(&net, op, &id, &full, 2, kept).await;
         op2.start_unread().await;
         let _ = op2.node.catch_up_owned_ledger(&id).await;
         assert_eq!(op2.ledger(&id).state.sequence, 2, "it followed the prefix");
         let said = remove(&net, &op2, &id, 4, 12).await;
         let twice = signed_twice(&id, &full, &op2.ledger(&id).history);
-        eprintln!("A READ CUT SHORT, signer {signer}: {said:?}; signed twice {twice:?}");
+        eprintln!("A READ CUT SHORT, kept {kept:?}: {said:?}; signed twice {twice:?}");
         super::test_net::stall(&net.relay, None, false);
         if signer {
             assert!(!said.0 && said.1.contains("is behind its signed mark (seq 3)"), "{said:?}");
@@ -548,7 +574,7 @@ async fn a_read_cut_short_is_caught_by_the_signers_mark_and_by_nothing_else() {
 async fn an_older_signer_is_named_and_still_signs() {
     let (net, op, id, full) = alone(true).await;
     super::test_net::lose(&net.relay, |_| true);
-    let (_net2, mut op2) = from_backup(&net, op, &id, &full, 0, true).await;
+    let (_net2, mut op2) = from_backup(&net, op, &id, &full, 0, Kept::Signer).await;
     let daemon = crate::node::Node::load_or_init_transport_secret(&op2.node.data_dir).unwrap();
     deposits_signer::server::act_older_for(daemon.public_key(&bitcoin::secp256k1::Secp256k1::new()));
     op2.start_unread().await;
@@ -573,4 +599,103 @@ async fn an_older_signer_is_named_and_still_signs() {
     }
     eprintln!("AN OLDER SIGNER, the relays whole again: {said:?}");
     assert!(said.0, "{said:?}");
+}
+
+/// The same high-water mark for a key held in the daemon (`signed_marks`): the marks file of the
+/// first machine kept, the data dir an older backup, the ledger not yet begun, the relay without
+/// the last update. The data dir is behind the mark: nothing is signed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn kept_marks_refuse_what_an_older_backup_would_sign_again() {
+    let (net, op, id, full) = alone(false).await;
+    super::test_net::lose(&net.relay, is_the_third);
+    let (_net2, mut op2) = from_backup(&net, op, &id, &full, 1, Kept::Marks).await;
+    op2.start_unread().await;
+    let _ = op2.node.catch_up_owned_ledger(&id).await;
+    let said = remove(&net, &op2, &id, 4, 10).await;
+    eprintln!("KEPT MARKS, an older backup: {said:?}");
+    assert!(!said.0 && said.1.contains("this data dir (seq 2) is behind its signed mark (seq 3)"), "{said:?}");
+    assert!(signed_twice(&id, &full, &op2.ledger(&id).history).is_empty());
+    // and were the gate not there, the signature itself is refused
+    let ctx = deposits_signer_api::SignContext::operator_update(hex::decode(&id).unwrap().try_into().unwrap(), 3);
+    let e = op2.node.handler.signer.bip340_sign(&ctx, &[7; 32]).unwrap_err();
+    assert!(e.to_string().contains("requested seq=3, last signed=3"), "{e}");
+}
+
+/// A marks file that is there and cannot be read, cut off or empty, is not "no mark": nothing is
+/// signed as operator, and the refusal says why. Relay whole, data dir whole.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn marks_that_cannot_be_read_sign_nothing() {
+    for kept in [Kept::Torn, Kept::Empty] {
+        let (net, op, id, full) = alone(false).await;
+        let (_net2, mut op2) = from_backup(&net, op, &id, &full, 0, kept).await;
+        op2.start_unread().await;
+        let _ = op2.node.catch_up_owned_ledger(&id).await;
+        let said = remove(&net, &op2, &id, 4, 10).await;
+        eprintln!("MARKS {kept:?}: {said:?}");
+        assert!(!said.0 && said.1.contains("cannot be read"), "{said:?}");
+        assert_eq!(op2.ledger(&id).history, full, "nothing kept");
+    }
+}
+
+/// No marks file and a data dir that holds a ledger we operate: the record begins at the data
+/// dir's tip, loudly, and the node signs on. (What that costs when the data dir was a backup:
+/// `an_update_signed_alone_and_lost_everywhere_is_signed_twice`.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn with_no_marks_file_the_record_begins_at_the_data_dir() {
+    let (net, op, id, full) = alone(false).await;
+    let (_net2, mut op2) = from_backup(&net, op, &id, &full, 0, Kept::Nothing).await;
+    let file = op2.node.data_dir.join("anti_equivocation.json");
+    let written: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    assert_eq!(written["operator"][&id], 3, "{written}");
+    assert_eq!(written["begun"][&id], 3, "{written}");
+    op2.start().await;
+    let mut said = (false, String::new());
+    for _ in 0..40 {
+        said = remove(&net, &op2, &id, 4, 10).await;
+        if said.0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+    assert!(said.0, "{said:?}");
+    let lid: [u8; 32] = hex::decode(&id).unwrap().try_into().unwrap();
+    assert_eq!(op2.node.handler.signer.operator_mark(&lid).unwrap(), Some(4), "a signature stands behind it now");
+}
+
+/// A marks file that cannot be written (its directory read-only): the signature that needed the
+/// write is not given, so the update is neither kept nor published, and the process signs
+/// nothing more as operator, also once the directory can be written again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_mark_that_cannot_be_written_poisons_the_process() {
+    use std::os::unix::fs::PermissionsExt;
+    let net = super::test_net::TestNet::new(100).await;
+    let mut config = net.config(1);
+    let aside = config.data_dir.parent().unwrap().join("marks");
+    std::fs::create_dir_all(&aside).unwrap();
+    config.signed_marks = Some(aside.join("anti_equivocation.json"));
+    let mut op = net.node_of(config).await;
+    let c = Chain::open(&op.kp, "bcrt1qopen", 1_000_000_000, 1_000_000_000);
+    op.hold(&c);
+    op.start().await;
+    let id = hex::encode(c.id);
+    let said = remove(&net, &op, &id, 1, 20).await;
+    assert!(said.0, "{said:?}");
+    assert!(aside.join("anti_equivocation.json").exists(), "the marks are where the config says");
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let before = op.ledger(&id).history;
+    let judge = net.node(77).await;
+    let on_relay = judge.node.fetch_all_ledger_updates_paginated(&id).await.len();
+
+    std::fs::set_permissions(&aside, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let said = remove(&net, &op, &id, 2, 10).await;
+    std::fs::set_permissions(&aside, std::fs::Permissions::from_mode(0o755)).unwrap();
+    eprintln!("MARKS NOT WRITABLE: {said:?}");
+    assert!(!said.0 && said.1.contains("the signed marks could not be written"), "{said:?}");
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(op.ledger(&id).history, before, "not kept");
+    assert_eq!(judge.node.fetch_all_ledger_updates_paginated(&id).await.len(), on_relay, "not published");
+    let again = remove(&net, &op, &id, 3, 10).await;
+    eprintln!("MARKS WRITABLE AGAIN, the same process: {again:?}");
+    assert!(!again.0 && again.1.contains("until this process is restarted"), "{again:?}");
+    assert_eq!(op.ledger(&id).history, before);
 }

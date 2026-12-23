@@ -16,6 +16,7 @@ impl Node {
         //     verify the pinned signer pubkey. Operator-protocol signs
         //     (the slashable ones) flow over the wire; anti-equivocation
         //     policy is active on the signer side.
+        let mut marks: Option<std::sync::Arc<crate::signed_marks::MarkedSigner>> = None;
         let signer: std::sync::Arc<dyn deposits_signer_api::Signer> = match &config.signer {
             None => {
                 let xpriv = bitcoin::bip32::Xpriv::new_master(config.network, &config.seed)
@@ -24,7 +25,15 @@ impl Node {
                     .map_err(|e| {
                         Error::Wallet(format!("LocalSigner::from_xpriv_with_nostr: {}", e))
                     })?;
-                std::sync::Arc::new(local)
+                let marked = std::sync::Arc::new(crate::signed_marks::MarkedSigner::open(
+                    std::sync::Arc::new(local),
+                    config
+                        .signed_marks
+                        .clone()
+                        .unwrap_or_else(|| config.data_dir.join(crate::signed_marks::FILE)),
+                ));
+                marks = Some(marked.clone());
+                marked
             }
             Some(sig_cfg) => {
                 let transport_secret = Self::load_or_init_transport_secret(&config.data_dir)?;
@@ -172,6 +181,28 @@ impl Node {
             handler_data_dir,
             enable_metrics_emitter,
         );
+
+        // The signed marks of a key held here, against the ledgers we operate as the disk has them.
+        if let Some(marks) = &marks {
+            let operated: Vec<([u8; 32], u64)> = handler
+                .ledgers
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(id, l)| {
+                    id.len() == 64
+                        && deposits_core::acceptance::same_party(
+                            &l.read().unwrap().operator_key(),
+                            &node_id,
+                        )
+                })
+                .map(|(_, l)| {
+                    let l = l.read().unwrap();
+                    (l.ledger_id(), l.state.sequence)
+                })
+                .collect();
+            marks.begin(&operated);
+        }
 
         // Start periodic deposit metrics emitter if enabled
         let handler_arc = Arc::new(handler);
@@ -563,6 +594,8 @@ impl Node {
 
         let ledger_id_bytes = ledger.ledger_id();
         let our_key = self.node_id;
+        let ours = ledger_id.len() == 64
+            && deposits_core::acceptance::same_party(&ledger.operator_key(), &our_key);
         if let Some(why) = self.handler.own_ledger_refusal(ledger_id) {
             return Err(Error::Protocol(why));
         }
@@ -590,11 +623,13 @@ impl Node {
             // See `SignedLedgerUpdate::operator_digest`.
             let digest = update.operator_digest();
             let ctx = SignContext::operator_update(ledger_id_bytes, update.sequence_number);
-            update.operator_signature = self
-                .handler
-                .signer
-                .bip340_sign(&ctx, &digest)
-                .map_err(|e| Error::Protocol(format!("operator sign failed: {}", e)))?;
+            // a dispute fork is another's ledger at our fork's sequences (signed_marks)
+            let sig = match ours {
+                true => self.handler.signer.bip340_sign(&ctx, &digest),
+                false => self.handler.signer.bip340_sign_on_fork(&ctx, &digest),
+            };
+            update.operator_signature =
+                sig.map_err(|e| Error::Protocol(format!("operator sign failed: {}", e)))?;
             tracing::debug!(
                 "Signed update seq={} for ledger {}",
                 update.sequence_number,

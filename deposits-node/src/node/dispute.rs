@@ -3538,7 +3538,7 @@ impl Node {
             signed_update.operator_signature = self
                 .handler
                 .signer
-                .bip340_sign(
+                .bip340_sign_on_fork(
                     &SignContext::operator_update(ledger_id_bytes, sequence),
                     &signed_update.operator_digest(),
                 )
@@ -3942,7 +3942,7 @@ impl Node {
             signed_update.operator_signature = self
                 .handler
                 .signer
-                .bip340_sign(
+                .bip340_sign_on_fork(
                     &SignContext::operator_update(ledger_id_bytes, seq),
                     &signed_update.operator_digest(),
                 )
