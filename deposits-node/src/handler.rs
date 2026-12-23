@@ -787,9 +787,40 @@ impl DepositsHandler {
         f()
     }
 
+    /// Whether `k` is this node's key, in either form (DEP-02 "Keys are compared by x").
+    pub fn is_me(&self, k: &PublicKey) -> bool {
+        deposits_core::acceptance::same_party(k, &self.our_node_id)
+    }
+
+    /// This node's key in the form the ledger `ledger_id` (a fork's key: its base ledger) names
+    /// for it; its own key where we hold no such ledger or it does not name us
+    /// (`node::self_key::key_form_on`).
+    pub fn key_on(&self, ledger_id: &str) -> PublicKey {
+        let base = crate::node::self_key::base_id(ledger_id);
+        let arc = self.ledgers.lock().unwrap().get(base).cloned();
+        match arc {
+            Some(a) => crate::node::self_key::key_form_in(&self.our_node_id, &a.read().unwrap()),
+            None => self.our_node_id,
+        }
+    }
+
+    /// The tracking key of our fork of `ledger_id` at `fork_seq`: the one we hold, under either
+    /// form of our key (a fork written before a node wrote the ledger's form is under its own);
+    /// else the key a new one takes, under the form the ledger names for us ([`Self::key_on`]).
+    pub fn our_fork_key(&self, ledger_id: &str, fork_seq: u64) -> String {
+        let named = self.key_on(ledger_id);
+        let (x, parity) = named.x_only_public_key();
+        let other = PublicKey::from_x_only_public_key(x, parity ^ bitcoin::secp256k1::Parity::Odd);
+        let ledgers = self.ledgers.lock().unwrap();
+        [named, other]
+            .iter()
+            .map(|k| Self::fork_tracking_key(ledger_id, fork_seq, k))
+            .find(|k| ledgers.contains_key(k))
+            .unwrap_or_else(|| Self::fork_tracking_key(ledger_id, fork_seq, &named))
+    }
+
     pub fn find_our_fork(&self, ledger_id: &str) -> Option<String> {
         use deposits_core::types::DisputeState;
-        let ours = &hex::encode(self.our_node_id.serialize())[..16];
         let ledgers = self.ledgers.lock().unwrap();
         // A fork of a dispute the ledger has left behind never hides the one in the current dispute.
         let start = custody_start(&ledgers, ledger_id);
@@ -807,7 +838,7 @@ impl DepositsHandler {
                 };
                 let over = crate::node::dispute_era::left_behind(k, start)
                     || crate::node::dispute_era::superseded(&ledgers, k, &self.our_node_id);
-                ((!k.ends_with(ours), over, rank, k.clone()), k)
+                ((!crate::node::self_key::fork_key_is_of(k, &self.our_node_id), over, rank, k.clone()), k)
             })
             .min_by(|a, b| a.0.cmp(&b.0))
             .map(|(_, k)| k.clone())
@@ -847,7 +878,7 @@ impl DepositsHandler {
                         .get(*k)
                         .map(|arc| {
                             let l = arc.read().unwrap();
-                            l.state.operator_key == our_id
+                            deposits_core::acceptance::same_party(&l.state.operator_key, &our_id)
                                 && l.state.dispute_state
                                     == deposits_core::types::DisputeState::Normal
                                 && l.role == deposits_core::ledger::LedgerRole::Operator
@@ -894,7 +925,7 @@ impl DepositsHandler {
                     {
                         let b = base_arc.read().unwrap();
                         if b.role == deposits_core::ledger::LedgerRole::Operator
-                            && b.state.operator_key == our_id
+                            && deposits_core::acceptance::same_party(&b.state.operator_key, &our_id)
                             // The promoted base grows past the fork it came from (its
                             // QuorumAddMembers, its QuorumBegin): never put the fork back.
                             && b.next_sequence() >= resolved.next_sequence()
@@ -2115,7 +2146,7 @@ impl DepositsHandler {
         let ledger = ledgers
             .entry(ledger_id.clone())
             .or_insert_with(|| {
-                let role = if operator == self.our_node_id {
+                let role = if self.is_me(&operator) {
                     deposits_core::LedgerRole::Operator
                 } else {
                     deposits_core::LedgerRole::Partner
@@ -2131,7 +2162,7 @@ impl DepositsHandler {
             .clone();
 
         // If we created a new ledger for ourselves, add initial operations
-        if is_new && operator == self.our_node_id {
+        if is_new && self.is_me(&operator) {
             // Resolve the LedgerOpen split. Caller-provided value
             // takes precedence; otherwise this is genesis mode with
             // zero on-chain commitment yet (the first QuorumBegin will
@@ -3812,7 +3843,7 @@ impl DepositsHandler {
         export: LedgerExport,
     ) -> Result<(ValidationReport, Arc<RwLock<Ledger>>), String> {
         // Check if this is our own ledger (not allowed to import our own)
-        if export.operator_id == self.our_node_id {
+        if self.is_me(&export.operator_id) {
             return Err("Cannot import your own ledger. Use 'ledger open' instead.".to_string());
         }
 
@@ -6318,7 +6349,7 @@ mod tests {
             };
             let r = h[from..].iter().any(|u| {
                 u.message_type == 55 && matches!(LedgerOperation::tlv_decode(&u.message),
-                    Ok(LedgerOperation::DisputeAcquire { new_custodian, .. }) if new_custodian == us)
+                    Ok(LedgerOperation::DisputeAcquire { new_custodian, .. }) if deposits_core::acceptance::same_party(&new_custodian, &us))
             });
             *c = Some((r, h.len()));
             r

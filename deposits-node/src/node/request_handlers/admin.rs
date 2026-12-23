@@ -495,7 +495,7 @@ impl Node {
                 let ledgers = self.handler.ledgers.lock().unwrap();
                 ledgers
                     .iter()
-                    .filter(|(_, a)| a.read().unwrap().operator_key() == self.node_id)
+                    .filter(|(_, a)| self.is_me(&a.read().unwrap().operator_key()))
                     .map(|(k, _)| k.clone())
                     .collect()
             }

@@ -76,7 +76,7 @@ impl Node {
         let seats_us = |id: &str| {
             replica(id).is_some_and(|l| {
                 let l = l.read().unwrap();
-                l.state.quorum_members.iter().any(|m| m.pubkey == me)
+                l.state.quorum_members.iter().any(|m| deposits_core::acceptance::same_party(&m.pubkey, &me))
             })
         };
         let mut a = Asked { tip, expires, seated: seats_us(asking), ..Default::default() };

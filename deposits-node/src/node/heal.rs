@@ -352,7 +352,7 @@ impl Node {
         let owned: Vec<String> = {
             let ledgers = self.handler.ledgers.lock().unwrap();
             let ours = ledgers.iter().filter(|(id, l)| {
-                id.len() == 64 && l.read().unwrap().operator_key() == self.node_id
+                id.len() == 64 && self.is_me(&l.read().unwrap().operator_key())
             });
             ours.map(|(id, _)| id.clone()).collect()
         };

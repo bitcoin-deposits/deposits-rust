@@ -756,7 +756,7 @@ impl Node {
 
                     for (ledger_key, arc) in ledgers.iter() {
                         let ledger = arc.read().unwrap();
-                        if ledger.operator_key() != self.node_id {
+                        if !self.is_me(&ledger.operator_key()) {
                             continue;
                         }
 
@@ -1534,7 +1534,7 @@ impl Node {
             .unwrap_or(0);
         let result = serde_json::json!({
             "cosign_signature_hex": hex::encode(sig_bytes),
-            "cosigner_pubkey": self.node_id_hex.clone(),
+            "cosigner_pubkey": hex::encode(self.key_on(&request.ledger_id).serialize()),
             "sequence_number": sequence_number,
             "member_ledger_hash_hex": hex::encode(member_ledger_hash),
             "t0_us": t0_us,
@@ -1685,7 +1685,7 @@ impl Node {
                 let ledger = arc.read().unwrap();
 
                 // Only look at ledgers where we are the operator
-                if ledger.operator_key() != self.node_id {
+                if !self.is_me(&ledger.operator_key()) {
                     continue;
                 }
 
@@ -1804,7 +1804,7 @@ impl Node {
         // Return the signature, our pubkey, and our ledger hash
         let result = serde_json::json!({
             "signature_hex": hex::encode(sig_bytes),
-            "cosigner_pubkey": self.node_id_hex.clone(),
+            "cosigner_pubkey": hex::encode(self.key_on(&request.ledger_id).serialize()),
             "member_ledger_hash_hex": hex::encode(member_ledger_hash),
         });
 

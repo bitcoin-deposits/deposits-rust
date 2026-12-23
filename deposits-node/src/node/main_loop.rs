@@ -345,7 +345,7 @@ impl Node {
         let ledgers = self.handler.ledgers.lock().unwrap().clone();
         for ledger_arc in ledgers.values() {
             let ledger = ledger_arc.read().unwrap();
-            if ledger.operator_key() == self.node_id {
+            if self.is_me(&ledger.operator_key()) {
                 ledger_ids.push(ledger.ledger_id_hex());
             }
         }
@@ -423,7 +423,7 @@ impl Node {
                 .iter()
                 .filter_map(|(lid, arc)| {
                     let l = arc.read().unwrap();
-                    (l.operator_key() == self.node_id)
+                    (self.is_me(&l.operator_key()))
                         .then(|| (lid.clone(), ScanMark::tip(&l.history)))
                 })
                 .collect();
@@ -434,7 +434,7 @@ impl Node {
             let mut scanned_new = 0usize;
             for (lid, arc) in ledgers.iter() {
                 let l = arc.read().unwrap();
-                if l.operator_key() == self.node_id {
+                if self.is_me(&l.operator_key()) {
                     scanned_new += next.scan(&prev, lid, &l.history);
                 }
             }
@@ -1043,7 +1043,7 @@ impl Node {
         {
             let ledgers = self.handler.ledgers.lock().unwrap();
             let is_own = ledgers.iter().any(|(k, arc)| {
-                k.starts_with(ledger_id) && arc.read().unwrap().operator_key() == self.node_id
+                k.starts_with(ledger_id) && self.is_me(&arc.read().unwrap().operator_key())
             });
             if is_own {
                 return Ok(()); // silently skip our own ledger
@@ -1973,7 +1973,7 @@ impl Node {
             let ledgers = self.handler.ledgers.lock().unwrap();
             ledgers
                 .iter()
-                .filter(|(_, a)| a.read().unwrap().operator_key() == self.node_id)
+                .filter(|(_, a)| self.is_me(&a.read().unwrap().operator_key()))
                 .map(|(k, _)| k.clone())
                 .collect()
         };
@@ -2639,7 +2639,7 @@ impl Node {
                         let mut total_history_bytes: u64 = 0;
                         for (ledger_id, ledger_arc) in ledgers.iter() {
                             let ledger = ledger_arc.read().unwrap();
-                            if ledger.operator_key() == self.node_id {
+                            if self.is_me(&ledger.operator_key()) {
                                 all_ledger_ids.push(ledger_id.clone());
                                 owned_ids.push(ledger.ledger_id_hex());
                             }

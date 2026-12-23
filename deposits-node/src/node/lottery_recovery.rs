@@ -358,7 +358,7 @@ impl Node {
             match LedgerOperation::tlv_decode(&update.message) {
                 Ok(LedgerOperation::LedgerOpen { .. }) => has_ledger_open = custody.is_some(),
                 Ok(LedgerOperation::DisputeArmed { .. })
-                    if update.operator_id == self.node_id
+                    if self.is_me(&update.operator_id)
                         && custody.as_ref().is_none_or(|c| c.disputant(update)) =>
                 {
                     our_armed = Some(update.clone());

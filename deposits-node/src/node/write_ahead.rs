@@ -274,7 +274,7 @@ impl Node {
         let l = arc.read().unwrap();
         deposits_core::ledger::updates_at_seq(&l.history, seq)
             .iter()
-            .find(|u| u.operator_id == self.node_id)
+            .find(|u| self.is_me(&u.operator_id))
             .cloned()
     }
 }

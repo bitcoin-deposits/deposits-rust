@@ -318,7 +318,7 @@ impl Node {
                     .lock()
                     .unwrap()
                     .get(&request.ledger_id)
-                    .map(|arc| arc.read().unwrap().state.operator_key == self.node_id)
+                    .map(|arc| self.is_me(&arc.read().unwrap().state.operator_key))
                     .unwrap_or(false);
                 if !is_operator {
                     tracing::info!(
@@ -661,7 +661,7 @@ impl Node {
         let signers = std::iter::once(fault.operator_id)
             .chain(fault.cosignatures.iter().map(|e| e.cosigner_pubkey));
         for pk in signers {
-            if pk == self.node_id || targets.contains_key(&pk) {
+            if self.is_me(&pk) || targets.contains_key(&pk) {
                 continue;
             }
             let ids = self.ledgers_operated_by(&pk).await;
@@ -760,7 +760,7 @@ impl Node {
         ledger_id: &str,
         update: &deposits_core::SignedLedgerUpdate,
     ) -> Option<deposits_core::SignedLedgerUpdate> {
-        if update.operator_id == self.node_id {
+        if self.is_me(&update.operator_id) {
             return None;
         }
         let ledger = self
@@ -941,7 +941,7 @@ impl Node {
         // sequence, where `check_speculative` applies cleanly onto our tip; an
         // update WE cosigned passes (we checked it), so honest flow never arms.
         // Never accuse ourselves.
-        if inbound.update.operator_id != self.node_id && !inbound.update.cosignatures.is_empty() {
+        if !self.is_me(&inbound.update.operator_id) && !inbound.update.cosignatures.is_empty() {
             // `Some(governing QuorumBegin seq)` when non-conforming: the
             // contagion proofs below name it (None if the history we hold
             // shows none, and then there are no proofs to build).
@@ -1424,12 +1424,12 @@ impl Node {
             };
             drop(ledgers);
             let l = arc.read().unwrap();
-            let we_are_operator = l.operator_key() == self.node_id;
+            let we_are_operator = self.is_me(&l.operator_key());
             let we_are_member = l
                 .state
                 .disputing_quorum()
                 .iter()
-                .any(|m| m.pubkey == self.node_id);
+                .any(|m| self.is_me(&m.pubkey));
             // A custodian that has begun no quorum: the expiry is the ended quorum's, and no
             // ground against it (DEP-06 §Phase 4). We do not join a peer's dispute on it.
             let quorum_expiry = if l.state.awaits_custodian_begin() {
@@ -2315,7 +2315,7 @@ impl Node {
                     why
                 );
                 if deposits_core::fraud::is_migration_proof(&broadcast.proof)
-                    && current_operator == Some(self.node_id)
+                    && current_operator.is_some_and(|o| self.is_me(&o))
                     && self.verify_fraud_broadcast_locally(broadcast).await.is_ok()
                 {
                     self.answer_accusation(broadcast).await;
@@ -2536,7 +2536,7 @@ impl Node {
         // 2026, ref7 every two to three minutes.
         if !broadcast.proof.proof_type.is_respectful() {
             let exact =
-                crate::handler::DepositsHandler::fork_tracking_key(ledger_id, last_valid_seq, &self.node_id);
+                self.handler.our_fork_key(ledger_id, last_valid_seq);
             let ours = self.our_fork_kinds(ledger_id);
             if let super::dispute::ForkChoice::Refuse(why) =
                 super::dispute::fork_for_dispute(&exact, true, &ours)
@@ -2782,7 +2782,7 @@ impl Node {
         let ledgers = self.handler.ledgers.lock().unwrap();
         ledgers
             .get(ledger_id)
-            .is_some_and(|arc| arc.read().unwrap().state.parent_pubkey == self.node_id)
+            .is_some_and(|arc| self.is_me(&arc.read().unwrap().state.parent_pubkey))
     }
 
     /// [`armed_on_proof_in`] over the forks of `ledger_id` we hold.
@@ -2808,7 +2808,7 @@ impl Node {
         let ledgers = self.handler.ledgers.lock().unwrap();
         if let Some(ledger_arc) = ledgers.get(ledger_id) {
             let ledger = ledger_arc.read().unwrap();
-            if ledger.operator_key() == self.node_id {
+            if self.is_me(&ledger.operator_key()) {
                 return true;
             }
         }
@@ -2817,7 +2817,7 @@ impl Node {
         for (key, arc) in ledgers.iter() {
             if key.starts_with(ledger_id) && key.len() > ledger_id.len() {
                 let ledger = arc.read().unwrap();
-                if ledger.state.parent_pubkey == self.node_id {
+                if self.is_me(&ledger.state.parent_pubkey) {
                     return true;
                 }
             }
@@ -2923,7 +2923,7 @@ impl Node {
         // un-armed expiry fork: ref7 (signet, 2026-11-20) self-detected the
         // Equivocation on 5effb9e8, reused its un-armed quorum_expired fork of
         // 2026-11-14, signed no punitive DisputeEnter, and was proved derelict.
-        let exact = DepositsHandler::fork_tracking_key(ledger_id, last_valid_seq, &our_pubkey);
+        let exact = self.handler.our_fork_key(ledger_id, last_valid_seq);
         let ours = self.our_fork_kinds(ledger_id);
         match super::dispute::fork_for_entry(&exact, punitive, again, &ours) {
             super::dispute::ForkChoice::Use(existing_fork) => {
@@ -3028,7 +3028,7 @@ impl Node {
         drop(original);
 
         // Store under compound key
-        let fork_key = DepositsHandler::fork_tracking_key(ledger_id, last_valid_seq, &our_pubkey);
+        let fork_key = self.handler.our_fork_key(ledger_id, last_valid_seq);
 
         tracing::info!(
             "Created dispute fork: {} (diverged at seq {}, {} updates)",
@@ -3227,7 +3227,7 @@ pub(crate) fn armed_on_proof_in<'a>(
     use deposits_core::TlvDecode;
     forks.into_iter().any(|h| {
         let enter = h.iter().find(|u| {
-            u.operator_id == *me
+            deposits_core::acceptance::same_party(&u.operator_id, me)
                 && matches!(
                     LedgerOperation::tlv_decode(&u.message),
                     Ok(LedgerOperation::DisputeEnter { fraud_proof_hash: Some(p), .. }) if p == *proof_hash
@@ -3235,7 +3235,7 @@ pub(crate) fn armed_on_proof_in<'a>(
         });
         enter.is_some_and(|e| {
             h.iter().any(|u| {
-                u.operator_id == *me
+                deposits_core::acceptance::same_party(&u.operator_id, me)
                     && u.sequence_number > e.sequence_number
                     && matches!(
                         LedgerOperation::tlv_decode(&u.message),
@@ -3288,10 +3288,10 @@ pub(crate) fn self_dispute_refusal(
     accused_hex: &str,
     current_operator: Option<&bitcoin::secp256k1::PublicKey>,
 ) -> Option<&'static str> {
-    if hex::decode(accused_hex).is_ok_and(|a| a[..] == our_key.serialize()[..]) {
+    if hex::decode(accused_hex).is_ok_and(|a| a.len() == 33 && a[1..] == our_key.serialize()[1..]) {
         return Some("the proof accuses us");
     }
-    if current_operator == Some(our_key) {
+    if current_operator.is_some_and(|o| deposits_core::acceptance::same_party(o, our_key)) {
         return Some("we operate the ledger");
     }
     None
@@ -3422,7 +3422,7 @@ mod late_proof_tests {
             .map(|h| {
                 SignedLedgerUpdate::tlv_decode(&hex::decode(h.as_str().unwrap()).unwrap()).unwrap()
             })
-            .filter(|u| u.operator_id == me)
+            .filter(|u| deposits_core::acceptance::same_party(&u.operator_id, &me))
             .collect();
         let (hash, proof) = fork
             .iter()

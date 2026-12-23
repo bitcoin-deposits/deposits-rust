@@ -74,7 +74,7 @@ impl Node {
                     let below = ledger
                         .protocol
                         .under_cosigned
-                        .filter(|_| ledger.operator_key() != self.node_id)
+                        .filter(|_| !self.is_me(&ledger.operator_key()))
                         .unwrap_or(u64::MAX);
                     ledger
                         .history

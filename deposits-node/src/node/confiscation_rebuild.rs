@@ -1087,7 +1087,7 @@ impl crate::node::Node {
         let custody = Custody::of(updates)?;
         let ours = |us: &[SignedLedgerUpdate]| {
             us.iter()
-                .any(|u| u.operator_id == self.node_id && custody.dispute_enter(u).is_some())
+                .any(|u| self.is_me(&u.operator_id) && custody.dispute_enter(u).is_some())
         };
         if !ours(updates) || ours(&reading.updates) {
             return None;

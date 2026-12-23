@@ -319,7 +319,7 @@ impl Node {
                 )
             }
         };
-        if our_rc.0 != our_pk {
+        if !deposits_core::acceptance::same_party(&our_rc.0, &our_pk) {
             return (
                 false,
                 None,

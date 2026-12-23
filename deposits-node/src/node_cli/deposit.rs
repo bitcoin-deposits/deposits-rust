@@ -857,7 +857,7 @@ async fn deposit_collect_fees(args: &[String]) -> Result<(), Box<dyn std::error:
     let ledgers = node.handler.ledgers.lock().unwrap().clone();
     for ledger_arc in ledgers.values() {
         let ledger = ledger_arc.read().unwrap();
-        if ledger.operator_key() != node.node_id {
+        if !node.is_me(&ledger.operator_key()) {
             continue;
         }
         for (deposit_id, deposit) in &ledger.state.deposits {

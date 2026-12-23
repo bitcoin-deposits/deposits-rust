@@ -203,7 +203,7 @@ impl Node {
             let ledgers = handler_arc.ledgers.lock().unwrap();
             let owned_ids: Vec<String> = ledgers
                 .iter()
-                .filter(|(_, larc)| larc.read().unwrap().operator_key() == node_id)
+                .filter(|(_, larc)| deposits_core::acceptance::same_party(&larc.read().unwrap().operator_key(), &node_id))
                 .map(|(_, larc)| larc.read().unwrap().ledger_id_hex())
                 .collect();
             if !owned_ids.is_empty() {
@@ -571,7 +571,7 @@ impl Node {
                     update.sequence_number, appended.0
                 )));
             }
-            if update.operator_id != our_key {
+            if !deposits_core::acceptance::same_party(&update.operator_id, &our_key) {
                 return Err(Error::Protocol(format!(
                     "sign-once: seq {} names another operator_id",
                     update.sequence_number

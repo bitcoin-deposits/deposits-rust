@@ -723,7 +723,7 @@ impl Node {
                 .filter(|(key, _)| key.len() > 64)
                 .filter_map(|(key, arc)| {
                     let fork = arc.read().unwrap();
-                    if fork.state.parent_pubkey != self.node_id
+                    if !self.is_me(&fork.state.parent_pubkey)
                         || !matches!(
                             fork.state.dispute_state,
                             DisputeState::Disputed | DisputeState::Armed
@@ -737,7 +737,7 @@ impl Node {
                     // yielded: its DisputeYield would be another update under our
                     // key past the fork point, conflicting with our own chain.
                     if base.is_some_and(|b| {
-                        !Arc::ptr_eq(b, arc) && b.read().unwrap().state.parent_pubkey == self.node_id
+                        !Arc::ptr_eq(b, arc) && self.is_me(&b.read().unwrap().state.parent_pubkey)
                     }) {
                         return None;
                     }

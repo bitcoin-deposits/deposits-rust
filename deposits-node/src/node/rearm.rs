@@ -1108,7 +1108,7 @@ pub(crate) fn our_round_arm(
     use deposits_core::tlv::TlvDecode;
     let ours: Vec<(&deposits_core::SignedLedgerUpdate, LedgerOperation)> = history
         .iter()
-        .filter(|u| u.operator_id == *me)
+        .filter(|u| deposits_core::acceptance::same_party(&u.operator_id, me))
         .filter_map(|u| LedgerOperation::tlv_decode(&u.message).ok().map(|o| (u, o)))
         .collect();
     let enter = ours
@@ -1140,8 +1140,8 @@ pub(crate) fn is_our_fork(
     me: &bitcoin::secp256k1::PublicKey,
 ) -> bool {
     key.len() > 64
-        && (parent_pubkey == me
-            || key.ends_with(&format!("_{}", &hex::encode(me.serialize())[..16])))
+        && (deposits_core::acceptance::same_party(parent_pubkey, me)
+            || crate::node::self_key::fork_key_is_of(key, me))
 }
 
 impl Node {
@@ -1334,11 +1334,11 @@ impl Node {
                 let window =
                     deposits_core::tapscript_reserves::rearm_open_window(o, view.arm_window, tip);
                 let rows = super::armers::arm_rows(&view.updates);
-                let ours = rows.iter().filter(|r| r.armer == self.node_id).count();
+                let ours = rows.iter().filter(|r| self.is_me(&r.armer)).count();
                 let armed_here = window.is_some_and(|(_, wo, wc)| {
                     super::armers::pick_round_arms(&rows, cur.round + 1, wo, wc)
                         .into_iter()
-                        .any(|i| rows[i].armer == self.node_id)
+                        .any(|i| self.is_me(&rows[i].armer))
                 });
                 if let Some(pass) = rearm_arm_decision(window.is_some(), armed_here, ours) {
                     if window.is_none() {

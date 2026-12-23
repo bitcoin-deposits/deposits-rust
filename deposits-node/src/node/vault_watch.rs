@@ -1225,7 +1225,7 @@ impl crate::Node {
                 .filter(|(k, _)| k.len() == 64)
                 .find(|(_, arc)| {
                     let l = arc.read().unwrap();
-                    l.state.operator_key == self.node_id
+                    self.is_me(&l.state.operator_key)
                         && l.state.quorum_state == deposits_core::QuorumState::Active
                 })
                 .map(|(k, _)| k.clone())
@@ -1473,7 +1473,7 @@ impl crate::Node {
                 let Ok(pk) = bitcoin::secp256k1::PublicKey::from_slice(&full) else {
                     continue;
                 };
-                if pk == self.node_id {
+                if self.is_me(&pk) {
                     // Never a proof against our own key: we know our own signatures were not a
                     // theft, so a judgement that says so is our judge's error (signet soak,
                     // 2026-11-19: C's operator proved itself and its co-signers over an honest

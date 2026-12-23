@@ -47,7 +47,7 @@ pub(crate) fn unrotated_acquire(
                 new_custodian,
                 ..
             }) => {
-                found = (new_custodian == *us).then_some((
+                found = (deposits_core::acceptance::same_party(&new_custodian, us)).then_some((
                     claim_txid,
                     u.block_height,
                     u.sequence_number,
@@ -80,7 +80,7 @@ pub(crate) fn candidates(
     let mut pick = |from: &[(PublicKey, String)]| -> Vec<(PublicKey, String)> {
         let mut out = Vec::new();
         for (pk, lid) in from {
-            if pk != us && !deposed.contains(pk) && lid.len() == 64 && !seen.contains(pk) {
+            if !deposits_core::acceptance::same_party(&pk, &us) && !deposed.contains(pk) && lid.len() == 64 && !seen.contains(pk) {
                 seen.push(*pk);
                 out.push((*pk, lid.clone()));
             }
@@ -282,7 +282,7 @@ pub(crate) fn between_custodians_allows(
 /// Whether a `QuorumJoin` can go on a ledger of ours in this `state` at `height` (DEP-05
 /// §Consent): its quorum can still cosign one, or it has none (a ledger just opened or acquired).
 pub(crate) fn takes_join(state: &LedgerState, us: &PublicKey, height: u32) -> bool {
-    state.operator_key == *us
+    deposits_core::acceptance::same_party(&state.operator_key, us)
         && state.dispute_state == DisputeState::Normal
         && deposits_core::cosign_threshold::cosign_requirement(
             state,
@@ -383,7 +383,7 @@ impl Node {
                     id.len() == 64 && {
                         let l = arc.read().unwrap();
                         l.role == LedgerRole::Operator
-                            && l.state.operator_key == self.node_id
+                            && self.is_me(&l.state.operator_key)
                             && l.state.dispute_state == DisputeState::Normal
                             && ((!l.state.vault_current
                                 && (l.state.custody_fork_sequence.is_some()
@@ -471,14 +471,14 @@ impl Node {
                         .collect()
                 }
                 Ok(LedgerOperation::DisputeAcquire { new_custodian, .. })
-                    if new_custodian != self.node_id =>
+                    if !self.is_me(&new_custodian) =>
                 {
                     deposed.push(new_custodian)
                 }
                 _ => {}
             }
         }
-        deposed.retain(|p| *p != self.node_id);
+        deposed.retain(|p| !self.is_me(p));
         let due = rotation_due(&history, acquired_at, acquired_seq);
         if height > due {
             tracing::warn!(

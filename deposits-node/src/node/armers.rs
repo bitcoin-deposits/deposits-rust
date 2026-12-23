@@ -101,7 +101,7 @@ pub fn own_dispute<'a>(
 ) -> &'a [SignedLedgerUpdate] {
     let from = history
         .iter()
-        .rposition(|u| u.operator_id != *me)
+        .rposition(|u| !deposits_core::acceptance::same_party(&u.operator_id, me))
         .map_or(0, |i| i + 1);
     &history[from..]
 }
@@ -140,7 +140,7 @@ pub fn in_current_dispute(updates: &[SignedLedgerUpdate], key: &PublicKey) -> bo
     deposits_core::rotation_order::dispute_scope(updates)
         .iter()
         .any(|u| {
-            u.operator_id == *key
+            deposits_core::acceptance::same_party(&u.operator_id, key)
                 && matches!(
                     LedgerOperation::tlv_decode(&u.message),
                     Ok(LedgerOperation::DisputeEnter { .. })

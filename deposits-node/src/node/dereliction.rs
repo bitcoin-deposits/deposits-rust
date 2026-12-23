@@ -109,7 +109,7 @@ pub(crate) fn plan_dereliction_proofs(
     let mut seen_members: HashSet<PublicKey> = HashSet::new();
 
     for m in members {
-        if m.pubkey == *our_key
+        if deposits_core::acceptance::same_party(&m.pubkey, our_key)
             || acted.contains(&m.pubkey)
             || !seated.contains(&m.pubkey)
             || !seen_members.insert(m.pubkey)
@@ -201,7 +201,7 @@ impl crate::Node {
             .filter(|(k, _)| k.as_str() != ledger_id && k.starts_with(ledger_id))
             .find_map(|(_, arc)| {
                 arc.read().unwrap().history.iter().rev().find(|u| {
-                    u.operator_id == self.node_id
+                    self.is_me(&u.operator_id)
                         && matches!(
                             LedgerOperation::tlv_decode(&u.message),
                             Ok(LedgerOperation::DisputeEnter { fraud_proof_hash: Some(h), .. }) if h == *proof_hash
@@ -251,7 +251,7 @@ impl crate::Node {
             let shown = acting(&updates);
             let silent: Vec<[u8; 32]> = members
                 .iter()
-                .filter(|m| m.pubkey != self.node_id && !shown.contains(&m.pubkey))
+                .filter(|m| !self.is_me(&m.pubkey) && !shown.contains(&m.pubkey))
                 .map(|m| m.pubkey.x_only_public_key().0.serialize())
                 .collect();
             match self.nostr.fetch_dispute_acts(&faulted_ledger_id, &silent).await {

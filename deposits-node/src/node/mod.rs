@@ -1002,6 +1002,7 @@ mod manifests;
 mod relays_gone;
 #[cfg(test)]
 mod manifests_tests;
+pub mod self_key;
 #[cfg(test)]
 mod self_by_x_tests;
 mod missed;

@@ -183,7 +183,7 @@ impl Node {
                     return;
                 };
                 let l = arc.read().unwrap();
-                if l.operator_key() != self.node_id {
+                if !self.is_me(&l.operator_key()) {
                     return;
                 }
                 l.history.clone()

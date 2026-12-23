@@ -732,7 +732,7 @@ impl Node {
             return false;
         };
         l.role == deposits_core::ledger::LedgerRole::Operator
-            && l.state.operator_key == self.node_id
+            && self.is_me(&l.state.operator_key)
             && l.state.vault_current
             && self.residue_passes.lock().unwrap().get(id).is_none_or(|p| {
                 p.confiscation != txid

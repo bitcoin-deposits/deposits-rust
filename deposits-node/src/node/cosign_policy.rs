@@ -173,8 +173,13 @@ pub(crate) fn refusal_for(
         .iter()
         .map(|m| hex::encode(m.pubkey.serialize()))
         .collect();
+    // we are the member with our x, in whichever form the ledger seats us (`self_key`)
+    let own = members
+        .iter()
+        .find(|m| m.get(2..).is_some_and(|x| own_hex.get(2..) == Some(x)))
+        .map_or(own_hex, String::as_str);
     cosign_refusal(
-        own_hex,
+        own,
         &members,
         base.state.quorum_begin_sequence.unwrap_or(0),
         &disputes,

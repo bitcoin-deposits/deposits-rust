@@ -86,7 +86,7 @@ impl super::Node {
         let ledgers = self.handler.ledgers.lock().unwrap();
         patience(ledgers.values().filter_map(|l| {
             let l = l.read().unwrap();
-            let m = l.state.quorum_members.iter().find(|m| m.pubkey == self.node_id)?;
+            let m = l.state.quorum_members.iter().find(|m| self.is_me(&m.pubkey))?;
             Some(m.dispute_response_blocks)
         }))
     }

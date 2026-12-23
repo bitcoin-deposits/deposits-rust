@@ -207,7 +207,7 @@ impl Node {
         for (ledger_id, ledger_arc) in ledgers.iter() {
             let ledger = ledger_arc.read().unwrap();
 
-            if ledger.operator_key() == self.node_id {
+            if self.is_me(&ledger.operator_key()) {
                 let active: Vec<PublicKey> = ledger
                     .state
                     .quorum_members
@@ -2110,7 +2110,7 @@ impl Node {
             let ledgers = self.handler.ledgers.lock().unwrap();
             ledgers
                 .iter()
-                .filter(|(k, arc)| k.len() == 64 && arc.read().unwrap().operator_key() == self.node_id)
+                .filter(|(k, arc)| k.len() == 64 && self.is_me(&arc.read().unwrap().operator_key()))
                 .map(|(k, _)| k.clone())
                 .collect()
         };
@@ -3115,7 +3115,7 @@ impl Node {
         let ledgers = self.handler.ledgers.lock().unwrap();
         for (ledger_id, ledger_arc) in ledgers.iter() {
             let ledger = ledger_arc.read().unwrap();
-            if ledger.operator_key() == self.node_id {
+            if self.is_me(&ledger.operator_key()) {
                 // Only return ledgers backed by reserves
                 if ledger.reserves_amount() > 0 {
                     return Some((ledger_id.clone(), ledger.clone()));
@@ -3455,13 +3455,13 @@ pub(crate) fn operator_of_cached(
         None => None,
     };
     let from = ScanMark::resume(mark, &ledger.history);
-    let result = ledger.operator_key() == *node_id
+    let result = deposits_core::acceptance::same_party(&ledger.operator_key(), node_id)
         || ledger.history[from..].iter().rev().any(|u| {
             u.message_type == 55
                 && matches!(
                     deposits_core::messages::LedgerOperation::tlv_decode(&u.message),
                     Ok(deposits_core::messages::LedgerOperation::DisputeAcquire { new_custodian, .. })
-                        if new_custodian == *node_id
+                        if deposits_core::acceptance::same_party(&new_custodian, node_id)
                 )
         });
     (result, tip)

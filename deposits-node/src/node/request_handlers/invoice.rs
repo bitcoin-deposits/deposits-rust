@@ -1335,7 +1335,7 @@ impl Node {
                 let mut found_key = None;
                 for (ledger_key, arc) in ledgers.iter() {
                     let ledger = arc.read().unwrap();
-                    if ledger.operator_key() != self.node_id {
+                    if !self.is_me(&ledger.operator_key()) {
                         continue;
                     }
                     let has_join = ledger
@@ -1402,7 +1402,7 @@ impl Node {
 
         let result = serde_json::json!({
             "cosign_signature": hex::encode(sig),
-            "cosigner_pubkey": self.node_id_hex.clone(),
+            "cosigner_pubkey": hex::encode(self.key_on(&request.ledger_id).serialize()),
             "cosigner_ledger_hash": hex::encode(member_ledger_hash),
         });
         (true, Some(result.to_string()), None)

@@ -153,7 +153,7 @@ impl Node {
         }
         let laddered = request.params.get("unsigned_rungs").is_some();
         let mut result = serde_json::json!({
-            "signer": self.node_id_hex.clone(),
+            "signer": hex::encode(self.key_on(&request.ledger_id).serialize()),
             "signature": hex::encode(signature_bytes),
             "sweep_signatures": rung_sweep_signatures[0].clone(),
         });
@@ -716,7 +716,7 @@ impl Node {
         };
 
         let result = serde_json::json!({
-            "signer": self.node_id_hex.clone(),
+            "signer": hex::encode(self.key_on(&request.ledger_id).serialize()),
             "signature": hex::encode(signature_bytes),
         });
 
@@ -918,7 +918,7 @@ impl Node {
         }
         let current: Vec<bitcoin::secp256k1::PublicKey> =
             state.quorum_members.iter().map(|m| m.pubkey).collect();
-        if !current.contains(&self.node_id) {
+        if !current.iter().any(|k| self.is_me(k)) {
             return refuse("not a member of the spent vault".into());
         }
         // Member policy (REVIEW 11): the opt-out covers the rungs too, judged against the spent
@@ -1110,7 +1110,7 @@ impl Node {
             tier_index
         );
         let result = serde_json::json!({
-            "signer": self.node_id_hex.clone(),
+            "signer": hex::encode(self.key_on(&request.ledger_id).serialize()),
             "signatures": signatures,
             "splice_signatures": splice_signatures,
         });
@@ -1333,7 +1333,7 @@ impl Node {
             qb_reference_feerate,
             qb_collateral_msats,
         ) = latest_qb.ok_or_else(|| "no QuorumBegin observed".to_string())?;
-        if !qb_members.contains(&self.node_id) {
+        if !qb_members.iter().any(|k| self.is_me(k)) {
             return Err("we are not a member of the vault it spends".to_string());
         }
         let obligations_sats = state.total_deposit_balance() / 1000;

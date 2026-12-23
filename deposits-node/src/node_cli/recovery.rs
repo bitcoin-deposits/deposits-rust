@@ -1554,7 +1554,7 @@ pub async fn recovery_release(args: &[String]) -> Result<(), Box<dyn std::error:
         .collect();
     let our_armed = updates
         .iter()
-        .filter(|u| u.operator_id == our_pubkey)
+        .filter(|u| deposits_core::acceptance::same_party(&u.operator_id, &our_pubkey))
         .filter(|u| {
             matches!(
                 LedgerOperation::tlv_decode(&u.message),
@@ -2014,7 +2014,7 @@ pub async fn recovery_rebuild_quorum_add(
     for event in events.iter() {
         if let Ok(tlv_bytes) = BASE64.decode(&event.content) {
             if let Ok(update) = SignedLedgerUpdate::decode_authentic(&tlv_bytes) {
-                if update.operator_id == our_pubkey {
+                if deposits_core::acceptance::same_party(&update.operator_id, &our_pubkey) {
                     our_updates.push(update);
                 }
             }
@@ -2179,7 +2179,7 @@ pub async fn recovery_rebuild_status(
     for event in events.iter() {
         if let Ok(tlv_bytes) = BASE64.decode(&event.content) {
             if let Ok(update) = SignedLedgerUpdate::decode_authentic(&tlv_bytes) {
-                if update.operator_id == our_pubkey {
+                if deposits_core::acceptance::same_party(&update.operator_id, &our_pubkey) {
                     if let Ok(op) = LedgerOperation::tlv_decode(&update.message) {
                         match op {
                             LedgerOperation::DisputeEnter { .. } => has_dispute = true,
@@ -2335,7 +2335,7 @@ pub async fn recovery_arm(args: &[String]) -> Result<(), Box<dyn std::error::Err
     for event in events.iter() {
         if let Ok(tlv_bytes) = BASE64.decode(&event.content) {
             if let Ok(update) = SignedLedgerUpdate::decode_authentic(&tlv_bytes) {
-                if update.operator_id == our_pubkey {
+                if deposits_core::acceptance::same_party(&update.operator_id, &our_pubkey) {
                     our_updates.push(update);
                 }
             }
@@ -2669,13 +2669,13 @@ pub async fn recovery_claim_new(args: &[String]) -> Result<(), Box<dyn std::erro
                     }
                     if let LedgerOperation::DisputeArmed { armed_block, .. } = op {
                         candidates.push((update.operator_id, armed_block, update.clone()));
-                        if update.operator_id == our_pubkey {
+                        if deposits_core::acceptance::same_party(&update.operator_id, &our_pubkey) {
                             our_armed_block = Some(armed_block);
                         }
                     }
                 }
 
-                if update.operator_id == our_pubkey
+                if deposits_core::acceptance::same_party(&update.operator_id, &our_pubkey)
                     && (our_latest.is_none()
                         || update.sequence_number > our_latest.as_ref().unwrap().sequence_number)
                 {
@@ -2696,7 +2696,7 @@ pub async fn recovery_claim_new(args: &[String]) -> Result<(), Box<dyn std::erro
 
     println!("  Found {} armed candidates", candidates.len());
     for (pk, block, _) in &candidates {
-        let marker = if *pk == our_pubkey { " (you)" } else { "" };
+        let marker = if deposits_core::acceptance::same_party(pk, &our_pubkey) { " (you)" } else { "" };
         println!(
             "    - {}... armed at block {}{}",
             &pk.to_string()[..16],
@@ -2756,7 +2756,7 @@ pub async fn recovery_claim_new(args: &[String]) -> Result<(), Box<dyn std::erro
     let winner = select_entropy_winner(&entropy_block_hash, &eligible_candidates)
         .ok_or("Failed to select winner")?;
 
-    let we_won = winner == our_pubkey;
+    let we_won = deposits_core::acceptance::same_party(&winner, &our_pubkey);
 
     println!();
     println!("Entropy selection result:");
@@ -2984,7 +2984,7 @@ pub async fn recovery_continue(args: &[String]) -> Result<(), Box<dyn std::error
                     }
                 }
 
-                if update.operator_id == our_pubkey {
+                if deposits_core::acceptance::same_party(&update.operator_id, &our_pubkey) {
                     if let Ok(op) = LedgerOperation::tlv_decode(&update.message) {
                         if matches!(op, LedgerOperation::DisputeAcquire { .. }) {
                             has_custody_acquire = true;
@@ -4899,7 +4899,7 @@ pub async fn recovery_lottery_claim(args: &[String]) -> Result<(), Box<dyn std::
         &winner_participant.target_reserves[..20.min(winner_participant.target_reserves.len())]
     );
 
-    if *winner_pubkey != our_pubkey {
+    if !deposits_core::acceptance::same_party(winner_pubkey, &our_pubkey) {
         println!();
         println!("You did not win. Run 'recovery release' to publish DisputeYield.");
         return Ok(());
@@ -5195,7 +5195,7 @@ pub async fn recovery_lottery_claim(args: &[String]) -> Result<(), Box<dyn std::
     for event in update_events.iter() {
         if let Ok(tlv_bytes) = BASE64.decode(&event.content) {
             if let Ok(update) = SignedLedgerUpdate::decode_authentic(&tlv_bytes) {
-                if update.operator_id == our_pubkey {
+                if deposits_core::acceptance::same_party(&update.operator_id, &our_pubkey) {
                     if let Ok(op) = LedgerOperation::tlv_decode(&update.message) {
                         if matches!(op, LedgerOperation::DisputeArmed { .. }) {
                             our_armed = Some(update);
@@ -5387,7 +5387,7 @@ pub async fn recovery_rotate_to_quorum(args: &[String]) -> Result<(), Box<dyn st
     // Find our updates (we're the new operator after DisputeAcquire)
     let our_updates: Vec<&SignedLedgerUpdate> = updates
         .iter()
-        .filter(|u| u.operator_id == our_pubkey)
+        .filter(|u| deposits_core::acceptance::same_party(&u.operator_id, &our_pubkey))
         .collect();
 
     if our_updates.is_empty() {
@@ -6860,7 +6860,7 @@ pub async fn recovery_refund(args: &[String]) -> Result<(), Box<dyn std::error::
         .await?;
 
     for (i, spec) in input_specs.iter().enumerate() {
-        if spec.owner == our_pubkey {
+        if deposits_core::acceptance::same_party(&spec.owner, &our_pubkey) {
             // Sign locally.
             let sig = signer
                 .ecdsa_sign_sighash(
