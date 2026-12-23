@@ -214,7 +214,8 @@ pub(crate) struct Read {
     pub end: Walk,
     /// Members that published more than we read of one.
     flooders: HashSet<nostr_sdk::PublicKey>,
-    seen: HashSet<([u8; 33], [u8; 32])>,
+    /// By whole encoding: a parity copy is kept until [`Node::read_updates`] keeps one of each.
+    seen: HashSet<Vec<u8>>,
 }
 
 impl Default for Read {
@@ -266,9 +267,10 @@ impl Node {
                 into.newest = into.newest.max(Some(e.created_at.as_u64()));
                 // By signer as well: disputants' entries at one sequence, from one fork point, carry
                 // the same content (DEP-06 authorised confiscation, CI 2026-10-14).
-                if into
-                    .seen
-                    .insert((u.operator_id.serialize(), u.content_hash))
+                // By whole encoding: by (operator, content hash) a newer copy with a cosigner key's
+                // parity byte flipped dropped the update itself (review 2026-12-22); copies are kept
+                // once after ([`Self::read_updates`]).
+                if into.seen.insert(deposits_core::TlvEncode::tlv_encode(&u))
                 {
                     into.updates.push(u);
                 }
@@ -302,12 +304,27 @@ impl Node {
         Ok(self.settled_updates(ledger_id, all).await)
     }
 
+    /// [`Self::read_updates_as_given`], a parity copy kept as the update it copies: no reader picks
+    /// the copy (DEP-02 "Keys are compared by x"). What the replica seats names the forms, as a
+    /// whole read's LedgerOpen would: a window need not hold it.
+    pub(crate) async fn read_updates(
+        &self,
+        ledger_id: &str,
+        types: &[u8],
+        since: Option<u64>,
+    ) -> Read {
+        let mut read = self.read_updates_as_given(ledger_id, types, since).await;
+        let seats = self.held_seats(ledger_id);
+        read.updates = deposits_core::acceptance::one_per_update_from(std::mem::take(&mut read.updates), &seats);
+        read
+    }
+
     /// The updates the relays hold of `ledger_id`, those of the operations `types` alone if any are
     /// given, from `since` on. Where there are more than the pages allowed, or one second holds more
     /// than a page, then those of a dispute or a rotation (or of `types`), and at last what each party
     /// to the ledger published, by its name: nobody's flood hides another's. How it ended is of the
     /// last of these. `Cut` still gives what came.
-    pub(crate) async fn read_updates(
+    async fn read_updates_as_given(
         &self,
         ledger_id: &str,
         types: &[u8],

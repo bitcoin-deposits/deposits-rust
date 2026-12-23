@@ -23,11 +23,18 @@ async fn recorded_spends() {
     let mut spends: HashMap<OutPoint, (Transaction, u32)> = HashMap::new();
     let net = TestNet::new(0).await;
     let mut tip = 0;
-    for line in std::fs::read_to_string(var("TXS").unwrap()).unwrap().lines() {
+    for line in std::fs::read_to_string(var("TXS").unwrap())
+        .unwrap()
+        .lines()
+    {
         let w: Vec<&str> = line.split(' ').collect();
         if w[0] == "block" {
             let (h, hash) = (w[1].parse().unwrap(), hex::decode(w[2]).unwrap());
-            net.chain.recorded.lock().unwrap().insert(h, hash.try_into().unwrap());
+            net.chain
+                .recorded
+                .lock()
+                .unwrap()
+                .insert(h, hash.try_into().unwrap());
             tip = tip.max(h);
             continue;
         }
@@ -36,19 +43,28 @@ async fn recorded_spends() {
         for i in &tx.input {
             spends.insert(i.previous_output, (tx.clone(), at));
             let id = tx.compute_txid();
-            net.chain.spends.lock().unwrap().insert(i.previous_output, id);
+            net.chain
+                .spends
+                .lock()
+                .unwrap()
+                .insert(i.previous_output, id);
         }
         net.chain.confirm_at(tx, at);
     }
     net.chain.skip(tip);
-    let only: Vec<String> = var("ONLY").map_or(Vec::new(), |o| o.split(',').map(String::from).collect());
+    let only: Vec<String> =
+        var("ONLY").map_or(Vec::new(), |o| o.split(',').map(String::from).collect());
     // each disputed ledger, then the ledgers the proofs its entries carry rest on
     let relay = std::path::PathBuf::from(var("RELAY").unwrap());
     let ledgers: Vec<Vec<std::path::PathBuf>> = std::fs::read_to_string(relay.join("needs.txt"))
         .unwrap()
         .lines()
         .filter(|l| only.is_empty() || only.iter().any(|o| l.starts_with(o)))
-        .map(|l| l.split(' ').map(|id| relay.join(format!("{id}.jsonl"))).collect())
+        .map(|l| {
+            l.split(' ')
+                .map(|id| relay.join(format!("{id}.jsonl")))
+                .collect()
+        })
         .collect();
     let (net, spends) = (Arc::new(net), Arc::new(spends));
     let turns = Arc::new(tokio::sync::Semaphore::new(16));
@@ -60,15 +76,31 @@ async fn recorded_spends() {
             let mut events: Vec<nostr_sdk::Event> = Vec::new();
             for f in files {
                 let text = std::fs::read_to_string(&f).unwrap();
-                events.extend(text.lines().map(|l| serde_json::from_str::<nostr_sdk::Event>(l).unwrap()));
+                events.extend(
+                    text.lines()
+                        .map(|l| serde_json::from_str::<nostr_sdk::Event>(l).unwrap()),
+                );
             }
             let id = events.iter().find_map(|e| {
                 use base64::Engine;
-                let raw = base64::engine::general_purpose::STANDARD.decode(&e.content).ok()?;
+                let raw = base64::engine::general_purpose::STANDARD
+                    .decode(&e.content)
+                    .ok()?;
                 let u = deposits_core::SignedLedgerUpdate::tlv_decode(&raw).ok()?;
                 Some(hex::encode(u.ledger_id))
             });
             let Some(id) = id else { return Vec::new() };
+            // SHUFFLE=<seed>: the relay set (after its ledger is known: the first file's) in another order (a judge MUST give the same verdicts in
+            // any order: DEP-02; review 2026-12-22). A xorshift Fisher-Yates, as cl's harness.
+            if let Some(seed) = var("SHUFFLE").map(|s| s.parse::<u64>().unwrap()) {
+                let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+                for i in (1..events.len()).rev() {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    events.swap(i, (x % (i as u64 + 1)) as usize);
+                }
+            }
             let here = net.beside(events).await;
             // as real relays do: with all at once, a judge that accused honest signers of six of ten passed
             super::test_net::cap(&here.relay, 500);
@@ -76,8 +108,11 @@ async fn recorded_spends() {
             let mut vaults: HashSet<OutPoint> = HashSet::new();
             let updates = judge.node.judge_updates(&id).await.0;
             for u in &updates {
-                if let Ok(o @ LedgerOperation::QuorumBegin { new_outpoint_vout, .. }) =
-                    &LedgerOperation::tlv_decode(&u.message)
+                if let Ok(
+                    o @ LedgerOperation::QuorumBegin {
+                        new_outpoint_vout, ..
+                    },
+                ) = &LedgerOperation::tlv_decode(&u.message)
                 {
                     for t in deposits_core::vault_spend::quorum_begin_rungs(o) {
                         vaults.insert(OutPoint::new(Txid::from_byte_array(t), *new_outpoint_vout));
@@ -96,7 +131,10 @@ async fn recorded_spends() {
                 for _ in 0..40 {
                     if ok.is_none() {
                         super::confiscation_rebuild::outcomes_judged().await;
-                        ok = judge.node.confiscation_verdict(&id, tx, Some(*h), Asker::Watch).await;
+                        ok = judge
+                            .node
+                            .confiscation_verdict(&id, tx, Some(*h), Asker::Watch)
+                            .await;
                     }
                 }
                 println!(
@@ -119,7 +157,11 @@ async fn recorded_spends() {
         "{} disputed ledgers, {} spends of their vaults, {} confiscations excused",
         verdicts.len(),
         verdicts.iter().map(Vec::len).sum::<usize>(),
-        verdicts.iter().flatten().filter(|v| **v == Some(true)).count()
+        verdicts
+            .iter()
+            .flatten()
+            .filter(|v| **v == Some(true))
+            .count()
     );
 }
 

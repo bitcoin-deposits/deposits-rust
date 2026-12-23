@@ -97,7 +97,7 @@ fn enter_lvs(u: &SignedLedgerUpdate) -> Option<u64> {
 /// the ledger by a stranger's chain (found by review 2026-12-16; cl-deposits `ledger-open-in`,
 /// vector `reader_poison.json`). The signature is not asked for here: a copy of that
 /// `LedgerOpen` with a forged one names the same operator.
-fn origin_of(updates: &[SignedLedgerUpdate]) -> Option<PublicKey> {
+pub(crate) fn origin_of(updates: &[SignedLedgerUpdate]) -> Option<PublicKey> {
     genuine_origin(updates).or_else(|| {
         if SYNTHETIC_ORIGIN.load(std::sync::atomic::Ordering::Relaxed) {
             updates

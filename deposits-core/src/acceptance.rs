@@ -182,7 +182,9 @@ pub fn decode_authentic_all<B: AsRef<[u8]> + Sync>(encoded: &[B]) -> Vec<SignedL
             .chunks(encoded.len().div_ceil(threads))
             .map(|part| s.spawn(move || of(part)))
             .collect();
-        let checked = parts.into_iter().map(|p| p.join().expect("signature check panicked"));
+        let checked = parts
+            .into_iter()
+            .map(|p| p.join().expect("signature check panicked"));
         checked.flatten().collect()
     })
 }
@@ -217,4 +219,180 @@ pub fn seated_keys(state: &LedgerState) -> Vec<PublicKey> {
 /// [`parity_copy_among`] the keys `state` seats.
 pub fn parity_copy(state: &LedgerState, update: &SignedLedgerUpdate) -> bool {
     parity_copy_among(&seated_keys(state), update)
+}
+
+/// Whether `a` and `b` are one party's key: the same x-coordinate, whatever their parity bytes
+/// (DEP-02 "A hash does not name one update"). Every comparison of who signed goes through it.
+pub fn same_party(a: &PublicKey, b: &PublicKey) -> bool {
+    a.x_only_public_key().0 == b.x_only_public_key().0
+}
+
+/// The keys an operation seats or names as a party, in field order: a `LedgerOpen`'s or
+/// `QuorumJoin`'s operator_id, a `QuorumAddMember`'s or `QuorumRemoveMember`'s quorum_member, a
+/// `QuorumBegin`'s quorum_members and migration_receiver, a `DisputeAcquire`'s new_custodian (the
+/// same fields as cl-deposits' `%seating-keys`).
+fn seating_keys(o: &LedgerOperation) -> Vec<PublicKey> {
+    match o {
+        LedgerOperation::LedgerOpen { operator_id, .. }
+        | LedgerOperation::QuorumJoin { operator_id, .. } => vec![*operator_id],
+        LedgerOperation::QuorumAddMember { quorum_member, .. }
+        | LedgerOperation::QuorumRemoveMember { quorum_member, .. } => vec![*quorum_member],
+        LedgerOperation::QuorumBegin {
+            quorum_members,
+            migration_receiver,
+            ..
+        } => quorum_members
+            .iter()
+            .map(|m| m.pubkey)
+            .chain(*migration_receiver)
+            .collect(),
+        LedgerOperation::DisputeAcquire { new_custodian, .. } => vec![*new_custodian],
+        _ => Vec::new(),
+    }
+}
+
+/// x-only key -> the form the ledger's own records give that party (DEP-02 "Keys are compared by
+/// x"). The parties known are the operator of the `LedgerOpen` the ledger's id derives from and, as
+/// far as that goes, every key an operation signed by a known party seats. Each x takes the form it
+/// is first given in chain order (sequence, then encoding; the id's `LedgerOpen` first), never by
+/// arrival. A stranger names nothing. Mirrors cl-deposits' `key-forms`.
+pub fn key_forms(
+    updates: &[SignedLedgerUpdate],
+) -> std::collections::HashMap<bitcoin::secp256k1::XOnlyPublicKey, PublicKey> {
+    key_forms_from(updates, &[])
+}
+
+/// [`key_forms`] for a read that need not hold the `LedgerOpen` (a window, a catch-up from a
+/// mark): `seed`, the keys the reader's own state seats ([`seated_keys`]), are known first and keep
+/// their forms; the window adds only what they and the id's `LedgerOpen`, where present, seat. A
+/// whole read and a windowed one so restore alike.
+pub fn key_forms_from(
+    updates: &[SignedLedgerUpdate],
+    seed: &[PublicKey],
+) -> std::collections::HashMap<bitcoin::secp256k1::XOnlyPublicKey, PublicKey> {
+    use std::collections::{HashMap, HashSet};
+    let x = |k: &PublicKey| k.x_only_public_key().0;
+    let mut forms: HashMap<bitcoin::secp256k1::XOnlyPublicKey, PublicKey> = HashMap::new();
+    let open = crate::custody::origin_of(updates);
+    let mut roots: Vec<PublicKey> = Vec::new();
+    if let Some(o) = open {
+        roots.push(o);
+    }
+    roots.extend(seed.iter().copied());
+    if roots.is_empty() {
+        return forms;
+    }
+    for k in seed {
+        forms.entry(x(k)).or_insert(*k);
+    }
+    // the seating updates only, by signer
+    let seating: Vec<(&SignedLedgerUpdate, Vec<PublicKey>)> = updates
+        .iter()
+        .filter_map(|u| {
+            let ks = LedgerOperation::tlv_decode(&u.message)
+                .ok()
+                .map(|o| seating_keys(&o))?;
+            (!ks.is_empty()).then_some((u, ks))
+        })
+        .collect();
+    let mut by_signer: HashMap<_, Vec<&Vec<PublicKey>>> = HashMap::new();
+    for (u, ks) in &seating {
+        by_signer.entry(x(&u.operator_id)).or_default().push(ks);
+    }
+    let mut known: HashSet<_> = roots.iter().map(x).collect();
+    let mut todo: Vec<_> = known.iter().copied().collect();
+    while let Some(k) = todo.pop() {
+        for ks in by_signer.get(&k).into_iter().flatten() {
+            for m in ks.iter() {
+                if known.insert(x(m)) {
+                    todo.push(x(m));
+                }
+            }
+        }
+    }
+    if let Some(o) = open {
+        forms.entry(x(&o)).or_insert(o);
+    }
+    let mut ordered: Vec<(u64, Vec<u8>, &Vec<PublicKey>)> = seating
+        .iter()
+        .filter(|(u, _)| known.contains(&x(&u.operator_id)))
+        .map(|(u, ks)| {
+            (
+                u.sequence_number,
+                deposits_protocol::tlv::TlvEncode::tlv_encode(*u),
+                ks,
+            )
+        })
+        .collect();
+    ordered.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+    for (_, _, ks) in ordered {
+        for k in ks.iter() {
+            forms.entry(x(k)).or_insert(*k);
+        }
+    }
+    forms
+}
+
+/// `u` with each header key in its party's one form: the form `forms` gives its x, else the even
+/// one. The operator key is under no hash; a cosigner key only through the cosignatures' order, so
+/// those are restored only where that order stays as it is. Mirrors cl-deposits' `restored-update`.
+pub fn restored_update(
+    u: SignedLedgerUpdate,
+    forms: &std::collections::HashMap<bitcoin::secp256k1::XOnlyPublicKey, PublicKey>,
+) -> SignedLedgerUpdate {
+    let form = |k: &PublicKey| {
+        let x = k.x_only_public_key().0;
+        forms
+            .get(&x)
+            .copied()
+            .unwrap_or_else(|| x.public_key(bitcoin::secp256k1::Parity::Even))
+    };
+    let mut u = u;
+    u.operator_id = form(&u.operator_id);
+    let new: Vec<PublicKey> = u
+        .cosignatures
+        .iter()
+        .map(|c| form(&c.cosigner_pubkey))
+        .collect();
+    let order = |ks: Vec<[u8; 33]>| {
+        let mut idx: Vec<usize> = (0..ks.len()).collect();
+        idx.sort_by(|&a, &b| ks[a].cmp(&ks[b]));
+        idx
+    };
+    let same_order = order(
+        u.cosignatures
+            .iter()
+            .map(|c| c.cosigner_pubkey.serialize())
+            .collect(),
+    ) == order(new.iter().map(|k| k.serialize()).collect());
+    if same_order {
+        for (c, k) in u.cosignatures.iter_mut().zip(new) {
+            c.cosigner_pubkey = k;
+        }
+    }
+    u
+}
+
+/// `updates` with every header key restored to its party's one form ([`key_forms`],
+/// [`restored_update`]) and each update then once, in the order given: a parity copy is the update
+/// it copies, byte for byte, so no reader can pick the copy and which copy came is of no account
+/// (review 2026-12-23). The relay read and every judge's set go through this. Mirrors cl-deposits'
+/// `one-per-update`.
+pub fn one_per_update(updates: Vec<SignedLedgerUpdate>) -> Vec<SignedLedgerUpdate> {
+    one_per_update_from(updates, &[])
+}
+
+/// [`one_per_update`] for a read that need not hold the `LedgerOpen`, with the keys the reader's
+/// own state seats known first ([`key_forms_from`]).
+pub fn one_per_update_from(
+    updates: Vec<SignedLedgerUpdate>,
+    seed: &[PublicKey],
+) -> Vec<SignedLedgerUpdate> {
+    let forms = key_forms_from(&updates, seed);
+    let mut seen = std::collections::HashSet::new();
+    updates
+        .into_iter()
+        .map(|u| restored_update(u, &forms))
+        .filter(|u| seen.insert(deposits_protocol::tlv::TlvEncode::tlv_encode(u)))
+        .collect()
 }

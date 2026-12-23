@@ -1185,7 +1185,12 @@ impl Node {
             tokio::task::yield_now().await;
         }
         let pages = walk.pages();
-        let (mut all_fetched, dropped_unverified) = walk.finish();
+        let (all_fetched, dropped_unverified) = walk.finish();
+        // a parity copy is the update it copies: of a set, the one the ledger's records name, so an
+        // import never takes the copy for the update (review 2026-12-22: a newer copy with a
+        // cosigner key flipped left a fault ledger's history without its update)
+        let seats = self.held_seats(ledger_id);
+        let mut all_fetched = deposits_core::acceptance::one_per_update_from(all_fetched, &seats);
 
         if dropped_unverified > 0 {
             tracing::warn!(
@@ -1594,6 +1599,17 @@ impl Node {
     /// async (actor processes off its own task) so the in-memory chain
     /// may still trail this return value by a tick; callers using the
     /// count for "did we make progress" decisions accept that lag.
+    /// The keys the replica's own state of `ledger_id` seats (none when it holds none): what names the
+    /// forms of a read that need not hold the ledger's `LedgerOpen` (`one_per_update_from`).
+    pub(crate) fn held_seats(&self, ledger_id: &str) -> Vec<bitcoin::secp256k1::PublicKey> {
+        let arc = {
+            let ledgers = self.handler.ledgers.lock().unwrap();
+            ledgers.get(ledger_id).cloned()
+        };
+        arc.map(|a| deposits_core::acceptance::seated_keys(&a.read().unwrap().state))
+            .unwrap_or_default()
+    }
+
     pub(crate) fn catch_up_ledger_from_event_store(&self, ledger_id: &str) -> usize {
         let ledger_arc = {
             let ledgers = self.handler.ledgers.lock().unwrap();
@@ -1753,8 +1769,11 @@ impl Node {
         // fix/pattern as `fetch_all_ledger_updates_paginated` /
         // `reimport_joined_ledger`; terminate on a stall, not on page size.
         let mut all_fetched: Vec<deposits_core::SignedLedgerUpdate> = Vec::new();
-        let mut seen: std::collections::HashSet<([u8; 33], [u8; 32])> =
-            std::collections::HashSet::new();
+        // By whole encoding: a copy with a cosigner key's parity byte flipped has the operator and
+        // content hash of the update, and a newer one read first dropped the update itself, so every
+        // judge had no verdict (review 2026-12-22); copies are kept once at the end
+        // (`one_per_update`), the one the ledger's records name.
+        let mut seen: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
         let mut until_ts: Option<u64> = None;
         let mut pages = 0u32;
         let mut stalls = 0u32;
@@ -1788,7 +1807,7 @@ impl Node {
                 if let Ok(b) = BASE64.decode(&event.content) {
                     if let Ok(u) = deposits_core::SignedLedgerUpdate::decode_authentic(&b) {
                         if crate::nostr::update_is_of(&u, ledger_id)
-                            && seen.insert((u.operator_id.serialize(), u.content_hash))
+                            && seen.insert(deposits_core::TlvEncode::tlv_encode(&u))
                         {
                             all_fetched.push(u);
                             fresh += 1;
@@ -1810,7 +1829,12 @@ impl Node {
             tokio::task::yield_now().await;
         }
 
-        Ok(self.handler.adopt_owned_updates(ledger_id, all_fetched))
+        // a catch-up from the replica's tip holds no LedgerOpen: the keys its state seats name the forms
+        let seats = self.held_seats(ledger_id);
+        Ok(self.handler.adopt_owned_updates(
+            ledger_id,
+            deposits_core::acceptance::one_per_update_from(all_fetched, &seats),
+        ))
     }
 
     /// The watches, untimed and each one pass at a time, in tasks of their own: an answer to a spend

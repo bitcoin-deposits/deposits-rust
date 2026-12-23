@@ -3386,3 +3386,181 @@ async fn a_member_is_seated_on_the_vault_spent_and_a_reader_is_not() {
     other.input[0].previous_output.vout += 1;
     assert!(!s.ms[1].node.seated_on_spent_vault(&s.id, &other));
 }
+
+/// A copy of any update with its operator key's parity byte flipped verifies (the signature is over
+/// the x-only key) and anyone makes one from public data. In cl-deposits one such copy on the relay
+/// made a judge convict an honest confiscation's signer (review 2026-12-22, found by a peer agent).
+/// Here: the verdict and a lapsed challenge, each with one copy more on the relay; the copies dated
+/// after the originals (so a newest-first relay gives them first) and before them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_parity_copy_on_the_relay_convicts_no_signer() {
+    for dated in [None, Some(1u64)] {
+        parity_copies_dated(dated).await;
+    }
+}
+
+async fn parity_copies_dated(dated: Option<u64>) {
+    let s = Spread::new().await;
+    for i in 0..3 {
+        s.dispute(i, s.tip).await;
+    }
+    s.mine(1);
+    let (tx, h) = s.confiscate(0).await;
+    let judge = s.net.node(77).await;
+    assert_eq!(judged(&s, &judge, &tx, h).await.0, true, "excused, with nothing added");
+    let ups = judge.node.fetch_settled_updates(&s.id).await;
+    let flip = |k: &bitcoin::secp256k1::PublicKey| {
+        let mut b = k.serialize();
+        b[0] ^= 1;
+        bitcoin::secp256k1::PublicKey::from_slice(&b).unwrap()
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut found = Vec::new();
+    for (n, u) in ups.iter().enumerate() {
+        let kind = deposits_core::TlvDecode::tlv_decode(&u.message)
+            .map(|o: LedgerOperation| format!("{o:?}").split([' ', '{', '(']).next().unwrap().to_string())
+            .unwrap_or_default();
+        if !seen.insert((kind.clone(), u.operator_id)) {
+            continue;
+        }
+        let mut c = u.clone();
+        c.operator_id = flip(&u.operator_id);
+        assert!(c.verify_authentic().is_ok(), "a parity copy verifies");
+        s.ms[0].node.nostr.broadcast_ledger_update_at(&c, dated).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let j = s.net.node(90 + n as u8).await;
+        let excused = settled(&s, &j, &tx, h).await;
+        let convicted = convicts(&s, &j, &tx, h, &s.ms[0]).await;
+        eprintln!("PARITY dated {dated:?} seq {} {kind} by {}: verdict {excused:?}, a signer convicted {convicted}", u.sequence_number, &u.operator_id.to_string()[..8]);
+        if convicted || excused != Some(true) {
+            found.push(format!("seq {} {kind}: {excused:?} {convicted}", u.sequence_number));
+        }
+    }
+    assert!(found.is_empty(), "copies that changed the verdict: {found:?}");
+}
+
+/// An update whose operation does not decode is no entry, arm, QuorumBegin or anything else: one a
+/// member signs at the sequence of its own arm, beside another member's entry, left that member's arm
+/// out of cl-deposits' rebuild (review 2026-12-23). Here: one of each member's, beside each update
+/// of the dispute's kinds, and the verdict and the lapsed challenge are unchanged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_update_that_does_not_decode_is_nothing_to_a_judge() {
+    let s = Spread::new().await;
+    for i in 0..3 {
+        s.dispute(i, s.tip).await;
+    }
+    s.mine(1);
+    let (tx, h) = s.confiscate(0).await;
+    let judge = s.net.node(77).await;
+    assert_eq!(settled(&s, &judge, &tx, h).await, Some(true), "excused, with nothing added");
+    let ups = judge.node.fetch_settled_updates(&s.id).await;
+    let secp = bitcoin::secp256k1::Secp256k1::new();
+    let mut n = 0u8;
+    for like in ups.iter().filter(|u| {
+        use deposits_core::vault_spend::{op_is, DISPUTE_ACQUIRE, DISPUTE_ENTER, QUORUM_BEGIN};
+        op_is(&u.message, DISPUTE_ENTER) || op_is(&u.message, QUORUM_BEGIN) || op_is(&u.message, DISPUTE_ACQUIRE) || op_is(&u.message, 57)
+    }) {
+        for m in &s.ms {
+            let mut u = like.clone();
+            u.operator_id = m.pk();
+            u.cosignatures.clear();
+            u.message.truncate(6.min(u.message.len() - 1));
+            assert!(deposits_core::TlvDecode::tlv_decode(&u.message).map(|_: LedgerOperation| ()).is_err());
+            u.content_hash = u.compute_hash();
+            u.operator_signature = secp
+                .sign_schnorr_no_aux_rand(&bitcoin::secp256k1::Message::from_digest(u.operator_digest()), &m.kp)
+                .serialize();
+            s.publish(m, &u).await;
+            n += 1;
+        }
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let j = s.net.node(120).await;
+    assert_eq!(settled(&s, &j, &tx, h).await, Some(true), "excused, with {n} that do not decode");
+    assert!(!convicts(&s, &j, &tx, h, &s.ms[0]).await, "and no signer convicted");
+}
+
+/// Review 2026-12-23 (adversarial): poisoning the naming one_per_update scores by. A stranger's own
+/// LedgerOpen at seq 0 under the ledger's id names itself; its QuorumAddMembers then name the FLIPPED
+/// form of every key on the ledger. Copies naming flipped keys then score as the originals do, and the
+/// tie goes to the least encoding: for a key whose real form is 03.., the 02.. copy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stranger_naming_the_flipped_forms_changes_no_verdict() {
+    for variant in ["clean", "copies only", "stranger only", "both"] {
+    let s = Spread::new().await;
+    for i in 0..3 {
+        s.dispute(i, s.tip).await;
+    }
+    s.mine(1);
+    let (tx, h) = s.confiscate(0).await;
+    let judge = s.net.node(77).await;
+    let all = judge.node.nostr.fetch_ledger_updates_range(&s.id, 0, u64::MAX).await.unwrap();
+    let flip = |k: &bitcoin::secp256k1::PublicKey| {
+        let mut b = k.serialize();
+        b[0] ^= 1;
+        bitcoin::secp256k1::PublicKey::from_slice(&b).unwrap()
+    };
+    let mut keys: Vec<bitcoin::secp256k1::PublicKey> = Vec::new();
+    for u in &all {
+        for k in std::iter::once(u.operator_id).chain(u.cosignatures.iter().map(|c| c.cosigner_pubkey)) {
+            if !keys.contains(&k) {
+                keys.push(k);
+            }
+        }
+    }
+    println!("REVIEW keys on the ledger: {} ({} with prefix 03)", keys.len(), keys.iter().filter(|k| k.serialize()[0] == 3).count());
+    // the stranger's seq-0 LedgerOpen under the ledger's id, and a QuorumAddMember per flipped key
+    let stranger = kp(199);
+    let mut theirs = Chain { id: s.chain.id, opener: stranger.public_key(), reserves: String::new(), updates: Vec::new() };
+    let mut open = <LedgerOperation as deposits_core::TlvDecode>::tlv_decode(&s.chain.updates[0].message).unwrap();
+    if let LedgerOperation::LedgerOpen { operator_id, .. } = &mut open {
+        *operator_id = stranger.public_key();
+    }
+    theirs.push(&stranger, open, 1, &[]);
+    let qam = s.chain.updates.iter().find_map(|u| match <LedgerOperation as deposits_core::TlvDecode>::tlv_decode(&u.message) {
+        Ok(o @ LedgerOperation::QuorumAddMember { .. }) => Some(o),
+        _ => None,
+    }).unwrap();
+    for k in &keys {
+        let mut o = qam.clone();
+        if let LedgerOperation::QuorumAddMember { quorum_member, .. } = &mut o {
+            *quorum_member = flip(k);
+        }
+        theirs.push(&stranger, o, 1, &[]);
+    }
+    let copies: Vec<SignedLedgerUpdate> = all.iter().filter_map(|u| {
+        let mut c = u.clone();
+        c.operator_id = flip(&u.operator_id);
+        for x in c.cosignatures.iter_mut() { x.cosigner_pubkey = flip(&x.cosigner_pubkey); }
+        (c.verify_authentic().is_ok() && c.chain_hash() == u.chain_hash()).then_some(c)
+    }).chain(all.iter().filter_map(|u| {
+        let mut c = u.clone();
+        c.operator_id = flip(&u.operator_id);
+        (c.verify_authentic().is_ok() && c.chain_hash() == u.chain_hash()).then_some(c)
+    })).collect();
+    println!("REVIEW stranger updates {}, copies {}", theirs.updates.len(), copies.len());
+    let publisher = s.net.node(90).await;
+    let sent: Vec<&SignedLedgerUpdate> = match variant {
+        "clean" => vec![],
+        "copies only" => copies.iter().collect(),
+        "stranger only" => theirs.updates.iter().collect(),
+        _ => theirs.updates.iter().chain(copies.iter()).collect(),
+    };
+    for u in sent {
+        let _ = publisher.node.nostr.broadcast_ledger_update(u).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    let mut back = judge.node.nostr.fetch_ledger_updates_range(&s.id, 0, u64::MAX).await.unwrap();
+    println!("REVIEW relay read gives {} updates", back.len());
+    back = deposits_core::acceptance::one_per_update(back);
+    let flipped_kept = back.iter().filter(|u| !all.iter().any(|a| a.operator_id == u.operator_id && a.chain_hash() == u.chain_hash())
+        && all.iter().any(|a| a.chain_hash() == u.chain_hash())).count();
+    println!("REVIEW after one_per_update: {} updates, {} of them a flipped copy kept in place of the original", back.len(), flipped_kept);
+    let v = convicts(&s, &judge, &tx, h, &s.ms[0]).await;
+    let (excused, _) = judged(&s, &s.net.node(79).await, &tx, h).await;
+    println!("REVIEW [{variant}] convicts the honest signer = {v}; a judge excuses the confiscation = {excused}");
+    assert!(!v, "[{variant}] an honest signer convicted");
+    assert_eq!(flipped_kept, 0, "[{variant}] a flipped copy kept in place of the original");
+    assert!(excused, "[{variant}] the honest confiscation not excused");
+    }
+}

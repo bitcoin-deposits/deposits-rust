@@ -1706,7 +1706,7 @@ fn ledger_cache() -> &'static Mutex<HashMap<String, ArmerSet>> {
 #[derive(Clone)]
 pub(crate) struct LotteryUpdates {
     pub updates: std::sync::Arc<Vec<SignedLedgerUpdate>>,
-    keys: std::collections::HashSet<([u8; 33], [u8; 32])>,
+    keys: std::collections::HashSet<([u8; 32], [u8; 32])>,
     /// The newest `created_at` fetched.
     pub newest_ts: u64,
     /// The last whole-ledger fetch.
@@ -1760,10 +1760,13 @@ pub(crate) struct Merged {
 
 impl LotteryUpdates {
     pub(crate) fn new(updates: Vec<SignedLedgerUpdate>, newest_ts: Option<u64>) -> Self {
+        // a parity copy is the update it copies; of a set, the one the ledger's records name (review
+        // 2026-12-22: by (operator, content hash) alone the first was kept, the copy if it came first)
+        let updates = deposits_core::acceptance::one_per_update(updates);
         let mut keys = std::collections::HashSet::with_capacity(updates.len());
         let mut kept = Vec::with_capacity(updates.len());
         for u in updates {
-            if keys.insert((u.operator_id.serialize(), u.content_hash)) {
+            if keys.insert((u.operator_id.x_only_public_key().0.serialize(), u.chain_hash())) {
                 kept.push(u);
             }
         }
@@ -1827,7 +1830,7 @@ impl LotteryUpdates {
             .filter(|u| {
                 let new = self
                     .keys
-                    .insert((u.operator_id.serialize(), u.content_hash));
+                    .insert((u.operator_id.x_only_public_key().0.serialize(), u.chain_hash()));
                 overlapped |= !new;
                 new
             })
