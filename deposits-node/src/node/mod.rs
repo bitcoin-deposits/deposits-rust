@@ -907,6 +907,8 @@ mod huge_sequence_tests;
 #[cfg(test)]
 mod named_dispute_tests;
 #[cfg(test)]
+mod outcome_queue_tests;
+#[cfg(test)]
 mod pending_ids_tests;
 #[cfg(test)]
 mod receive_witness_tests;
