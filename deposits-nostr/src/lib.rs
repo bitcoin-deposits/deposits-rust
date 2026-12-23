@@ -498,6 +498,29 @@ pub fn update_is_of(
     ledger_id.starts_with(&id) || (ledger_id.len() < id.len() && id.starts_with(ledger_id))
 }
 
+/// How the read of one author's own reveals ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NameRead {
+    /// To the end.
+    Finished,
+    /// The author's own events are more than the cap per author, or more in one second than a
+    /// relay gives at once.
+    Capped,
+    /// The relay did not answer.
+    Cut,
+}
+
+/// What `read_custody_lottery_reveals_by_name` read.
+pub struct RevealsRead {
+    pub reveals: Vec<CustodyLotteryReveal>,
+    /// Each named author and how the read of its own ended.
+    pub by_name: Vec<(nostr_sdk::PublicKey, NameRead)>,
+    /// Whether the read of everyone's reached the end.
+    pub everyones_whole: bool,
+    /// How many of the named authors have a reveal under their own key in hand.
+    pub in_hand: usize,
+}
+
 /// What [`read_whole`] read. `finished`: there is no more; else the bounds given were reached.
 pub struct WholeRead {
     pub events: Vec<Event>,
@@ -4269,6 +4292,23 @@ impl NostrTransport {
         ledger_id: &str,
         authors: &[nostr_sdk::PublicKey],
     ) -> (Vec<CustodyLotteryReveal>, bool) {
+        let read = self.read_custody_lottery_reveals_by_name(ledger_id, authors).await;
+        let finished = read.everyones_whole || (!authors.is_empty() && read.in_hand == authors.len());
+        (read.reveals, finished)
+    }
+
+    /// The reveals of `ledger_id`, and how each read ended (DEP-04, "A read that must be whole is
+    /// by name"). A reveal is authored by its armer's own key, so the read of an author by name
+    /// decides for it alone: `Finished` with no reveal, it did not reveal, whatever anyone dated
+    /// into one second under the ledger's tag; `Capped`, its own events are more than the cap per
+    /// author (or more in one second than a relay gives): its own loss; `Cut`, the relay did not
+    /// answer: no answer. Each author is asked under the `d` and the `l` tag. Everyone's are read
+    /// too, as far as that goes. Who is unheard: `armers_unheard` in deposits-node.
+    pub async fn read_custody_lottery_reveals_by_name(
+        &self,
+        ledger_id: &str,
+        authors: &[nostr_sdk::PublicKey],
+    ) -> RevealsRead {
         let filters = vec![
             Filter::new()
                 .kind(Kind::Custom(KIND_CUSTODY_LOTTERY_REVEAL))
@@ -4283,20 +4323,29 @@ impl NostrTransport {
         let mut events: Vec<Event> = Vec::new();
         let mut seen = std::collections::HashSet::new();
         let mut in_hand = 0;
+        let mut by_name = Vec::new();
         for a in authors {
             let mut has = false;
+            let mut end = NameRead::Finished;
             for f in &filters {
                 let own = f.clone().author(*a);
                 match read_whole(&self.history_client, &own, ANSWERS_PER_MEMBER, ANSWER_BYTES_PER_MEMBER).await {
                     Ok(got) => {
+                        if !got.finished && end == NameRead::Finished {
+                            end = NameRead::Capped;
+                        }
                         has |= got.events.iter().any(|e| e.pubkey == *a && of_ledger(e));
                         events.extend(got.events.into_iter().filter(|e| seen.insert(e.id)));
                     }
                     // a cut read is no answer for this author: it is unheard unless its reveal
                     // is in hand or everyone's read reaches the end
-                    Err(e) => tracing::debug!("reveals of {} by {a}: {e}", &ledger_id[..16.min(ledger_id.len())]),
+                    Err(e) => {
+                        end = NameRead::Cut;
+                        tracing::debug!("reveals of {} by {a}: {e}", &ledger_id[..16.min(ledger_id.len())]);
+                    }
                 }
             }
+            by_name.push((*a, end));
             in_hand += usize::from(has);
         }
         let mut wide = true;
@@ -4309,7 +4358,6 @@ impl NostrTransport {
                 Err(_) => wide = false,
             }
         }
-        let finished = wide || (!authors.is_empty() && in_hand == authors.len());
 
         let mut reveals = Vec::new();
         for event in events.iter() {
@@ -4323,7 +4371,7 @@ impl NostrTransport {
             }
         }
 
-        (reveals, finished)
+        RevealsRead { reveals, by_name, everyones_whole: wide, in_hand }
     }
 
     /// The signed rotations published for `ledger_id` (Kind 9107, DEP-03

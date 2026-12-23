@@ -3968,10 +3968,7 @@ pub async fn recovery_lottery_claim(args: &[String]) -> Result<(), Box<dyn std::
     };
     disputants.sort_unstable();
     disputants.dedup();
-    let (reveals, finished) = reveal_transport.read_custody_lottery_reveals(&ledger_id, &disputants).await;
-    if !finished {
-        return Err("the reveals were not all read: a disputant may have revealed where the relay did not let us see".into());
-    }
+    let reveals_read = reveal_transport.read_custody_lottery_reveals_by_name(&ledger_id, &disputants).await;
 
     // Extract DisputeArmed participants. Also keep the per-participant
     // `replacement_collateral` declaration so the winner can build a
@@ -4014,6 +4011,26 @@ pub async fn recovery_lottery_claim(args: &[String]) -> Result<(), Box<dyn std::
     if participants.is_empty() {
         return Err("No DisputeArmed participants found".into());
     }
+
+    // Who is unheard: no answer then, never "did not reveal" (the node's own rule and function).
+    {
+        use crate::node::lottery_recovery::{armers_read, armers_unheard, latest_ruleset};
+        let in_hand: Vec<Vec<u8>> =
+            reveals_read.reveals.iter().filter_map(|r| hex::decode(&r.preimage_hex).ok()).collect();
+        let unheard = armers_unheard(
+            &armers_read(&dispute.updates, &reveals_read.by_name),
+            &in_hand,
+            reveals_read.everyones_whole,
+            !deposits_core::types::ruleset_reveals_by_name(&latest_ruleset(&dispute.updates)),
+        );
+        if unheard > 0 {
+            return Err(format!(
+                "{unheard} armer(s) unheard: no reveal in hand, and the relays did not give us theirs to the end"
+            )
+            .into());
+        }
+    }
+    let reveals = reveals_read.reveals;
 
     // Debug: print participant order with full details
     println!("  Participant order (lottery-claim):");

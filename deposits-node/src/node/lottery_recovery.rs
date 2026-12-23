@@ -777,8 +777,9 @@ impl Node {
             .collect();
         disputants.sort_unstable();
         disputants.dedup();
-        let (reveals, finished) = self.nostr.read_custody_lottery_reveals(ledger_id, &disputants).await;
-        for r in reveals {
+        let read = self.nostr.read_custody_lottery_reveals_by_name(ledger_id, &disputants).await;
+        let (by_name, everyones_whole) = (read.by_name, read.everyones_whole);
+        for r in read.reveals {
             if let Ok(p) = hex::decode(&r.preimage_hex) {
                 add(p, &mut revealed);
             }
@@ -833,23 +834,17 @@ impl Node {
             }
         }
 
-        // Every armer's reveal is in hand (a preimage that hashes to the commitment of its arm is
-        // that armer's, whoever carried it): whatever the reads did, nothing is missing. Else, when
-        // the reveals were not read to the end, an armer without one is unheard: no answer, never
-        // "did not reveal" (an unread reveal would count against its member: review 2026-12-23).
-        // deposits-rust publishes its reveal under its messaging key, which no record binds, so a
-        // read by the armer's name finds only reveals published under the armer's own key.
+        // Who is unheard: no answer then, never "did not reveal" (`armers_unheard`).
         {
-            let armed: Vec<[u8; 20]> = (updates.iter())
-                .filter_map(|u| match deposits_core::TlvDecode::tlv_decode(&u.message) {
-                    Ok(deposits_core::messages::LedgerOperation::DisputeArmed { commitment_hash, .. }) => Some(commitment_hash),
-                    _ => None,
-                })
-                .collect();
-            let missing = armers_unheard(&armed, &revealed, finished);
+            let missing = armers_unheard(
+                &armers_read(updates, &by_name),
+                &revealed,
+                everyones_whole,
+                !deposits_core::types::ruleset_reveals_by_name(&latest_ruleset(updates)),
+            );
             if missing > 0 {
                 tracing::warn!(
-                    "Kind 9106 reveals of {} not all read, and {missing} armer(s) have none in hand: unheard",
+                    "Kind 9106 reveals of {}: {missing} armer(s) unheard (no reveal in hand, and the relays did not give us theirs to the end)",
                     &ledger_id[..16.min(ledger_id.len())]
                 );
                 return None;
@@ -2226,16 +2221,48 @@ mod tests {
     }
 }
 
-/// How many of the armers' `commitments` no preimage in hand opens, when everyone's read of the
-/// reveals did not reach the end (`whole` false): those armers are unheard. 0: every one is in
-/// hand, or the read was whole and an armer without a reveal did not reveal.
-/// (vectors/reveals_read.json; cl-deposits: `unheard-armers`.)
-pub(crate) fn armers_unheard(commitments: &[[u8; 20]], preimages: &[Vec<u8>], whole: bool) -> usize {
+/// How many armers, each its commitment and how the read of its own reveals ended, are unheard:
+/// no preimage in hand opens the commitment, everyone's read did not reach the end (`whole` false),
+/// and its own read was cut, or `legacy` (reveals under a key that is not the armer's are still
+/// read: the ledger's ruleset lacks `ruleset_reveals_by_name`). An armer that is not unheard and
+/// has no reveal in hand did not reveal. (vectors/reveals_read.json; cl-deposits: `unheard-armers`.)
+pub(crate) fn armers_unheard(
+    armers: &[([u8; 20], crate::nostr::NameRead)],
+    preimages: &[Vec<u8>],
+    whole: bool,
+    legacy: bool,
+) -> usize {
     use bitcoin::hashes::{hash160, Hash as _};
     if whole {
         return 0;
     }
-    (commitments.iter()).filter(|c| !preimages.iter().any(|p| hash160::Hash::hash(p).to_byte_array() == **c)).count()
+    (armers.iter())
+        .filter(|(c, _)| !preimages.iter().any(|p| hash160::Hash::hash(p).to_byte_array() == *c))
+        .filter(|(_, end)| legacy || *end == crate::nostr::NameRead::Cut)
+        .count()
+}
+
+/// Each `DisputeArmed` among `updates`: its commitment, and how the read of its signer's own
+/// reveals ended (`Cut` for one that was not read by name).
+pub(crate) fn armers_read(
+    updates: &[deposits_core::SignedLedgerUpdate],
+    by_name: &[(nostr_sdk::PublicKey, crate::nostr::NameRead)],
+) -> Vec<([u8; 20], crate::nostr::NameRead)> {
+    (updates.iter())
+        .filter_map(|u| match deposits_core::TlvDecode::tlv_decode(&u.message) {
+            Ok(deposits_core::messages::LedgerOperation::DisputeArmed { commitment_hash, .. }) => {
+                let x = u.operator_id.x_only_public_key().0.serialize();
+                let end = by_name.iter().find(|(a, _)| a.to_bytes() == x).map(|(_, e)| *e);
+                Some((commitment_hash, end.unwrap_or(crate::nostr::NameRead::Cut)))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// The ruleset in force at the top of `updates`' chain.
+pub(crate) fn latest_ruleset(updates: &[deposits_core::SignedLedgerUpdate]) -> String {
+    super::armers::ruleset_at(updates, u64::MAX)
 }
 
 #[cfg(test)]
@@ -2246,18 +2273,32 @@ mod reveals_read_vector {
         let v: serde_json::Value =
             serde_json::from_str(include_str!("../../../deposits-core/tests/vectors/reveals_read.json")).unwrap();
         let cases = v["cases"].as_array().unwrap();
-        assert_eq!(cases.len(), 8);
+        assert_eq!(cases.len(), 13);
         for c in cases {
             let hexes = |k: &str| -> Vec<Vec<u8>> {
                 c[k].as_array().unwrap().iter().map(|h| hex::decode(h.as_str().unwrap()).unwrap()).collect()
             };
+            let ends = c["by_name"].as_array().map(|a| a.to_vec()).unwrap_or_default();
+            let ends = ends.iter().map(|e| match e.as_str().unwrap() {
+                "finished" => crate::nostr::NameRead::Finished,
+                "capped" => crate::nostr::NameRead::Capped,
+                "cut" => crate::nostr::NameRead::Cut,
+                other => panic!("by_name {other}"),
+            });
             let commitments: Vec<[u8; 20]> = hexes("commitments").into_iter().map(|c| c.try_into().unwrap()).collect();
+            assert_eq!(commitments.len(), ends.len(), "{}", c["name"]);
+            let armers: Vec<_> = commitments.into_iter().zip(ends).collect();
+            let legacy = match c["reveals_under_other_keys"].as_str().unwrap() {
+                "read" => true,
+                "not read" => false,
+                other => panic!("reveals_under_other_keys {other}"),
+            };
             let whole = match c["everyones_read"].as_str().unwrap() {
                 "whole" => true,
                 "cut" => false,
                 other => panic!("everyones_read {other}"),
             };
-            let got = super::armers_unheard(&commitments, &hexes("preimages"), whole);
+            let got = super::armers_unheard(&armers, &hexes("preimages"), whole, legacy);
             println!("REVEALS_READ {}: unheard {got}", c["name"].as_str().unwrap());
             assert_eq!(got as u64, c["unheard"].as_u64().unwrap(), "{}", c["name"]);
         }

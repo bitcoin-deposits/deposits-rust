@@ -731,13 +731,16 @@ async fn a_reveal_is_read_behind_a_strangers_flood() {
 
 /// 600 of a stranger's events of the reveal kind under the ledger's tags, all dated into one second.
 fn one_second_of_junk(id: &str) -> Vec<Event> {
-    let stranger = Keys::generate();
+    one_second_of_junk_by(id, &Keys::generate())
+}
+
+fn one_second_of_junk_by(id: &str, stranger: &Keys) -> Vec<Event> {
     let junk = (0..600u64).map(|i| {
         EventBuilder::new(Kind::Custom(crate::nostr::KIND_CUSTODY_LOTTERY_REVEAL), format!("{{\"junk\":{i}}}"))
             .tag(Tag::parse(["d", &id[..16]]).unwrap())
             .tag(Tag::parse(["l", id]).unwrap())
             .custom_created_at(4_000_000_000u64.into())
-            .sign_with_keys(&stranger)
+            .sign_with_keys(stranger)
             .unwrap()
     });
     junk.collect()
@@ -858,3 +861,47 @@ async fn a_cut_read_by_name_is_no_answer_for_that_disputant() {
     let (_, alone) = reader.node.nostr.read_custody_lottery_reveals(&id, &[nostr_key(&heard)]).await;
     assert!(alone);
 }
+
+/// How each read by name ended, the three ways, and what `armers_unheard` makes of them: behind a
+/// stranger's second an armer whose read by name finished with nothing did not reveal (unheard
+/// only by the exception for reveals under other keys); an armer's own heap is its own loss; a
+/// read the relay did not answer is unheard.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn each_armers_read_by_name_says_how_it_ended() {
+    use crate::node::lottery_recovery::armers_unheard;
+    use crate::nostr::NameRead;
+    let mut net = TestNet::new(100).await;
+    let id = hex::encode([0x5eu8; 32]);
+    let (revealed, withheld, heaper, cut) = (net.node(12).await, net.node(14).await, net.node(15).await, net.node(16).await);
+    let preimage = [8u8; 20];
+    let mut events = one_second_of_junk(&id);
+    events.push(reveal_under_own_key(&revealed, &id, &preimage, &["d", "l"]));
+    let heapers = Keys::new(nostr_sdk::SecretKey::from_slice(&heaper.kp.secret_bytes()).unwrap());
+    events.extend(one_second_of_junk_by(&id, &heapers));
+    static CUT: std::sync::OnceLock<nostr_sdk::PublicKey> = std::sync::OnceLock::new();
+    CUT.set(nostr_key(&cut)).ok();
+    let (relay, _) = super::test_net::spawn_relay_that(events, |_, filters| {
+        !filters.iter().any(|f| f.authors.as_ref().is_some_and(|a| a.contains(CUT.get().unwrap())))
+    })
+    .await;
+    net.relay = relay;
+    super::test_net::cap(&net.relay, 500);
+    let reader = net.node(11).await;
+    let named = [nostr_key(&revealed), nostr_key(&withheld), nostr_key(&heaper), nostr_key(&cut)];
+    let read = reader.node.nostr.read_custody_lottery_reveals_by_name(&id, &named).await;
+    let ends: Vec<NameRead> = read.by_name.iter().map(|(_, e)| *e).collect();
+    println!("BY NAME revealed, withheld, own heap, unanswered: {ends:?}; everyone's whole {}", read.everyones_whole);
+    assert_eq!(ends, [NameRead::Finished, NameRead::Finished, NameRead::Capped, NameRead::Cut]);
+    assert!(!read.everyones_whole, "the stranger's second keeps everyone's read from its end");
+    use bitcoin::hashes::{hash160, Hash as _};
+    let c = |p: &[u8]| hash160::Hash::hash(p).to_byte_array();
+    let in_hand: Vec<Vec<u8>> = read.reveals.iter().map(|r| hex::decode(&r.preimage_hex).unwrap()).collect();
+    assert!(in_hand.contains(&preimage.to_vec()));
+    let armers: Vec<_> = [c(&preimage), c(&[1u8; 20]), c(&[2u8; 20]), c(&[3u8; 20])].into_iter().zip(ends).collect();
+    let by_name = armers_unheard(&armers, &in_hand, read.everyones_whole, false);
+    let exception = armers_unheard(&armers, &in_hand, read.everyones_whole, true);
+    println!("BY NAME unheard: {by_name} (reveals under other keys not read), {exception} (read: the exception)");
+    assert_eq!(by_name, 1, "only the armer whose read the relay did not answer is unheard");
+    assert_eq!(exception, 3, "while reveals under other keys are read, every armer with none in hand is");
+}
+

@@ -104,6 +104,16 @@ pub fn ruleset_expiry_ends_on_spend(ruleset_name: &str) -> bool {
     carries_v8_rules(ruleset_name)
 }
 
+/// DEP-04, "A read that must be whole is by name" (ruled 2026-12-23): whether a lottery reveal counts
+/// only under its armer's own key, so that the read of that armer by name decides alone. No ruleset
+/// carries it yet: until one does, a reveal under a key that is not the armer's (as deposits-rust
+/// published its own, under its messaging key) is still read with everyone's, and an armer with no
+/// reveal in hand is unheard while that read has not reached the end. Shared with cl-deposits'
+/// `:reveals-by-name`; vector `reveals_read.json`.
+pub fn ruleset_reveals_by_name(_ruleset_name: &str) -> bool {
+    false
+}
+
 /// DEP-06 §Spend challenge, `strict-lottery-v8` (ruled 2026-11-19): a rotating `QuorumBegin`
 /// that names this ruleset also answers a spend of its rung when its cosignatures met the
 /// ledger's own DEP-05 requirement at the height it was recorded, below the spent tier's floor.
