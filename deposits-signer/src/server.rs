@@ -223,9 +223,28 @@ where
             }
             Err(e) => return Err(ServerError::Frame(e)),
         };
+        if matches!(req.op, SignOp::OperatorMark { .. })
+            && older_for().lock().unwrap().contains(&hello.node_pubkey)
+        {
+            // as a deposits-signer built before the request existed: the frame does not decode
+            return Err(ServerError::Handshake("unknown request".into()));
+        }
         let response = handle_request(&*conn_signer, &ctx.policy, req);
         write_frame(stream, &response).await?;
     }
+}
+
+fn older_for() -> &'static std::sync::Mutex<std::collections::HashSet<PublicKey>> {
+    static M: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<PublicKey>>> =
+        std::sync::OnceLock::new();
+    M.get_or_init(Default::default)
+}
+
+/// For tests: answer the daemon whose transport key is `node` as a deposits-signer that does not
+/// know [`SignOp::OperatorMark`] does, by dropping the connection at it.
+#[doc(hidden)]
+pub fn act_older_for(node: PublicKey) {
+    older_for().lock().unwrap().insert(node);
 }
 
 /// What the log says of a refused signature: the daemon may show its user only a timeout.

@@ -500,7 +500,7 @@ async fn with_relays_that_hold_nothing_the_signers_mark_says_whether_the_dir_is_
     let _ = op2.node.catch_up_owned_ledger(&id).await;
     let said = remove(&net, &op2, &id, 4, 10).await;
     eprintln!("RELAYS HOLD NOTHING, no mark: {said:?}");
-    assert!(!said.0 && said.1.contains("there is no signed mark for it"), "{said:?}");
+    assert!(!said.0 && said.1.contains("this signer keeps no record of what it signed"), "{said:?}");
 }
 
 fn is_the_third(e: &nostr_sdk::Event) -> bool {
@@ -540,4 +540,37 @@ async fn a_read_cut_short_is_caught_by_the_signers_mark_and_by_nothing_else() {
             assert_eq!(twice, vec![(3, Ok(()))], "without a mark: a valid Equivocation");
         }
     }
+}
+
+/// A deposits-signer built before the mark could be asked for drops the connection at the
+/// request. The node says so in as many words, and goes on signing through it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_older_signer_is_named_and_still_signs() {
+    let (net, op, id, full) = alone(true).await;
+    super::test_net::lose(&net.relay, |_| true);
+    let (_net2, mut op2) = from_backup(&net, op, &id, &full, 0, true).await;
+    let daemon = crate::node::Node::load_or_init_transport_secret(&op2.node.data_dir).unwrap();
+    deposits_signer::server::act_older_for(daemon.public_key(&bitcoin::secp256k1::Secp256k1::new()));
+    op2.start_unread().await;
+    let _ = op2.node.catch_up_owned_ledger(&id).await;
+    let said = remove(&net, &op2, &id, 4, 10).await;
+    eprintln!("AN OLDER SIGNER: {said:?}");
+    assert!(
+        !said.0 && said.1.contains("this deposits-signer is older than this node: upgrade it"),
+        "{said:?}"
+    );
+    // the relays have the ledger again: it reads it back and signs, through the same signer
+    for u in &full {
+        op2.node.nostr.broadcast_ledger_update_at(u, None).await.unwrap();
+    }
+    let mut said = (false, String::new());
+    for _ in 0..5 {
+        let _ = op2.node.catch_up_owned_ledger(&id).await;
+        said = remove(&net, &op2, &id, 4, 10).await;
+        if said.0 {
+            break;
+        }
+    }
+    eprintln!("AN OLDER SIGNER, the relays whole again: {said:?}");
+    assert!(said.0, "{said:?}");
 }

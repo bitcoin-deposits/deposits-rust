@@ -4267,6 +4267,13 @@ impl DepositsHandler {
             let l = ledgers.get(ledger_id)?.read().unwrap();
             let tip = l.state.sequence;
             let mark = self.signer.operator_mark(&l.ledger_id());
+            if let Err(deposits_signer_api::SignerError::Unsupported(why)) = &mark {
+                // no floor from the signer's record: say so once per read
+                tracing::warn!(
+                    "our ledger {}: no signed mark to hold this data dir to: {why}",
+                    &ledger_id[..16.min(ledger_id.len())]
+                );
+            }
             if let Ok(Some(n)) = mark {
                 if tip < n {
                     return Some(format!(
@@ -4287,7 +4294,10 @@ impl DepositsHandler {
                     Ok(Some(n)) => Some(format!(
                         "its relays gave nothing of it (unreachable, or they do not hold it), and its signed mark (seq {n}) is not this data dir's tip (seq {tip}): nothing says this data dir is whole, not signing"
                     )),
-                    Ok(None) | Err(deposits_signer_api::SignerError::Unsupported(_)) => Some(
+                    Err(deposits_signer_api::SignerError::Unsupported(why)) => Some(format!(
+                        "its relays gave nothing of it (unreachable, or they do not hold it), and its signed mark cannot be asked for: {why}"
+                    )),
+                    Ok(None) => Some(
                         "its relays gave nothing of it (unreachable, or they do not hold it), and there is no signed mark for it: nothing says this data dir is whole, not signing"
                             .to_string(),
                     ),
