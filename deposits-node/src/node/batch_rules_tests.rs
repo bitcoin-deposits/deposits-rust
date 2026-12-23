@@ -795,3 +795,25 @@ async fn a_noted_fault_nobody_holds_is_dropped() {
     assert!(until(20, || m.node.handler.flagged_non_conforming(&id(&c)).is_none()).await);
     assert!(!disputed(&m, &c));
 }
+
+/// A fault found, then its update taken from our history and our log (a repair that rewrites it from
+/// relays the colluders run), and relays that answer without it: the copy kept beside the note still
+/// proves it, and the restarted member disputes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fault_whose_update_is_gone_from_history_and_relays_is_still_disputed() {
+    let net = TestNet::new(H).await;
+    let (mut m, mut c) = member(&net, 0, 0).await;
+    funded(&mut c, &[&m.kp, &kp(11), &kp(12)]);
+    let stolen = committed_theft(&c);
+    let fault = last(&stolen);
+    m.hold(&stolen);
+    // found as the actor finds it: noted, the update kept
+    m.node.handler.note_fault_kept(&id(&c), &fault);
+    // the log rewritten without it, and no relay holds it
+    let l = m.node.handler.ledgers.lock().unwrap()[&id(&c)].clone();
+    l.write().unwrap().history.pop();
+    super::test_net::lose(&net.relay, |_| true);
+    m.start().await;
+    assert!(until(20, || disputed(&m, &c)).await);
+    assert_eq!(m.node.handler.flagged_non_conforming(&id(&c)), Some(fault.sequence_number));
+}

@@ -2966,6 +2966,47 @@ impl DepositsHandler {
         self.note_fault(ledger_id, seq, None)
     }
 
+    /// `update` noted as a fault, its bytes kept beside the note (`ledgers/<id>.faults/<seq>-<hash>`):
+    /// judging it never depends on the history or on a relay, and nothing that rewrites the log, nor
+    /// relays that no longer give the update, can take the evidence away. Only our own copy failing
+    /// to prove a fault drops the note.
+    pub(crate) fn note_fault_kept(&self, ledger_id: &str, update: &SignedLedgerUpdate) {
+        use deposits_core::TlvEncode;
+        let path = self.kept_fault_path(ledger_id, update.sequence_number, &update.content_hash);
+        let written = path
+            .parent()
+            .map_or(Ok(()), fs::create_dir_all)
+            .and_then(|()| fs::write(&path, hex::encode(update.tlv_encode())));
+        if let Err(e) = written {
+            tracing::error!("could not keep the faulty update at seq {} of {}: {}", update.sequence_number, ledger_id, e);
+        }
+        self.note_fault(ledger_id, update.sequence_number, Some(update.content_hash));
+    }
+
+    fn kept_fault_path(&self, ledger_id: &str, seq: u64, hash: &[u8; 32]) -> PathBuf {
+        (self.data_dir.join("ledgers").join(format!("{ledger_id}.faults")))
+            .join(format!("{seq}-{}", hex::encode(hash)))
+    }
+
+    /// Our own copy of the update noted at `seq` of `ledger_id` (by its hash, where the note has
+    /// one), if we kept one.
+    pub(crate) fn kept_fault(&self, ledger_id: &str, seq: u64, hash: Option<[u8; 32]>) -> Option<SignedLedgerUpdate> {
+        use deposits_core::TlvDecode;
+        let dir = self.data_dir.join("ledgers").join(format!("{ledger_id}.faults"));
+        let prefix = format!("{seq}-");
+        let want = hash.map(hex::encode);
+        fs::read_dir(dir).ok()?.flatten().find_map(|e| {
+            let name = e.file_name().to_str()?.to_string();
+            let h = name.strip_prefix(&prefix)?;
+            if want.as_deref().is_some_and(|w| w != h) {
+                return None;
+            }
+            let bytes = hex::decode(fs::read_to_string(e.path()).ok()?.trim()).ok()?;
+            let u = SignedLedgerUpdate::tlv_decode(&bytes).ok()?;
+            (u.sequence_number == seq && hex::encode(u.content_hash) == h).then_some(u)
+        })
+    }
+
     pub(crate) fn note_fault(&self, ledger_id: &str, seq: u64, hash: Option<[u8; 32]>) {
         let mut flagged = self.flagged_non_conforming.lock().unwrap();
         let notes = flagged.entry(ledger_id.to_string()).or_default();
@@ -2982,8 +3023,11 @@ impl DepositsHandler {
         let Some(notes) = flagged.get_mut(ledger_id) else {
             return;
         };
-        if notes.remove(&seq).is_none() {
+        let Some(hash) = notes.remove(&seq) else {
             return;
+        };
+        if let Some(h) = hash {
+            let _ = fs::remove_file(self.kept_fault_path(ledger_id, seq, &h));
         }
         tracing::warn!(
             "{}... seq {}: noted as a fault, but the history accepts it: the note is dropped",
@@ -3061,7 +3105,7 @@ impl DepositsHandler {
             );
             return;
         }
-        self.note_fault(ledger_id, update.sequence_number, Some(update.content_hash));
+        self.note_fault_kept(ledger_id, update);
         let fault = Fault {
             ledger_id: ledger_id.to_string(),
             update: update.clone(),
@@ -3094,12 +3138,30 @@ impl DepositsHandler {
             let fork = format!("{id}_");
             let forked = ledgers.keys().any(|k| k.starts_with(&fork));
             let Some(l) = ledgers.get(&id) else {
-                missing.extend(notes.into_iter().map(|(s, h)| (id.clone(), s, h)));
+                for (seq, hash) in notes {
+                    match self.kept_fault(&id, seq, hash) {
+                        Some(kept) => out.push((Fault::at(&id, &[], &kept), forked)),
+                        None => missing.push((id.clone(), seq, hash)),
+                    }
+                }
                 continue;
             };
             let held = l.read().unwrap().history.clone();
             let mut whole: Option<Vec<SignedLedgerUpdate>> = None;
             for (seq, hash) in notes {
+                // our own copy first: it needs neither the history nor a relay
+                if let Some(kept) = self.kept_fault(&id, seq, hash) {
+                    let before: Vec<_> = {
+                        let history = if held.first().is_some_and(|u| u.sequence_number < seq) {
+                            &held
+                        } else {
+                            whole.get_or_insert_with(|| self.complete_history(&id, held.clone()))
+                        };
+                        history.iter().filter(|u| u.sequence_number < seq).cloned().collect()
+                    };
+                    out.push((Fault::at(&id, &before, &kept), forked));
+                    continue;
+                }
                 let is = |u: &SignedLedgerUpdate| {
                     u.sequence_number == seq && hash.is_none_or(|h| h == u.content_hash)
                 };
