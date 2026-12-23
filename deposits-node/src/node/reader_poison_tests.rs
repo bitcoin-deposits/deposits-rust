@@ -122,6 +122,60 @@ async fn the_copy_first_then_the_update_live() {
     assert!(until(10, || tip(&m, &lid).as_ref() == Some(&next)).await);
 }
 
+/// Live, the other way round: the copies come after the update the replica holds. None is a second
+/// update at that sequence: the replica keeps the update, publishes no fraud proof, and a proof of
+/// the pair verifies nowhere (one operator digest; or another operator id).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn copies_after_the_update_are_no_equivocation() {
+    let net = TestNet::new(100).await;
+    let (mut m, mut c) = member(&net, 3, 0).await;
+    let lid = id(&c);
+    m.start().await;
+    let pair = flippable_pair(&m, &c);
+    c.push(&kp(OP), open(40), 100, &[&pair[0], &pair[1]]);
+    let genuine = c.updates.last().unwrap().clone();
+    m.node.handle_ledger_update(arrived(&genuine)).await;
+    assert!(until(10, || tip(&m, &lid).as_ref() == Some(&genuine)).await);
+    let all = copies(&genuine);
+    assert!(all.len() > 1, "a cosigner's copy too: {}", all.len());
+    for copy in &all {
+        assert!(!super::inbound::inbound_equivocates(&genuine, copy));
+        use deposits_core::fraud::*;
+        use deposits_core::tlv::TlvEncode;
+        let proof = FraudProof {
+            proof_type: FraudProofType::Equivocation,
+            accused: hex::encode(genuine.operator_id.serialize()),
+            ledger_id: lid.clone(),
+            evidence: FraudEvidence::Equivocation {
+                sequence: genuine.sequence_number,
+                update_a_hex: hex::encode(genuine.tlv_encode()),
+                update_b_hex: hex::encode(copy.tlv_encode()),
+            },
+        };
+        assert!(verify_equivocation(&proof, &c.updates).is_err());
+        m.node.handle_ledger_update(arrived(copy)).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    assert_eq!(tip(&m, &lid).as_ref(), Some(&genuine));
+    let kind = nostr_sdk::Kind::Custom(deposits_nostr::KIND_FRAUD_PROOF);
+    let got = m
+        .node
+        .nostr
+        .fetch_client()
+        .fetch_events(
+            vec![nostr_sdk::Filter::new().kind(kind)],
+            Some(std::time::Duration::from_secs(2)),
+        )
+        .await
+        .unwrap();
+    assert_eq!(got.len(), 0, "a fraud proof was published");
+    // and the chain goes on
+    c.push(&kp(OP), open(41), 100, &[&kp(11), &kp(12)]);
+    let next = c.updates.last().unwrap().clone();
+    m.node.handle_ledger_update(arrived(&next)).await;
+    assert!(until(10, || tip(&m, &lid).as_ref() == Some(&next)).await);
+}
+
 /// A member that holds `c` as it was, and what the operator recorded since with every copy of
 /// each update: the copies come first in the list, as a relay that got them first returns them.
 async fn behind(net: &TestNet) -> (TestNode, Chain, Vec<SignedLedgerUpdate>) {
