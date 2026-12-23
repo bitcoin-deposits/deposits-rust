@@ -23,6 +23,8 @@ const COL: u64 = 30_000_000_000;
 /// `signer` operates a ledger whose quorum `judges` are, and cosigned and signed the rotation `tx` of
 /// the ledger `spent`, whose `QuorumBegin` the relay has not.
 struct Hidden {
+    /// The rotating ledger's updates everybody has (published by [`Hidden::publish_spent`]).
+    public: Vec<deposits_core::SignedLedgerUpdate>,
     net: TestNet,
     signer: TestNode,
     own: Chain,
@@ -37,8 +39,26 @@ struct Hidden {
     judged_on: Vec<Chain>,
 }
 
+/// Wait until the relay `n` reads holds `count` updates of `ledger`.
+async fn relay_holds(n: &TestNode, ledger: &[u8; 32], count: usize) {
+    let id = hex::encode(ledger);
+    for _ in 0..400 {
+        if n.node.fetch_all_ledger_updates_paginated(&id).await.len() >= count {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("the relay never held {count} updates of {}", &id[..8]);
+}
+
 impl Hidden {
     async fn new() -> Hidden {
+        Self::build(true).await
+    }
+
+    /// The same; with `publish_spent` false the rotating ledger is not yet on the relay (see
+    /// [`Self::publish_spent`]).
+    async fn build(publish_spent: bool) -> Hidden {
         let net = TestNet::new(1010).await;
         let mut nodes = Vec::new();
         // of even keys, the only ones a cl-deposits node has
@@ -171,11 +191,12 @@ impl Hidden {
             j.start().await;
             j.node.subscribe_to_ledger(&hex::encode(own.id)).await.unwrap();
         }
-        for u in own.updates.iter().chain(&public.updates) {
+        for u in &own.updates {
             let n = &signer.node.nostr;
             n.broadcast_ledger_update_at(u, None).await.unwrap();
         }
         let h = Hidden {
+            public: public.updates.clone(),
             prevout: format!("{}:{}", was.value.to_sat(), was.script_pubkey.to_hex_string()),
             net,
             signer,
@@ -187,8 +208,23 @@ impl Hidden {
             at,
             judged_on: Vec::new(),
         };
+        relay_holds(&h.signer, &h.own.id, h.own.updates.len()).await;
+        if publish_spent {
+            h.publish_spent().await;
+        }
         h.mine(1);
         h
+    }
+
+    /// The rotating ledger's public updates onto the relay, waited for there: a judge's gap-fill reads
+    /// the relay, and one that ran ahead of the publish parked the proof and noted no window (seen
+    /// 8 of 48 under load, 2026-12-23).
+    async fn publish_spent(&self) {
+        for u in &self.public {
+            let n = &self.signer.node.nostr;
+            n.broadcast_ledger_update_at(u, None).await.unwrap();
+        }
+        relay_holds(&self.signer, &self.spent.id, self.public.len()).await;
     }
 
     /// Each judge operates a ledger of its own with an active quorum (the other judges and the
@@ -495,6 +531,49 @@ async fn a_challenge_nobody_was_shown_convicts_no_signer() {
         .count();
     assert!(by_cosigners >= 2, "the cosigners publish the answer: {by_cosigners}");
     assert!(read.iter().any(|(_, a)| a["record"].is_string()), "and the signer its record");
+    w.mine(40);
+    w.pass().await;
+    for i in 0..3 {
+        assert_eq!(w.refuses(i), None, "judge {i} entered");
+        assert!(w.judged(i, &w.proof(w.at)).await == Judged::Refused);
+    }
+    assert!(!w.vault_spent());
+}
+
+/// A proof that arrives before the spent ledger is readable is parked, and no window is noted: the
+/// signers' window cannot be burnt by sending the proof early. The run loop's gap-fill runs at once
+/// (the ledger not on the relay yet: the fetch fails and is queued again) and again 60 s and 20
+/// blocks later, once it is: the parked proof is judged again without anyone sending it, and the
+/// window runs from then, never from first sight. The challenge path then goes as when the ledger was
+/// there from the start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_proof_seen_before_its_ledger_counts_its_window_from_when_it_can_be_judged() {
+    let w = Hidden::build(false).await;
+    w.mine(80);
+    let first_sight = w.net.chain.tip();
+    for i in 0..3 {
+        assert!(w.judged(i, &w.proof(w.at)).await == Judged::NotYet);
+        assert_eq!(w.until(i), None, "judge {i}: no window while it cannot read the ledger");
+        // the run loop's next pass, the ledger not on the relay yet
+        w.judges[i].node.run_loop_gap_fill_cycle().await;
+        assert_eq!(w.until(i), None, "judge {i}: still none");
+    }
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    w.mine(20);
+    w.publish_spent().await;
+    let readable = w.net.chain.tip();
+    for i in 0..3 {
+        w.judges[i].node.run_loop_gap_fill_cycle().await;
+    }
+    let rejudged = [w.until(0), w.until(1), w.until(2)];
+    eprintln!("first sight {first_sight}, readable {readable}, rejudged without a resend: {rejudged:?}");
+    for i in 0..3 {
+        let u = w.until(i).unwrap_or_else(|| panic!("judge {i} did not judge the parked proof again"));
+        assert_eq!(u, readable + 72, "judge {i}: the window runs from when it could judge, not {}", first_sight + 72);
+    }
+    assert!(w.vault_challenges().await > 0, "the judges publish it");
+    // the challenge path: the signer answers in its window, and nobody enters
+    w.signer_looks().await;
     w.mine(40);
     w.pass().await;
     for i in 0..3 {

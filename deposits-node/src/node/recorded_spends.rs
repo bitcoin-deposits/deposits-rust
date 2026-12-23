@@ -6,6 +6,14 @@
 //!
 //! `RELAY=dir` (a file of events per ledger, and needs.txt: each disputed ledger and those its
 //! proofs rest on), `TXS=file` ("block height hash" and "height txid hex" lines), `CHAIN=regtest|signet`, `ONLY=prefix,prefix` of ledger ids.
+//!
+//! `RECORDED_AT=first` (the default) judges as a judge that reads it all now, at the recorded tip: a
+//! lapsed challenge among a confiscation's grounds leaves its signers their window from this judge's
+//! first sight, so that confiscation is no verdict yet. `RECORDED_AT=settled` judges again, the same
+//! judge, once those windows have passed: at the recorded tip + `SETTLE` blocks (default 1008),
+//! everything else as it was. Either way a spend whose judge noted such a window prints a line
+//! `WINDOWED <ledger> <txid> at <h>: first <verdict> [settled <verdict>] until <block>`. As
+//! cl-deposits' `inspect/recorded-spends.lisp`.
 
 use super::confiscation_rebuild::Asker;
 use super::test_net::TestNet;
@@ -50,6 +58,8 @@ async fn recorded_spends() {
         .filter(|l| only.is_empty() || only.iter().any(|o| l.starts_with(o)))
         .map(|l| l.split(' ').map(|id| relay.join(format!("{id}.jsonl"))).collect())
         .collect();
+    let settled = var("RECORDED_AT").as_deref() == Some("settled");
+    let settle: u32 = var("SETTLE").map_or(1008, |s| s.parse().unwrap());
     let (net, spends) = (Arc::new(net), Arc::new(spends));
     let turns = Arc::new(tokio::sync::Semaphore::new(16));
     let mut judges = tokio::task::JoinSet::new();
@@ -68,7 +78,7 @@ async fn recorded_spends() {
                 let u = deposits_core::SignedLedgerUpdate::tlv_decode(&raw).ok()?;
                 Some(hex::encode(u.ledger_id))
             });
-            let Some(id) = id else { return Vec::new() };
+            let Some(id) = id else { return (Vec::new(), None) };
             let here = net.beside(events).await;
             super::test_net::uncap(&here.relay);
             let judge = here.node(77).await;
@@ -87,8 +97,9 @@ async fn recorded_spends() {
                 vaults.iter().filter_map(|v| spends.get(v)).collect();
             found.sort_by_key(|(t, h)| (*h, t.compute_txid()));
             found.dedup_by_key(|(t, _)| t.compute_txid());
+            let found: Vec<(Transaction, u32)> = found.into_iter().cloned().collect();
             let mut out = Vec::new();
-            for (tx, h) in found {
+            for (tx, h) in &found {
                 // no verdict while the outcomes of unjudged grounds are being tried: ask again after
                 let mut ok = judge.node.confiscation_verdict(&id, tx, Some(*h), Asker::Watch).await;
                 for _ in 0..3 {
@@ -97,22 +108,64 @@ async fn recorded_spends() {
                         ok = judge.node.confiscation_verdict(&id, tx, Some(*h), Asker::Watch).await;
                     }
                 }
-                println!(
-                    "SPEND {} {} at {h}: {}",
-                    &id[..16],
-                    tx.compute_txid(),
-                    match ok {
-                        Some(true) => "excused",
-                        Some(false) => "no confiscation",
-                        None => "no verdict",
-                    }
-                );
                 out.push(ok);
             }
-            out
+            // the windows this judge's first sight opened (decision 45's "from when the judge published it")
+            let until = judge.node.with_answer_by(|held| (held.values().max().copied(), false));
+            // only a judge that settled mode judges again is kept
+            let keep = (settled && until.is_some()).then_some((here, judge));
+            (out, Some((id, found, until, keep)))
         });
     }
-    let verdicts: Vec<Vec<Option<bool>>> = judges.join_all().await;
+    let said = |ok: Option<bool>| match ok {
+        Some(true) => "excused",
+        Some(false) => "no confiscation",
+        None => "no verdict",
+    };
+    let mut passes = judges.join_all().await;
+    let tip = net.chain.tip();
+    let windowed = passes.iter().any(|(_, j)| j.as_ref().is_some_and(|j| j.2.is_some()));
+    if settled && windowed {
+        let open = (passes.iter().filter_map(|(_, j)| j.as_ref()?.2)).filter(|u| *u >= tip + settle).max();
+        if let Some(u) = open {
+            println!("UNSETTLED a window runs to {u}, past the recorded tip {tip} + SETTLE {settle}");
+        }
+        let nodes: Vec<&super::test_net::TestNode> = (passes.iter())
+            .filter_map(|(_, j)| j.as_ref()?.3.as_ref().map(|k| &k.1))
+            .collect();
+        net.mine(settle, &nodes);
+    }
+    let mut verdicts: Vec<Vec<Option<bool>>> = Vec::new();
+    for (first, judged) in passes.iter_mut() {
+        let Some((id, found, until, keep)) = judged else {
+            verdicts.push(first.clone());
+            continue;
+        };
+        let mut now = first.clone();
+        for (i, (tx, h)) in found.iter().enumerate() {
+            if let Some((_, judge)) = keep.as_ref() {
+                let mut ok = judge.node.confiscation_verdict(id, tx, Some(*h), Asker::Watch).await;
+                for _ in 0..3 {
+                    if ok.is_none() {
+                        super::confiscation_rebuild::outcomes_judged().await;
+                        ok = judge.node.confiscation_verdict(id, tx, Some(*h), Asker::Watch).await;
+                    }
+                }
+                now[i] = ok;
+            }
+            println!("SPEND {} {} at {h}: {}", &id[..16], tx.compute_txid(), said(now[i]));
+            if let Some(u) = until {
+                let later = if settled { format!(" settled {}", said(now[i])) } else { String::new() };
+                println!(
+                    "WINDOWED {} {} at {h}: first {}{later} until {u}",
+                    &id[..16],
+                    tx.compute_txid(),
+                    said(first[i])
+                );
+            }
+        }
+        verdicts.push(now);
+    }
     println!(
         "{} disputed ledgers, {} spends of their vaults, {} confiscations excused",
         verdicts.len(),
