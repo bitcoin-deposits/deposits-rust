@@ -422,6 +422,18 @@ impl Node {
         );
         r.undecided.extend(missing);
         r.undecided.extend(unread);
+        // decision 51: a gap beneath a counted arm is no verdict; the winner goes on, keeps asking,
+        // and credits what turns up (how much room it keeps for it has no number yet)
+        if !forks.is_empty() {
+            if let Ok(counted) = self.claimed_members(&acquire) {
+                for k in deposits_core::fraud::unfollowed_counted_arms(&history, acquire.sequence_number, &forks, &counted) {
+                    r.undecided.push(format!(
+                        "the arm of {} the claim counted leads to no entry we hold: what is beneath it is held back (decision 51)",
+                        &hex::encode(k.serialize())[..16]
+                    ));
+                }
+            }
+        }
         Ok(Some((r, conf)))
     }
 

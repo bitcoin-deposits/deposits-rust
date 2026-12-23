@@ -1,0 +1,17 @@
+{
+ "description": "DEP-06 §Residue, decision 51 (ruled 2026-12-22): a judge that first sees, at `first_sight`, a record beneath an arm the winner's claim counted, and not on the winner's own chain, gives the winner `T = max(first_sight + service_response_blocks, due)` (due: the residue's deadline, `residue_due`), one T for a winner and a payment, kept. `stands`: at `tip`, a proof 11 over it whose proof update is dated `proof_update`: `none` (no verdict yet, tip < T), `too_early` (the update is dated before T: it says nothing of a duty the winner had until T), `stands`.",
+ "time": [
+  {"first_sight": 2000, "service_response_blocks": 72, "due": 1990, "T": 2072},
+  {"first_sight": 2000, "service_response_blocks": 72, "due": 2100, "T": 2100},
+  {"first_sight": 2028, "service_response_blocks": 72, "due": 2100, "T": 2100},
+  {"first_sight": 2029, "service_response_blocks": 72, "due": 2100, "T": 2101},
+  {"first_sight": 500, "service_response_blocks": 144, "due": 0, "T": 644}
+ ],
+ "stands": [
+  {"tip": 2071, "T": 2072, "proof_update": 2071, "verdict": "none"},
+  {"tip": 2072, "T": 2072, "proof_update": 2071, "verdict": "too_early"},
+  {"tip": 2072, "T": 2072, "proof_update": 2072, "verdict": "stands"},
+  {"tip": 2500, "T": 2072, "proof_update": 2071, "verdict": "too_early"},
+  {"tip": 2500, "T": 2072, "proof_update": 2400, "verdict": "stands"}
+ ]
+}

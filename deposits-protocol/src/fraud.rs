@@ -4444,6 +4444,78 @@ pub fn recorded_payments(
     out
 }
 
+/// Decision 51 (ruled 2026-12-22): the keys of `counted` ([`recorded_payments`]) with an arm of
+/// their commitment among `forks` whose chain back reaches no `DisputeEnter`: a `previous_hash`
+/// names an update nobody has shown. Something beneath it is held back, and what is beneath it is
+/// no verdict, not nothing owed. Mirrors cl-deposits' `fork-unfollowed-arms`.
+pub fn unfollowed_counted_arms(
+    history: &[crate::types::SignedLedgerUpdate],
+    acquired: u64,
+    forks: &[crate::types::SignedLedgerUpdate],
+    counted: &[(bitcoin::XOnlyPublicKey, [u8; 20])],
+) -> Vec<bitcoin::XOnlyPublicKey> {
+    use crate::messages::LedgerOperation;
+    use crate::tlv::TlvDecode;
+    use crate::types::SignedLedgerUpdate;
+    let members = confiscated_quorum(history, acquired).map_or(Vec::new(), |(_, m)| m);
+    let mut out = Vec::new();
+    for (key, commitment) in counted {
+        let own: std::collections::HashMap<[u8; 32], &SignedLedgerUpdate> = forks
+            .iter()
+            .filter(|u| members.contains(&u.operator_id))
+            .filter(|u| u.operator_id.x_only_public_key().0 == *key)
+            .map(|u| (u.chain_hash(), u))
+            .collect();
+        let gapped = own.values().any(|arm| {
+            let armed = matches!(LedgerOperation::tlv_decode(&arm.message),
+                Ok(LedgerOperation::DisputeArmed { commitment_hash, .. }) if commitment_hash == *commitment)
+                && arm.verify_operator_signature().is_ok();
+            let mut at = Some(*arm);
+            let mut entered = false;
+            while let Some(u) = at.filter(|u| u.verify_operator_signature().is_ok()) {
+                if matches!(LedgerOperation::tlv_decode(&u.message), Ok(LedgerOperation::DisputeEnter { .. })) {
+                    entered = true;
+                    break;
+                }
+                at = own.get(&u.previous_hash).copied();
+            }
+            armed && !entered
+        });
+        if gapped {
+            out.push(*key);
+        }
+    }
+    out
+}
+
+/// Decision 51: the block until which a judge that first saw, at `first_sight`, a record beneath an
+/// arm the claim counted (not on the winner's own chain) has no verdict on the winner's failure to
+/// credit it: its `service_response_blocks` from then, never before the residue is `due`
+/// ([`residue_due`]). Vector `winner_time.json`.
+pub fn winner_time(first_sight: u32, service_response_blocks: u32, due: u32) -> u32 {
+    first_sight.saturating_add(service_response_blocks).max(due)
+}
+
+/// Decision 51: at `tip`, a proof 11 whose payment the winner has had until `until` ([`winner_time`])
+/// to credit, its proof update dated `proof_height`: no verdict yet, too early (that update says
+/// nothing of a duty the winner had until `until`), or it stands. Vector `winner_time.json`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WinnerTime {
+    None,
+    TooEarly,
+    Stands,
+}
+
+pub fn winner_time_stands(tip: u32, until: u32, proof_height: u32) -> WinnerTime {
+    if tip < until {
+        WinnerTime::None
+    } else if proof_height < until {
+        WinnerTime::TooEarly
+    } else {
+        WinnerTime::Stands
+    }
+}
+
 /// DEP-06 producer: an `UnhonouredObligation` against the new operator (`acquire`'s custodian)
 /// whose `history` (ascending) has an update past the residue's deadline ([`residue_due`]) without
 /// crediting it — of a dangling migration (`notice`, `qb`) or a proven-uncredited payment

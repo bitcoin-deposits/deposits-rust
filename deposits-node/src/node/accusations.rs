@@ -150,7 +150,7 @@ impl crate::node::Node {
         out
     }
 
-    fn with_answer_by<T>(&self, f: impl FnOnce(&mut HashMap<String, u32>) -> (T, bool)) -> T {
+    pub(crate) fn with_answer_by<T>(&self, f: impl FnOnce(&mut HashMap<String, u32>) -> (T, bool)) -> T {
         let mut held = self.answer_by.lock().unwrap();
         let path = self.data_dir.join("answer_by.json");
         let map = held.get_or_insert_with(|| {
