@@ -37,6 +37,9 @@ pub(crate) struct ChainRead {
     updates: Vec<SignedLedgerUpdate>,
     /// The gaps in forks where the relays gave what they have: the update above, the first lacking.
     gaps: Gaps,
+    /// Where this reading's walks got to, relay by relay ([`super::missed::Places`]): kept with what
+    /// they read, never without it, so the next reading goes on from there.
+    places: HashMap<String, super::missed::Place>,
 }
 #[cfg(test)]
 impl ChainRead {
@@ -233,6 +236,22 @@ impl Node {
         ledger_id: &str,
         budget: Duration,
     ) -> (Vec<SignedLedgerUpdate>, bool) {
+        let at = (self.judge_chains.lock().unwrap().get(ledger_id)).map(|c| c.places.clone()).unwrap_or_default();
+        let places = super::missed::Places {
+            at,
+            until: Some(Instant::now() + budget),
+            resumed: HashSet::new(),
+        };
+        super::missed::PLACES
+            .scope(std::cell::RefCell::new(places), self.relay_for_judge_reading(ledger_id, budget))
+            .await
+    }
+
+    async fn relay_for_judge_reading(
+        &self,
+        ledger_id: &str,
+        budget: Duration,
+    ) -> (Vec<SignedLedgerUpdate>, bool) {
         let first = Instant::now();
         let (relay, dispute) = match self.walk_dispute_ops(ledger_id).await {
             Ok(all) => (all, true),
@@ -252,6 +271,7 @@ impl Node {
                 asked: Instant::now(),
                 updates: vec![],
                 gaps: HashMap::new(),
+                places: HashMap::new(),
             });
         so_far.gaps = kept.gaps;
         so_far.gaps.retain(|_, at| at.elapsed() < GAP_READ);
@@ -412,6 +432,15 @@ impl Node {
             asking,
             first.elapsed()
         );
+        if !(dispute && whole) {
+            let small = super::missed::small_pages().lock().unwrap().clone();
+            for (url, most) in small {
+                tracing::warn!(
+                    "no verdict on {}: relay {url} gives {most} events a page at most, fewer than any relay is taken to: past a stranger's copies it is not read whole",
+                    &ledger_id[..16.min(ledger_id.len())]
+                );
+            }
+        }
         // not all of the dispute, and the rest is read all the same: it can still excuse
         (relay, dispute && whole)
     }
@@ -426,7 +455,7 @@ impl Node {
         some: &[u64],
         who: &HashSet<bitcoin::secp256k1::PublicKey>,
         quick: bool,
-        late: impl Fn() -> bool,
+        late: impl Fn() -> bool + Sync,
     ) -> (Vec<SignedLedgerUpdate>, bool) {
         self.read_window_of(ledger_id, some, who, quick, None, late).await
     }
@@ -442,7 +471,7 @@ impl Node {
         who: &HashSet<bitcoin::secp256k1::PublicKey>,
         quick: bool,
         each: Option<&HashMap<u64, HashSet<bitcoin::secp256k1::PublicKey>>>,
-        late: impl Fn() -> bool,
+        late: impl Fn() -> bool + Sync,
     ) -> (Vec<SignedLedgerUpdate>, bool) {
         let at = |f: nostr_sdk::Filter, seqs: &[u64]| {
             f.custom_tag(deposits_nostr::TAG_SEQUENCE, seqs.iter().map(|s| s.to_string()))
@@ -484,7 +513,19 @@ impl Node {
                 continue;
             }
             let pages = if rest.len() > 1 { 4 } else { Self::RELAY_FETCH_MAX_PAGES };
-            match self.walk_updates(ledger_id, |f| at(f, &rest), pages, &mut read).await {
+            let resumed_before = super::missed::PLACES.try_with(|p| p.borrow().resumed.len()).unwrap_or(0);
+            let mut walked = self.walk_updates(ledger_id, |f| at(f, &rest), pages, &mut read).await;
+            // one sequence, its walk out of pages and the reading not of time: on from where it got to
+            while rest.len() == 1 && walked == Walk::More && !late() && !lacking(&read, rest.clone()).is_empty() {
+                walked = self.walk_updates(ledger_id, |f| at(f, &rest), pages, &mut read).await;
+            }
+            let resumed = super::missed::PLACES.try_with(|p| p.borrow().resumed.len()).unwrap_or(0) > resumed_before;
+            // One sequence read from a kept place, and what came before it not here (the reading kept
+            // only its own): still lacking, it is no read of all the relays have.
+            if resumed && rest.len() == 1 && !lacking(&read, rest.clone()).is_empty() {
+                return (read.updates, false);
+            }
+            match walked {
                 Walk::Cut => return (read.updates, false),
                 Walk::More | Walk::Crowded if rest.len() > 1 => {
                     let (a, b) = rest.split_at(rest.len() / 2);
@@ -511,23 +552,30 @@ impl Node {
         relay: &[SignedLedgerUpdate],
         gaps: Gaps,
     ) {
-        let Some(custody) = Custody::of(relay) else {
-            return;
+        // what is off the chain is kept only of who disputes it; with no chain known yet (a reading
+        // that ran out of time before its LedgerOpen), all of it: where its walks got to is kept,
+        // and never without what they read
+        let updates = match Custody::of(relay) {
+            Some(custody) => {
+                let disputes: HashSet<_> = (relay.iter())
+                    .filter(|u| custody.dispute_enter(u).is_some())
+                    .map(|u| u.operator_id)
+                    .collect();
+                (relay.iter())
+                    .filter(|u| custody.on_chain(u) || disputes.contains(&u.operator_id))
+                    .cloned()
+                    .collect()
+            }
+            None => relay.to_vec(),
         };
-        // what is off the chain is kept only of who disputes it
-        let disputes: HashSet<_> = (relay.iter())
-            .filter(|u| custody.dispute_enter(u).is_some())
-            .map(|u| u.operator_id)
-            .collect();
-        let updates = (relay.iter())
-            .filter(|u| custody.on_chain(u) || disputes.contains(&u.operator_id))
-            .cloned()
-            .collect();
+        let places = super::missed::PLACES.try_with(|p| p.borrow().at.clone());
         let mut kept = self.judge_chains.lock().unwrap();
+        let places = places.unwrap_or_else(|_| kept.get(ledger_id).map(|c| c.places.clone()).unwrap_or_default());
         let read = ChainRead {
             asked: Instant::now(),
             updates,
             gaps,
+            places,
         };
         kept.insert(ledger_id.to_string(), read);
         while kept.len() > 1

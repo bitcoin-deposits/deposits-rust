@@ -9,7 +9,7 @@ use super::*;
 use deposits_core::messages::LedgerOperation;
 use deposits_core::{SignedLedgerUpdate, TlvDecode};
 use nostr_sdk::{Event, Filter, Kind, Timestamp};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// How a walk through the stored events ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -80,6 +80,8 @@ const PAGE: usize = 500;
 const FIRST_PAGE: usize = 8;
 /// No relay gives fewer than this of what it has.
 const LEAST_CAP: usize = 100;
+/// Pages a walk reads in a reading that has had its time all the same, so that each gets further.
+const LEAST_PAGES: u32 = 4;
 
 /// Walk the stored events matching `base` back from the newest, on every connected relay, handing
 /// each page's new ones to `take` as it arrives.
@@ -108,7 +110,50 @@ pub(crate) async fn walk_events(
     end.unwrap_or(Walk::Cut)
 }
 
-/// [`walk_events`] on one relay.
+/// Relays (by url) seen to give fewer than [`LEAST_CAP`] events a page when asked for more, and
+/// more after: the most they gave. Past a stranger's copies such a relay is not read whole in time,
+/// and a judge says so.
+pub(crate) fn small_pages() -> &'static std::sync::Mutex<HashMap<String, usize>> {
+    static M: std::sync::OnceLock<std::sync::Mutex<HashMap<String, usize>>> = std::sync::OnceLock::new();
+    M.get_or_init(Default::default)
+}
+
+/// Where the walks of one reading got to, by relay and filter, and until when it reads: kept with
+/// what the reading read ([`Node::relay_for_judge`] keeps both, and drops both together), so the
+/// next goes on from there. A stranger's copies in front of what is read are so paged through once,
+/// not on every reading (regtest 1445c7f2's vector behind 100,000 copies, 2026-12-23).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Places {
+    pub at: HashMap<String, Place>,
+    pub until: Option<std::time::Instant>,
+    /// Walks begun from a kept place in this reading, by key.
+    pub resumed: HashSet<String>,
+}
+
+/// Where one walk got to: read to the end down to there from `since` on (none: from the start of
+/// the relay's store), and the newest it has seen. A walk that went to the end reads from its newest
+/// second on the next time; no more than that (an overlap of some minutes would be paged again on
+/// every reading, and a stranger dates copies inside it as easily).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Place {
+    pub since: Option<u64>,
+    pub until: Option<u64>,
+    pub newest: u64,
+    /// The page size it ended with: the next starts there.
+    pub page: usize,
+}
+
+tokio::task_local! {
+    pub(crate) static PLACES: std::cell::RefCell<Places>;
+}
+
+/// The key a walk's place is kept by.
+pub(crate) fn place_key(relay: &str, base: &Filter) -> String {
+    format!("{relay} {}", nostr_sdk::JsonUtil::as_json(base))
+}
+
+/// [`walk_events`] on one relay: within a reading ([`PLACES`]), from where its last walk of `base`
+/// there got to, and only while the reading has time; its place kept for the next.
 pub(crate) async fn walk_relay(
     relay: &nostr_sdk::Relay,
     base: &Filter,
@@ -116,14 +161,87 @@ pub(crate) async fn walk_relay(
     page_timeout: std::time::Duration,
     mut take: impl FnMut(Event),
 ) -> Walk {
+    let key = place_key(relay.url().as_str(), base);
+    let kept = PLACES.try_with(|p| {
+        let p = p.borrow();
+        (p.at.get(&key).copied(), p.until)
+    });
+    let Ok((place, until)) = kept else {
+        return walk_relay_from(relay, base, limits, page_timeout, None, &|| false, take).await.0;
+    };
+    let late = move || until.is_some_and(|t| std::time::Instant::now() >= t);
+    let place = place.unwrap_or_default();
+    let resumed = place != Place::default();
+    let mut newest = place.newest;
+    let narrowed = match place.since {
+        Some(t) => base.clone().since(Timestamp::from(t)),
+        None => base.clone(),
+    };
+    let first = (place.page > 0).then_some(place.page);
+    let ((end, at), page) = walk_relay_paged(relay, &narrowed, limits, page_timeout, place.until, first, &late, |e: Event| {
+        newest = newest.max(e.created_at.as_u64());
+        take(e)
+    })
+    .await;
+    let _ = PLACES.try_with(|p| {
+        let mut p = p.borrow_mut();
+        if resumed {
+            p.resumed.insert(key.clone());
+        }
+        let next = match (end, at) {
+            // cut: as it was
+            (Walk::Cut, _) => return,
+            // part of the way: on from there, the next time
+            (_, Some(t)) => Place { since: place.since, until: Some(t), newest, page },
+            // to the end: what is newer, the next time
+            (_, None) => Place { since: Some(newest), until: None, newest, page: 0 },
+        };
+        p.at.insert(key, next);
+    });
+    end
+}
+
+/// [`walk_relay`] from `start` down (a `created_at`, inclusive) rather than from the newest, until
+/// `late` says so between pages; and where it got to: `None` when it went to the end (or was cut),
+/// else the second the next walk goes on from.
+pub(crate) async fn walk_relay_from(
+    relay: &nostr_sdk::Relay,
+    base: &Filter,
+    limits: impl Into<Limits>,
+    page_timeout: std::time::Duration,
+    start: Option<u64>,
+    late: &(dyn Fn() -> bool + Sync),
+    mut take: impl FnMut(Event),
+) -> (Walk, Option<u64>) {
+    walk_relay_paged(relay, base, limits, page_timeout, start, None, late, &mut take).await.0
+}
+
+/// [`walk_relay_from`], asking for `first` events first (an earlier walk's last page size: one that
+/// goes on from a kept place need not start small again); and the page size it ended with.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn walk_relay_paged(
+    relay: &nostr_sdk::Relay,
+    base: &Filter,
+    limits: impl Into<Limits>,
+    page_timeout: std::time::Duration,
+    start: Option<u64>,
+    first: Option<usize>,
+    late: &(dyn Fn() -> bool + Sync),
+    mut take: impl FnMut(Event),
+) -> ((Walk, Option<u64>), usize) {
     let mut here: HashSet<nostr_sdk::EventId> = HashSet::new();
-    let mut until: Option<u64> = None;
+    let mut until: Option<u64> = start;
+    let mut short: Option<usize> = None;
     let mut end = Walk::Done;
     let mut growing = false;
     let mut bytes = 0;
     let limits = limits.into();
-    let (mut page, mut ceiling) = (limits.first, PAGE);
-    for _ in 0..limits.pages {
+    let (mut page, mut ceiling) = (first.unwrap_or(limits.first).max(1), PAGE);
+    for n in 0..limits.pages {
+        // a few pages at the least, however late: each reading gets further
+        if n >= LEAST_PAGES && late() {
+            return ((Walk::More, until), page);
+        }
         let asked = page;
         let mut f = base.clone().limit(asked);
         if let Some(t) = until {
@@ -145,7 +263,7 @@ pub(crate) async fn walk_relay(
                 Some(t) if growing && t > 0 => {
                     (end, until, growing) = (Walk::Crowded, Some(t - 1), false);
                 }
-                _ if asked == 1 => return Walk::Cut,
+                _ if asked == 1 => return ((Walk::Cut, None), page),
                 _ => {}
             }
             page = if asked <= FIRST_PAGE { 1 } else { asked / 4 };
@@ -157,7 +275,7 @@ pub(crate) async fn walk_relay(
             page = (asked * 4).min(ceiling);
         }
         let Some(oldest) = events.iter().map(|e| e.created_at.as_u64()).min() else {
-            return end;
+            return ((end, None), page);
         };
         let n = events.len();
         let one_second = events.iter().all(|e| e.created_at.as_u64() == oldest);
@@ -169,8 +287,16 @@ pub(crate) async fn walk_relay(
                 take(e);
             }
         }
+        if let Some(most) = short.take().filter(|_| fresh) {
+            let mut small = small_pages().lock().unwrap();
+            let had = small.entry(relay.url().to_string()).or_insert(0);
+            *had = (*had).max(most);
+        }
+        if asked >= LEAST_CAP && n < LEAST_CAP && n > 1 {
+            short = Some(n);
+        }
         if here.len() > limits.events || bytes > limits.bytes {
-            return Walk::More;
+            return ((Walk::More, until.map(|t| t.min(oldest)).or(Some(oldest))), page);
         }
         until = match (fresh, until) {
             (true, _) => Some(oldest),
@@ -185,10 +311,10 @@ pub(crate) async fn walk_relay(
                 }
                 Some(t - 1)
             }
-            _ => return end,
+            _ => return ((end, None), page),
         };
     }
-    Walk::More
+    ((Walk::More, until), page)
 }
 
 pub(super) fn nostr_key(k: &bitcoin::secp256k1::PublicKey) -> Option<nostr_sdk::PublicKey> {

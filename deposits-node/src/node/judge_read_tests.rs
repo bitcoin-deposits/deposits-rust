@@ -967,7 +967,18 @@ async fn vector_judge_read_publishers() {
 /// many calls and requests. A measurement (2026-12-23), not a gate: 5,000 to 20,000 copies, pages of
 /// 100 or 500: whole in one call, 101 to 145 requests; 100,000 at 500, or 5,000 at 10: no verdict in
 /// five calls (each reads from the newest again, and its 30 s run out).
-async fn flooded_read(n: usize, one_second: bool, page: usize) -> (bool, usize, usize, Vec<u64>) {
+async fn flooded_read(n: usize, one_second: bool, page: usize, live: bool, most: usize) -> (bool, usize, usize, Vec<u64>) {
+    flooded_read_within(n, one_second, page, live, most, None).await
+}
+
+async fn flooded_read_within(
+    n: usize,
+    one_second: bool,
+    page: usize,
+    live: bool,
+    most: usize,
+    budget: Option<std::time::Duration>,
+) -> (bool, usize, usize, Vec<u64>) {
     use nostr_sdk::JsonUtil;
     let v: serde_json::Value =
         serde_json::from_str(include_str!("../../tests/vectors/judge_read_publishers.json")).unwrap();
@@ -1006,22 +1017,46 @@ async fn flooded_read(n: usize, one_second: bool, page: usize) -> (bool, usize, 
     }
     let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let a = asked.clone();
-    let (relay, _) = super::test_net::spawn_relay_that(all, move |_, _| {
+    let (relay, stored) = super::test_net::spawn_relay_that(all, move |_, _| {
         a.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         true
     })
     .await;
+    // a publisher adding 50 copies a second, each newer than all, while the judge reads
+    let feeding = live.then(|| {
+        let (stored, other) = (stored.clone(), other.iter().map(|e| (*e).clone()).collect::<Vec<_>>());
+        let stranger = stranger.clone();
+        tokio::spawn(async move {
+            for i in 0.. {
+                let e = &other[i % other.len()];
+                let c = EventBuilder::new(e.kind, e.content.clone())
+                    .tags(e.tags.iter().cloned())
+                    .tag(Tag::parse(["r", &format!("live{i}")]).unwrap())
+                    .custom_created_at(Timestamp::from(top + 1_000_000 + i as u64))
+                    .sign_with_keys(&stranger)
+                    .unwrap();
+                stored.lock().unwrap().push(c);
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+    });
     cap(&relay, page);
     let net = super::test_net::TestNet::new(100).await.on(relay);
     let judge = net.node(77).await;
     let mut calls = 0;
     let (us, whole) = loop {
-        let (us, whole) = judge.node.relay_for_judge(&id).await;
+        let (us, whole) = match budget {
+            Some(b) => judge.node.relay_for_judge_within(&id, b).await,
+            None => judge.node.relay_for_judge(&id).await,
+        };
         calls += 1;
-        if whole || calls == 5 {
+        if whole || calls == most {
             break (us, whole);
         }
     };
+    if let Some(f) = feeding {
+        f.abort();
+    }
     let mut seqs: Vec<u64> = us.iter().filter(|u| u.operator_id == author).map(|u| u.sequence_number).collect();
     seqs.sort();
     seqs.dedup();
@@ -1031,10 +1066,14 @@ async fn flooded_read(n: usize, one_second: bool, page: usize) -> (bool, usize, 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore]
 async fn flood_of_one_signers_copies() {
-    for (n, one, page) in [(5_000, false, 100), (5_000, false, 500), (5_000, true, 100), (5_000, true, 500), (20_000, false, 500), (20_000, true, 500), (100_000, false, 500), (5_000, false, 10)] {
+    let cases: Vec<(usize, bool, usize, bool)> = match std::env::var("FLOODS") {
+        Ok(v) => serde_json::from_str(&v).unwrap(),
+        Err(_) => vec![(5_000, false, 100, false), (5_000, true, 500, false), (100_000, false, 500, false), (100_000, false, 500, true), (5_000, false, 10, false)],
+    };
+    for (n, one, page, live) in cases {
         let t = std::time::Instant::now();
-        let r = flooded_read(n, one, page).await;
-        eprintln!("FLOOD n {n} one_second {one} page {page}: whole {} calls {} requests {} author {:?} in {:?}", r.0, r.1, r.2, r.3, t.elapsed());
+        let r = flooded_read(n, one, page, live, 80).await;
+        eprintln!("FLOOD n {n} one_second {one} page {page} live {live}: whole {} calls {} requests {} author {:?} in {:?}", r.0, r.1, r.2, r.3, t.elapsed());
     }
 }
 
@@ -1103,4 +1142,27 @@ async fn copies_that_hide_an_update_mark_no_gap_read() {
     let (us, whole) = judge.node.relay_for_judge(&id).await;
     assert!(whole, "the copies gone, the next question reads it whole");
     assert!(us.iter().any(|u| u.operator_id == author && u.sequence_number == 18));
+}
+
+/// A stranger's copies of one signer's updates in front of a judge's read, more than one reading pages
+/// through (20,000, each reading given 2 s): each reading goes on from where the last got to, and the
+/// verdict comes. Read from the newest each time, every reading paged the same first copies again and
+/// none came whole.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_flood_longer_than_a_reading_is_read_through() {
+    let (whole, calls, requests, seqs) =
+        flooded_read_within(20_000, false, 500, false, 40, Some(std::time::Duration::from_secs(2))).await;
+    eprintln!("THROUGH whole {whole} calls {calls} requests {requests}");
+    assert!(whole, "read through in {calls} readings, {requests} requests");
+    assert_eq!(seqs, (13..=24).collect::<Vec<u64>>());
+}
+
+/// A relay that gives 10 events a page, fewer than any relay is taken to give, is said to be one: past
+/// a stranger's copies it is not read whole in time, and the judge's no verdict says why.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_relay_paging_at_ten_is_said_to_be_one() {
+    let (whole, ..) = flooded_read_within(5_000, false, 10, false, 1, Some(std::time::Duration::from_secs(2))).await;
+    assert!(!whole);
+    let small = super::missed::small_pages().lock().unwrap().clone();
+    assert!(small.values().any(|n| *n == 10), "{small:?}");
 }

@@ -153,8 +153,9 @@ async fn a_whole_read_cut_short_takes_nothing_from_what_was_read() {
     let nobody = |c: &Chain| off_nothing(c, 50, 9_999_999, &[enter(9_999_999)]);
     let (m, fork, n) = disputed(1200, 20, true, nobody).await;
     let id = hex::encode(fork.id);
-    let whole = m.node.fetch_all_ledger_updates_paginated(&id).await;
-    assert!(whole.iter().all(|u| u.sequence_number > 0), "the read was cut short");
+    // (merge9 cut this read short after 50 pages; embed-limits reads past them, by operation and by
+    // name, so it may come whole: the pass below must take nothing from it either way)
+    let _whole = m.node.fetch_all_ledger_updates_paginated(&id).await;
     pass(&m, &fork, n).await;
     // Where everything is read all the same, for want of an arm: beside what was read, not instead.
     let mut w = World::new().await;
