@@ -632,3 +632,19 @@ async fn a_fault_noted_before_a_restart_is_disputed_when_the_node_starts() {
     m.start().await;
     assert!(until(20, || disputed(&m, &c)).await);
 }
+
+/// A cosigned update whose header breaks DEP-02 §Block height and hash (a height below its
+/// predecessor's) is as provable as a rule its operation breaks: disputed, not only noted. cl reports
+/// it at the apply as it does any other refusal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_header_fault_is_disputed() {
+    let net = TestNet::new(H).await;
+    let (mut m, mut c) = member(&net, 0, 0).await;
+    funded(&mut c, &[&m.kp, &kp(11), &kp(12)]);
+    m.hold(&c);
+    m.start().await;
+    let mut late = c.clone();
+    late.push(&kp(OP), declared(&c, credit(VICTIM, 1_000, "late")), H - 50, &[&kp(11), &kp(12)]);
+    m.node.handle_ledger_update(arrived(&last(&late))).await;
+    assert!(until(20, || disputed(&m, &c)).await);
+}
