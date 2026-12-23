@@ -16,8 +16,8 @@ const CANONICAL_DID_HEX = '0102030405060708090a0b0c0d0e0f10';
 
 const PINS = {
   invoiceLock: '60317ef178dce942d76273d3873c9f7a945906b31209d25db69c72fc4428251c',
-  receiveNoTransfer: 'ea8dbd030cbe8b4734dbf277cac107c2db62e47883e02e58c58e4ed1e3b1072e',
-  receiveWithTransfer: '9f050992d374b517e322e5e0f62030e73ae71c7c43b20f771ffaa49feaec672a',
+  receiveNoTransfer: '69c59c7899da350a9a647091d78072b716b767abaac2cd6978f18b7c8da96002',
+  receiveWithTransfer: 'bccda4a100c2560d50ca628cd333b8e25230caee54560b0eb03ad5d549b810ca',
 };
 
 async function loadHarness(page) {
@@ -41,6 +41,9 @@ test.describe('dep17.js cross-impl pins (browser)', () => {
         payment_id: new Uint8Array(32).fill(0xaa),
         nonce: 42,
         expiry: 0xFFFFFFFF,
+        ledger_id: new Uint8Array(32).fill(0x4C),
+        network: 'signet',
+        request: { kind: 'invoice', amount_msats: 1000 },
       });
       const sighash = window.dep17.operationSighash(window.dep17.operationPreimage(op));
       return Array.from(sighash).map((b) => b.toString(16).padStart(2, '0')).join('');
@@ -73,7 +76,9 @@ test.describe('dep17.js cross-impl pins (browser)', () => {
         deposit_id: hexToBytes(didHex),
         nonce: 42,
         expiry: 0xFFFFFFFF,
-        transfer_id: new Uint8Array(32).fill(0xAB),
+        ledger_id: new Uint8Array(32).fill(0x4C),
+        network: 'signet',
+        request: { kind: 'transfer', transfer_id: new Uint8Array(32).fill(0xAB) },
       });
       const sighash = window.dep17.operationSighash(window.dep17.operationPreimage(op));
       return Array.from(sighash).map((b) => b.toString(16).padStart(2, '0')).join('');
@@ -92,7 +97,10 @@ test.describe('dep17.js cross-impl pins (browser)', () => {
       const op = window.dep17.buildReceiveOp({
         deposit_id: hexToBytes(didHex),
         nonce: 1,
-        expiry: 0xFFFFFFFF,
+        expiry: 1144,
+        ledger_id: new Uint8Array(32).fill(0x4C),
+        network: 'signet',
+        request: { kind: 'invoice', amount_msats: 1000 },
       });
       const witness = window.dep17.signReceiveWitness(op, [{ secretKey, publicKey }]);
       return {
@@ -104,7 +112,7 @@ test.describe('dep17.js cross-impl pins (browser)', () => {
       };
     }, CANONICAL_DID_HEX);
     expect(result.nonce).toBe(1);
-    expect(result.expiry).toBe(0xFFFFFFFF);
+    expect(result.expiry).toBe(1144);
     expect(result.sigCount).toBe(1);
     expect(result.firstKeyLen).toBe(66); // 33-byte compressed pk = 66 hex chars
     expect(result.firstSigLen).toBe(128); // 64-byte sig = 128 hex chars

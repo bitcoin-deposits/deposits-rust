@@ -521,7 +521,7 @@ async fn a_vault_stolen_during_a_dispute() {
         assert_eq!(after[0].sequence_number, before[0].sequence_number);
         assert_eq!(enter(&after[0]), ("unauthorized_vault_spend".into(), Some([7; 32])));
         // as everyone else reads it, and as the node does after a restart
-        let seen = node.fetch_lottery_updates(&id).await;
+        let seen = node.fetch_lottery_updates(&id).await.unwrap_or_default();
         let yielded = seen.iter().find_map(|u| match deposits_core::TlvDecode::tlv_decode(&u.message) {
             Ok(LedgerOperation::DisputeYield { superseded_by, .. }) => {
                 Some((superseded_by, u.previous_hash))

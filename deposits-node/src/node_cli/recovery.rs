@@ -6014,7 +6014,13 @@ pub async fn recovery_confiscate_plan(args: &[String]) -> Result<(), Box<dyn std
 
     // ── 1. Discover the fraud proof ──
     println!("\n── 1. Fraud proof ──");
-    let on_relay = node.fetch_fraud_proof_type_for_ledger(&ledger_id).await;
+    let on_relay = match node.fetch_fraud_proof_type_for_ledger(&ledger_id).await {
+        Ok(t) => t,
+        Err(e) => {
+            println!("  on-relay type:    {e}");
+            None
+        }
+    };
     let proof_type: Option<deposits_core::fraud::FraudProofType> =
         match (proof_type_override, on_relay) {
             (Some(ovr), Some(rly)) => {

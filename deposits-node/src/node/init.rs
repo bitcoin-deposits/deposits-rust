@@ -271,6 +271,8 @@ impl Node {
 
         let node_id_hex = hex::encode(node_id.serialize());
         let admin_pubkey = Self::load_admin_pubkey(&config.data_dir);
+        let receive_nonces = receive_nonces::ReceiveNonces::open(Some(&config.data_dir))
+            .map_err(|e| Error::InvalidState(format!("receive nonces: {e}")))?;
 
         Ok(Self {
             node_id,
@@ -394,6 +396,7 @@ impl Node {
             ledger_wallets: Arc::new(RwLock::new(ledger_wallets)),
             next_ledger_account: Mutex::new(next_ledger_account),
             electrum_url: config.electrum_url,
+            receive_nonces,
         })
     }
 

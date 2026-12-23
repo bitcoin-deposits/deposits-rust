@@ -2599,7 +2599,7 @@ async fn an_update_the_operator_signs_alone_stops_no_confiscation() {
     s.settle().await;
     // what a ruleset whose entries need no grounds asks for
     let found = s.ms[1].node.fetch_quorum_expired_inline_evidence(&s.id);
-    assert!(found.await.is_some());
+    assert!(found.await.unwrap().is_some());
     let (tx, h) = s.confiscate(0).await;
     assert_eq!(tx.lock_time.to_consensus_u32(), 0, "by its majority");
     let judge = s.net.node(77).await;

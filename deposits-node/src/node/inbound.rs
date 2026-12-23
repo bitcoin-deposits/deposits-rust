@@ -1038,35 +1038,14 @@ impl Node {
 
         if !is_from_operator {
             if is_from_active_member && is_dispute_enter {
-                // Member starting a fork branch. Don't apply to the
-                // main chain. But — if the DisputeEnter carries
-                // QuorumExpired anchor evidence and we're a quorum
-                // member of this ledger, verify the evidence and
-                // (if valid) auto-arm on our own fork.
-                use deposits_core::tlv::TlvDecode;
-                if let Ok(deposits_core::messages::LedgerOperation::DisputeEnter {
-                    last_valid_sequence,
-                    anchor_block_hash: Some(anchor_hash),
-                    anchor_block_height: Some(anchor_height),
-                    ..
-                }) =
-                    deposits_core::messages::LedgerOperation::tlv_decode(&inbound.update.message)
-                {
-                    self.handle_fork_dispute_enter(
-                        &inbound.ledger_id,
-                        last_valid_sequence,
-                        anchor_hash,
-                        anchor_height,
-                        inbound.update.operator_id,
-                    )
-                    .await;
-                } else {
-                    tracing::info!(
-                        "Fork DisputeEnter (no anchor evidence) on ledger {}... from {}... — not applying",
-                        &inbound.ledger_id[..16.min(inbound.ledger_id.len())],
-                        hex::encode(&inbound.update.operator_id.serialize()[..8]),
-                    );
-                }
+                // A member's fork, not the main chain's. On an expiry we enter by our own watch
+                // alone, once the wait is over and our copy is judged (DEP-05 §"A replica that is
+                // behind"); on a proof, when we hold it.
+                tracing::info!(
+                    "Fork DisputeEnter on ledger {}... from {}... — not applying",
+                    &inbound.ledger_id[..16.min(inbound.ledger_id.len())],
+                    hex::encode(&inbound.update.operator_id.serialize()[..8]),
+                );
                 return;
             }
 
@@ -1283,165 +1262,6 @@ impl Node {
         // actor keeps the apply path single-writer.
     }
 
-    /// Handle a fork-branch `DisputeEnter` carrying QuorumExpired
-    /// anchor evidence (received via kind:9100). Runs the verifier in
-    /// `deposits-core/src/operation_validation.rs` against our own
-    /// block oracle + ledger state; only auto-arms if all three checks
-    /// pass (oracle confirms hash at asserted height, height exceeds
-    /// our recorded `quorum_expiry`, fork point equals our main-chain
-    /// tip).
-    ///
-    /// Refusal logs the structured reason. The peer's DisputeEnter
-    /// still exists on the relay — they just won't have our arm
-    /// participating, which (alongside other honest members' refusals)
-    /// means their fork can't reach majority for confiscation.
-    pub(crate) async fn handle_fork_dispute_enter(
-        &self,
-        ledger_id: &str,
-        last_valid_sequence: u64,
-        anchor_block_hash: [u8; 32],
-        anchor_block_height: u32,
-        disputer_pubkey: bitcoin::secp256k1::PublicKey,
-    ) {
-        let ledger_prefix = &ledger_id[..16.min(ledger_id.len())];
-
-        // Snapshot ledger state (operator, quorum_expiry, tip sequence,
-        // is-this-our-ledger, are-we-a-member) under the lock. Drop
-        // the guard before any await.
-        let snapshot = {
-            let ledgers = self.handler.ledgers.lock().unwrap();
-            let arc = match ledgers.get(ledger_id) {
-                Some(a) => a.clone(),
-                None => {
-                    tracing::debug!(
-                        "fork DisputeEnter for unknown ledger {}; ignoring",
-                        ledger_prefix
-                    );
-                    return;
-                }
-            };
-            drop(ledgers);
-            let l = arc.read().unwrap();
-            let we_are_operator = l.operator_key() == self.node_id;
-            let we_are_member = l
-                .state
-                .disputing_quorum()
-                .iter()
-                .any(|m| m.pubkey == self.node_id);
-            // A custodian that has begun no quorum: the expiry is the ended quorum's, and no
-            // ground against it (DEP-06 §Phase 4). We do not join a peer's dispute on it.
-            let quorum_expiry = if l.state.awaits_custodian_begin() {
-                None
-            } else {
-                l.state.quorum_expiry
-            };
-            let tip_seq = l.state.sequence;
-            (we_are_operator, we_are_member, quorum_expiry, tip_seq)
-        };
-        let (we_are_operator, we_are_member, quorum_expiry, tip_seq) = snapshot;
-
-        // Operator of own ledger doesn't auto-arm (we can't dispute
-        // our own ledger). Non-members don't auto-arm (we have no
-        // standing).
-        if we_are_operator {
-            tracing::debug!(
-                "fork DisputeEnter on our own ledger {} from {}... — skipping (operator doesn't auto-arm)",
-                ledger_prefix,
-                hex::encode(&disputer_pubkey.serialize()[..8])
-            );
-            return;
-        }
-        if !we_are_member {
-            tracing::debug!(
-                "fork DisputeEnter on {} from {}... — we're not a quorum member; skipping",
-                ledger_prefix,
-                hex::encode(&disputer_pubkey.serialize()[..8])
-            );
-            return;
-        }
-
-        let quorum_expiry = match quorum_expiry {
-            Some(e) => e,
-            None => {
-                tracing::warn!(
-                    "fork DisputeEnter on {} but ledger has no quorum_expiry; cannot verify",
-                    ledger_prefix
-                );
-                return;
-            }
-        };
-
-        // Verify the cited anchor evidence. The oracle uses our wallet's
-        // esplora client (same one `verify_fraud_broadcast` uses).
-        let oracle = &*self.wallet;
-        if let Err(reason) =
-            deposits_core::operation_validation::validate_dispute_enter_quorum_expired(
-                &anchor_block_hash,
-                anchor_block_height,
-                last_valid_sequence,
-                quorum_expiry,
-                tip_seq,
-                oracle,
-            )
-        {
-            tracing::warn!(
-                "Refusing to arm on fork DisputeEnter for {} (from {}...): {}",
-                ledger_prefix,
-                hex::encode(&disputer_pubkey.serialize()[..8]),
-                reason
-            );
-            return;
-        }
-
-        // DEP-05 §"The wait before an expiry dispute": one member's early entry does not shorten the
-        // operator's time. Ours follows from our own sweep.
-        if self.expiry_dispute_is_early(ledger_id) {
-            tracing::info!("Fork DisputeEnter for {ledger_prefix}: its operator still has time; not entering yet");
-            return;
-        }
-
-        tracing::info!(
-            "Fork DisputeEnter for {} verified (anchor height {} > quorum_expiry {}, fork at tip seq {}); auto-arming with our own anchor",
-            ledger_prefix, anchor_block_height, quorum_expiry, tip_seq,
-        );
-
-        // Auto-arm with FRESH anchor evidence from our own block oracle
-        // — don't echo the disputer's; commit to what we observe. Use
-        // `fetch_block_info()` (live chain query) rather than
-        // `get_block_height()` (returns the wallet's cached value),
-        // because BDK's background sync lags far behind the live tip
-        // during burst-mining: the daemon's chain_backend may already
-        // confirm the disputer's anchor (live) while the wallet cache is
-        // still hundreds of blocks behind. Recording the stale cached
-        // height as our own anchor produces an anchor < quorum_expiry —
-        // the very predicate we just verified the disputer's anchor
-        // satisfies — and peers refuse to arm against our fork.
-        // An entry anchored at no block has no grounds, and would keep us out of the lottery.
-        let (our_height, our_hash) = match self.wallet.fetch_block_info() {
-            Ok(tip) => tip,
-            Err(e) => {
-                tracing::warn!("not entering {ledger_prefix}'s dispute yet: no tip read ({e})");
-                return;
-            }
-        };
-        match self
-            .auto_arm_for_dispute_with_anchor(
-                ledger_id,
-                last_valid_sequence,
-                Some((our_hash, our_height)),
-            )
-            .await
-        {
-            Ok(false) => {}
-            Ok(true) => tracing::info!("Armed on verified fork DisputeEnter for {}", ledger_prefix),
-            Err(e) => tracing::warn!(
-                "Failed to auto-arm after verifying fork DisputeEnter for {}: {}",
-                ledger_prefix,
-                e
-            ),
-        }
-    }
-
     /// Whether a Kind 9103 notice is signed by a member of the quorum that may dispute the ledger.
     fn notice_is_a_members(&self, d: &crate::nostr::LedgerDispute) -> Result<(), String> {
         use bitcoin::secp256k1::{schnorr::Signature, Message, Secp256k1};
@@ -1496,19 +1316,9 @@ impl Node {
             tracing::warn!("Ignoring the dispute notice: {why}");
             return;
         }
-        // A lapsed quorum is no lead against a custodian that has begun none (DEP-06 §Phase 4).
-        if super::expiry_watch::is_expiry_reason(&dispute.reason)
-            && self.awaits_custodian_begin(&dispute.ledger_id)
-        {
-            tracing::info!(
-                "Ignoring the dispute notice: its custodian has begun no quorum to lapse"
-            );
-            return;
-        }
-        if super::expiry_watch::is_expiry_reason(&dispute.reason)
-            && self.expiry_dispute_is_early(&dispute.ledger_id)
-        {
-            tracing::info!("Dispute notice on a lapsed quorum: its operator still has time");
+        // A lapsed quorum our own watch finds, and judges our copy first.
+        if super::expiry_watch::is_expiry_reason(&dispute.reason) {
+            tracing::info!("Dispute notice on a lapsed quorum: left to our own watch");
             return;
         }
         if self.ledger_grounds_arms(&dispute.ledger_id)
@@ -2450,20 +2260,38 @@ impl Node {
         // DisputeEnter's grounds convicted the only armer of its round 2 (regtest 2026-11-21).
         {
             let armed_on_it = self.armed_on_proof(ledger_id, &broadcast.proof);
-            let confiscated = !armed_on_it
-                && !matches!(
+            let confiscated = if armed_on_it
+                || matches!(
                     broadcast.proof.evidence,
                     deposits_core::fraud::FraudEvidence::UnauthorizedVaultSpend { .. }
-                )
-                && {
-                    let updates = self.fetch_lottery_updates(ledger_id).await;
-                    super::lottery_recovery::confiscation_height(
+                ) {
+                false
+            } else {
+                match self.fetch_lottery_updates(ledger_id).await {
+                    Ok(updates) => super::lottery_recovery::confiscation_height(
                         &*self.wallet.chain_backend(),
                         &updates,
                         self.acquisition_confs().max(1),
                     )
-                    .is_some()
-                };
+                    .is_some(),
+                    // Whether its vault was confiscated is not told by part of its updates.
+                    Err(why) => {
+                        let outcome = self.parked_fraud_proofs.lock().unwrap().park_for_chain(
+                            ledger_id,
+                            super::parked_proofs::ProofId::of(broadcast),
+                            fp.clone(),
+                            std::time::Instant::now(),
+                        );
+                        tracing::warn!(
+                            "Fraud proof not judgeable yet ({}...): {}; {:?}",
+                            &proof_hash_hex[..16],
+                            why,
+                            outcome
+                        );
+                        return Judged::NotYet;
+                    }
+                }
+            };
             if let Some(why) =
                 proof_dispute_refusal(&broadcast.proof.evidence, confiscated, armed_on_it)
             {
@@ -2510,10 +2338,11 @@ impl Node {
         // `proof.proof_type.is_respectful()` here and skip the cascade
         // for the respectful case.
 
-        // Our own sweep enters on the expiry, once the wait is over.
-        if broadcast.proof.proof_type.is_respectful() && self.expiry_dispute_is_early(ledger_id) {
+        // Anyone can publish this one. Our own watch enters on an expiry, once the wait is over and
+        // our copy is judged (DEP-05 §"A replica that is behind").
+        if broadcast.proof.proof_type.is_respectful() {
             tracing::info!(
-                "QuorumExpired proof on {}: its operator still has time; not entering yet",
+                "QuorumExpired proof on {}: left to our own watch",
                 &ledger_id[..16.min(ledger_id.len())]
             );
             return Judged::Done;
@@ -2528,32 +2357,14 @@ impl Node {
 
         // 6. Auto-arm for dispute
         let reason = format!("fraud_proof:{:?}", broadcast.proof.proof_type);
-        // DEP-05 §Deposed operator: a dispute on a QuorumExpired proof is a `quorum_expired`
-        // dispute (anchored at the live tip, as our own expiry sweep's are), which does not
-        // freeze co-signing: the operator's re-establishing QuorumBegin is what its members
-        // must still sign. Entered as "auto_dispute" it froze every reference member, and an
-        // expired cl ledger could never rotate again (signet soak, 2026-10-23).
-        let armed = if broadcast.proof.proof_type.is_respectful() {
-            match self.wallet.fetch_block_info() {
-                Ok((h, hash)) => {
-                    self.auto_arm_for_dispute_with_anchor(
-                        ledger_id,
-                        last_valid_seq,
-                        Some((hash, h)),
-                    )
-                    .await
-                }
-                Err(e) => Err(e),
-            }
-        } else {
-            self.auto_arm_for_dispute_on_proof(
+        let armed = self
+            .auto_arm_for_dispute_on_proof(
                 ledger_id,
                 last_valid_seq,
                 broadcast.proof.proof_hash(),
                 broadcast.proof.proof_type.dispute_reason(),
             )
-            .await
-        };
+            .await;
         match armed {
             // Nothing entered: no notice that we did, and no watch for members that did not.
             Ok(false) => tracing::info!(

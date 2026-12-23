@@ -329,37 +329,91 @@ pub fn operation_sighash(op: &LedgerOperation) -> Option<[u8; 32]> {
     Some(miniscript::calculus::operation_sighash(&preimage))
 }
 
-/// Build a synthetic dep-16 [`OperationData`] for a receive authorization. No corresponding
-/// [`LedgerOperation`] variant exists — receives gate inbound value movement at admission time
-/// (invoice/offer creation, transfer-release destination) rather than producing a state-machine
-/// op, so the operation is built in-memory only by both wallet (for signing) and node (for
-/// verification).
-///
-/// Wire-format coordination point with wallets: the wallet computes
-/// `operation_sighash(receive_op(...))` and produces a signature over it. The wallet sends
-/// `{ nonce, expiry, signatures: [...] }`. The node calls
-/// [`receive_op`] with the same `(deposit_id, nonce, expiry, transfer_id)` and verifies each
-/// signature against the resulting preimage via [`crate::dep16::Dep16Authorizer::authorize_receive`].
-///
-/// Args carried:
-/// - When `transfer_id` is `Some`: receive is the destination side of a transfer; the
-///   `transfer_id` lands in args so the wallet's signature binds to this specific transfer
-///   (not just "any receive to this deposit").
-/// - When `transfer_id` is `None`: receive is the admission-time gate on an invoice/offer;
-///   args are empty.
+/// What a receive witness is for (DEP-08 §Receive Authorization): one request. An operator
+/// learns an invoice's payment hash, and an offer's id, address and deadline, only after the
+/// request, so a wallet binds what it asks for: the amount, the offer's terms, the transfer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReceiveRequest<'a> {
+    /// `make_invoice` for `amount_msats`.
+    Invoice { amount_msats: u64 },
+    /// `make_offer` with these terms, to the deposit of `descriptor`.
+    Offer {
+        max_sats: u64,
+        min_sats: u64,
+        blocks_valid: u64,
+        descriptor: &'a str,
+    },
+    /// The destination of the `TransferLock` of `transfer_id`.
+    Transfer { transfer_id: &'a [u8] },
+}
+
+/// Where a receive witness may be used: the ledger, its network, and the request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReceiveScope<'a> {
+    pub ledger_id: [u8; 32],
+    /// `mainnet`, `testnet`, `testnet4`, `signet` or `regtest`: see [`network_name`].
+    pub network: &'a str,
+    pub request: ReceiveRequest<'a>,
+}
+
+/// The name a receive witness signs for a network.
+pub fn network_name(network: bitcoin::Network) -> &'static str {
+    match network {
+        bitcoin::Network::Bitcoin => "mainnet",
+        bitcoin::Network::Testnet => "testnet",
+        bitcoin::Network::Signet => "signet",
+        bitcoin::Network::Regtest => "regtest",
+        _ => "testnet4",
+    }
+}
+
+/// The arguments of the DEP-17 operation `receive`: `ledger_id` (bytes), `network` (symbol), `kind`
+/// (symbol `invoice`, `offer` or `transfer`) and what is asked: `amount_msats`; `max_sats`,
+/// `min_sats`, `blocks_valid` (ints) and `descriptor` (bytes); `transfer_id` (bytes).
+pub fn receive_args(scope: &ReceiveScope) -> BTreeMap<String, Value<PublicKey>> {
+    let mut a = BTreeMap::new();
+    a.insert("ledger_id".to_string(), Value::Bytes(scope.ledger_id.to_vec()));
+    a.insert("network".to_string(), Value::Symbol(Symbol::new(scope.network)));
+    let kind = match scope.request {
+        ReceiveRequest::Invoice { amount_msats } => {
+            a.insert("amount_msats".to_string(), Value::Int(amount_msats as i128));
+            "invoice"
+        }
+        ReceiveRequest::Offer {
+            max_sats,
+            min_sats,
+            blocks_valid,
+            descriptor,
+        } => {
+            a.insert("max_sats".to_string(), Value::Int(max_sats as i128));
+            a.insert("min_sats".to_string(), Value::Int(min_sats as i128));
+            a.insert("blocks_valid".to_string(), Value::Int(blocks_valid as i128));
+            a.insert("descriptor".to_string(), Value::Bytes(descriptor.as_bytes().to_vec()));
+            "offer"
+        }
+        ReceiveRequest::Transfer { transfer_id } => {
+            a.insert("transfer_id".to_string(), Value::Bytes(transfer_id.to_vec()));
+            "transfer"
+        }
+    };
+    a.insert("kind".to_string(), Value::Symbol(Symbol::new(kind)));
+    a
+}
+
+/// Build the synthetic dep-16 [`OperationData`] of a receive authorization. No [`LedgerOperation`]
+/// carries it: receives are gated when an invoice or offer is made and when a transfer is locked
+/// to the deposit. The wallet signs `operation_sighash(receive_op(...))` and sends
+/// `{ nonce, expiry, signatures }`; the node builds the same operation from the request it is
+/// asked and verifies the signatures via [`crate::dep16::Dep16Authorizer::authorize_receive`].
 pub fn receive_op(
     deposit_id: &deposits_protocol::types::DepositId,
     nonce: u64,
     expiry: u32,
-    transfer_id: Option<&[u8]>,
+    scope: &ReceiveScope,
 ) -> OperationData<PublicKey> {
-    let mut args = BTreeMap::new();
-    if let Some(t) = transfer_id {
-        args.insert("transfer_id".to_string(), Value::Bytes(t.to_vec()));
-    }
     OperationData {
         op_type: Symbol::new(op_type::RECEIVE),
-        args,
+        args: receive_args(scope),
         deposit_id: pad_deposit_id(deposit_id),
         nonce,
         expiry,
@@ -371,9 +425,9 @@ pub fn receive_op_sighash(
     deposit_id: &deposits_protocol::types::DepositId,
     nonce: u64,
     expiry: u32,
-    transfer_id: Option<&[u8]>,
+    scope: &ReceiveScope,
 ) -> [u8; 32] {
-    let op = receive_op(deposit_id, nonce, expiry, transfer_id);
+    let op = receive_op(deposit_id, nonce, expiry, scope);
     let preimage = miniscript::calculus::operation_preimage(&op);
     miniscript::calculus::operation_sighash(&preimage)
 }

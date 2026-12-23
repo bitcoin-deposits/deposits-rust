@@ -34,9 +34,11 @@ test.describe('wallet receive-side integration', () => {
         deposit_id: '00112233445566778899aabbccddeeff',
         deposit_pubkey: '02000000000000000000000000000000000000000000000000000000000000aaaa',
         key_index: 0,
+        ledger_id: '4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c',
         // no receive_requires_sig field — legacy / default
       };
-      return window._test.maybeBuildReceiveWitness(deposit);
+      window._test.setBlockHeight(1000);
+      return window._test.maybeBuildReceiveWitness(deposit, { kind: 'invoice', amount_msats: 1000 });
     });
     expect(result).toBeNull();
   });
@@ -60,14 +62,16 @@ test.describe('wallet receive-side integration', () => {
         deposit_id: '00112233445566778899aabbccddeeff',
         deposit_pubkey: pkHex,
         key_index: 0,
+        ledger_id: '4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c',
         receive_requires_sig: true,
       };
-      return window._test.maybeBuildReceiveWitness(deposit);
+      window._test.setBlockHeight(1000);
+      return window._test.maybeBuildReceiveWitness(deposit, { kind: 'invoice', amount_msats: 1000 });
     });
 
     expect(witness).not.toBeNull();
     expect(typeof witness.nonce).toBe('number');
-    expect(witness.expiry).toBe(0xFFFFFFFF);
+    expect(witness.expiry).toBe(1144); // the tip + 144: an operator refuses one past its window
     expect(typeof witness.signatures).toBe('object');
     const keys = Object.keys(witness.signatures);
     expect(keys.length).toBe(1);
@@ -94,9 +98,11 @@ test.describe('wallet receive-side integration', () => {
         deposit_id: did_hex,
         deposit_pubkey: pkHex,
         key_index: 0,
+        ledger_id: '4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c',
         receive_requires_sig: true,
       };
-      const witness = window._test.maybeBuildReceiveWitness(deposit);
+      window._test.setBlockHeight(1000);
+      const witness = window._test.maybeBuildReceiveWitness(deposit, { kind: 'invoice', amount_msats: 1000 });
 
       // Reconstruct the preimage WITH the same nonce the wallet chose.
       const op = window.dep17 ? null : null; // dep17 not exposed on index.html — use the spec's helper
@@ -106,6 +112,9 @@ test.describe('wallet receive-side integration', () => {
         deposit_id: did,
         nonce: witness.nonce,
         expiry: witness.expiry,
+        ledger_id: new Uint8Array(32).fill(0x4c),
+        network: dep17.receiveNetworkName(window._test.getState().network),
+        request: { kind: 'invoice', amount_msats: 1000 },
       });
       const preimage = dep17.operationPreimage(expectedOp);
       const sighash = dep17.operationSighash(preimage);

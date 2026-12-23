@@ -421,7 +421,7 @@ async fn a_window_without_the_ledger_open_restores_the_copies() {
     // a deadline load cannot beat; it ends as soon as the condition holds
     let patient = std::time::Instant::now() + std::time::Duration::from_secs(300);
     while std::time::Instant::now() < patient {
-        let (w, _) = m.node.fetch_ledger_updates_window(&lid, &[], None).await;
+        let w = m.node.fetch_ledger_updates_window(&lid, &[], None).await.updates;
         got = w.iter().map(|u| u.tlv_encode()).collect::<Vec<_>>();
         got.sort();
         if got.len() >= want.len() {
@@ -778,11 +778,11 @@ async fn every_read_of_a_relay_of_copies_is_the_plain_relays() {
             out.push((format!("{i} acts"), enc(n.dispute_acts(&s.id, &xs).await.unwrap())));
             out.push((
                 format!("{i} window"),
-                enc(n.fetch_ledger_updates_window(&s.id, &[], None).await.0),
+                enc(n.fetch_ledger_updates_window(&s.id, &[], None).await.updates),
             ));
             out.push((
                 format!("{i} window of acts"),
-                enc(n.fetch_ledger_updates_window(&s.id, &[54, 57], None).await.0),
+                enc(n.fetch_ledger_updates_window(&s.id, &[54, 57], None).await.updates),
             ));
             out.push((format!("{i} whole"), enc(n.fetch_all_ledger_updates_paginated(&s.id).await)));
             out.push((format!("{i} settled"), enc(n.fetch_settled_updates(&s.id).await)));

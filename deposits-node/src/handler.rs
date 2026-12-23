@@ -444,6 +444,9 @@ pub struct DepositsHandler {
     /// (`(tip, read)`: does it hold the operator's next?), still running when a pass gave it up.
     #[allow(clippy::type_complexity)]
     pub lapse_reads: Mutex<HashMap<String, (u64, tokio::task::JoinHandle<Result<bool, String>>)>>,
+    /// Ledger id -> our replica's tip and the height we first saw it there, while its quorum has
+    /// expired ([`crate::node::Node::replica_advancing`]).
+    pub lapse_tips: Mutex<HashMap<String, (u64, u32)>>,
     /// Per ledger: the challenges published before this time are read; and those (txid, anchor).
     #[allow(clippy::type_complexity)]
     pub challenges_read: Mutex<HashMap<String, (u64, Vec<(Vec<u8>, Vec<u8>)>)>>,
@@ -723,6 +726,7 @@ impl DepositsHandler {
             challenge_answer_pass: Mutex::new(None),
             challenges_read: Mutex::new(HashMap::new()),
             lapse_reads: Mutex::new(HashMap::new()),
+            lapse_tips: Mutex::new(HashMap::new()),
             rotation_lookups: Mutex::new(std::collections::HashSet::new()),
             scanned_non_conforming: Mutex::new(HashMap::new()),
             last_file_modtimes: Mutex::new(HashMap::new()),

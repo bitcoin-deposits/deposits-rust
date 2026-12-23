@@ -54,6 +54,7 @@
 #![deny(rustdoc::broken_intra_doc_links)]
 
 // Protocol definitions (re-exported from deposits-protocol for backward compatibility)
+pub mod receive_witness_vector;
 pub use deposits_protocol::constants;
 pub use deposits_protocol::cosign_threshold;
 pub use deposits_protocol::display_name;

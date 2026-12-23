@@ -604,6 +604,18 @@ pub(crate) fn cap(url: &str, n: usize) {
     capped().lock().unwrap().insert(url.into(), n);
 }
 
+type FilterCap = fn(&nostr_sdk::Filter) -> Option<usize>;
+/// Relays, by url, whose cap depends on the filter ([`cap_by`]).
+fn capped_by() -> &'static Mutex<HashMap<String, FilterCap>> {
+    static M: OnceLock<Mutex<HashMap<String, FilterCap>>> = OnceLock::new();
+    M.get_or_init(Default::default)
+}
+
+/// Have the relay at `url` answer a filter with its newest `by(filter)` at most, where that says.
+pub(crate) fn cap_by(url: &str, by: FilterCap) {
+    capped_by().lock().unwrap().insert(url.into(), by);
+}
+
 /// Have the relay at `url` give whatever it is asked for at once, as no real one does: for a test that
 /// compares what is judged of a whole ledger, not how much of it a reader gets.
 pub(crate) fn uncap(url: &str) {
@@ -778,7 +790,9 @@ async fn spawn_relay_full(
                                         for f in &filters {
                                             let mut hits: Vec<&Event> = stored.iter()
                                                 .filter(|e| f.match_event(e)).collect();
-                                            let most = capped().lock().unwrap().get(&name).copied();
+                                            let by = capped_by().lock().unwrap().get(&name).copied();
+                                            let most = by.and_then(|by| by(f))
+                                                .or_else(|| capped().lock().unwrap().get(&name).copied());
                                             if let Some(n) = f.limit.into_iter().chain(most).min() {
                                                 hits.sort_by_key(|e| (std::cmp::Reverse(e.created_at), e.id));
                                                 // and none gives more, but one that gives whatever it is asked for ([`uncap`])

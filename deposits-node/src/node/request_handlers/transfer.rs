@@ -348,10 +348,10 @@ impl Node {
                 .filter_map(|m| m.max_transfer_timeout_blocks)
                 .min()
                 .unwrap_or(1008); // default ~1 week
-            // DEP-09 §Transfer Timeout Limits: within `max_transfer_timeout_blocks` of the
-            // TransferLock's own block_height, which is stamped at the chain tip — not of the
-            // ledger's previous update. A ledger idle since height 19683 refused every lock whose
-            // timeout was set from the tip (signet, 2026-12).
+                                  // DEP-09 §Transfer Timeout Limits: within `max_transfer_timeout_blocks` of the
+                                  // TransferLock's own block_height, which is stamped at the chain tip — not of the
+                                  // ledger's previous update. A ledger idle since height 19683 refused every lock whose
+                                  // timeout was set from the tip (signet, 2026-12).
             let current_block = transfer_bound_height(
                 self.wallet.get_block_height().ok(),
                 ledger.history.last().map(|u| u.block_height),
@@ -415,69 +415,16 @@ impl Node {
             stack: vec![signature.serialize().to_vec()],
         };
 
-        // Check if destination deposit requires a receive signature
-        {
-            let ledgers = self.handler.ledgers.lock().unwrap();
-            if let Some(ledger_arc) = ledgers.get(ledger_id) {
-                let ledger = ledger_arc.read().unwrap();
-                if let Some(dest_deposit) = ledger.state.deposits.get(&destination_deposit_id) {
-                    if dest_deposit.receive_requires_sig {
-                        // The destination's descriptor must authorize this transfer-release
-                        // via a dep-16 receive witness; `transfer_id` is bound into the op
-                        // preimage so the signature is replay-proof across transfers.
-                        let recv_witness_value = match request.params.get("receive_witness") {
-                            Some(v) => v,
-                            None => {
-                                return (
-                                    false,
-                                    None,
-                                    Some(
-                                        "Destination deposit requires receive_witness".to_string(),
-                                    ),
-                                )
-                            }
-                        };
-                        let recv_witness: deposits_core::dep16::ReceiveWitness =
-                            match serde_json::from_value(recv_witness_value.clone()) {
-                                Ok(w) => w,
-                                Err(e) => {
-                                    return (
-                                        false,
-                                        None,
-                                        Some(format!("Invalid receive_witness shape: {}", e)),
-                                    )
-                                }
-                            };
-                        let tip = self.wallet.get_block_height().unwrap_or(0);
-                        if recv_witness.expiry < tip {
-                            return (
-                                false,
-                                None,
-                                Some(format!(
-                                    "receive_witness expired (expiry={} < tip={})",
-                                    recv_witness.expiry, tip
-                                )),
-                            );
-                        }
-                        let authorizer = deposits_core::dep16::Dep16Authorizer::new();
-                        if !authorizer.authorize_receive(
-                            &dest_deposit.descriptor,
-                            &destination_deposit_id,
-                            Some(&transfer_id),
-                            &recv_witness,
-                        ) {
-                            return (
-                                false,
-                                None,
-                                Some(
-                                    "receive_witness does not satisfy destination descriptor"
-                                        .to_string(),
-                                ),
-                            );
-                        }
-                    }
-                }
-            }
+        // A destination that asked for it takes this transfer only with a receive witness for it.
+        if let Err(why) = self.check_receive(
+            ledger_id,
+            &destination_deposit_id,
+            deposits_core::dep16::operations::ReceiveRequest::Transfer {
+                transfer_id: &transfer_id,
+            },
+            request,
+        ) {
+            return (false, None, Some(why));
         }
 
         // Append operation (applies state changes: deducts balance, adds to locked)
@@ -668,8 +615,15 @@ impl Node {
                 Some(p) => p,
                 None => return (false, None, Some("Pending transfer not found".to_string())),
             };
-            if !deposits_core::dep16::Dep16Authorizer::new()
-                .authorize(&pending.completion_script, &operation)
+            // DEP-09: a release condition reads only the height, here the tip as we know it.
+            let readings = deposits_core::types::Readings::Release {
+                height: self.wallet.get_block_height().unwrap_or(0),
+            };
+            if deposits_core::dep16::Dep16Authorizer::new().judge_reading(
+                &pending.completion_script,
+                &operation,
+                &readings,
+            ) != deposits_core::types::Authority::Granted
             {
                 return (
                     false,
@@ -736,9 +690,7 @@ impl Node {
 /// The height a TransferLock's `timeout_height` is bounded from (DEP-09): the chain tip the lock
 /// will be stamped at; the ledger's last update only when the tip is unknown.
 pub(crate) fn transfer_bound_height(tip: Option<u32>, last_update: Option<u32>) -> u32 {
-    tip.filter(|h| *h > 0)
-        .or(last_update)
-        .unwrap_or(0)
+    tip.filter(|h| *h > 0).or(last_update).unwrap_or(0)
 }
 
 #[cfg(test)]

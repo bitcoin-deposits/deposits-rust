@@ -140,7 +140,7 @@ async fn a_member_that_floods_the_dispute_loses_its_arm_and_stops_nobody() {
     }
     // what a ruleset whose entries need no grounds asks for
     let found = s.ms[1].node.fetch_quorum_expired_inline_evidence(&s.id);
-    assert!(found.await.is_some());
+    assert!(found.await.unwrap().is_some());
     let (tx, h) = s.confiscate(0).await;
     // The spend, judged on the dispute read whole. A judge's own read still stops at the flood and
     // reaches no verdict (cl-deposits docs/ADVERSARIAL.md, branch `short-reads-node`).

@@ -52,38 +52,71 @@ pub(super) fn parse_descriptor_param(
     Ok((descriptor, id))
 }
 
-/// Verify a [`deposits_core::dep16::ReceiveWitness`]-shaped JSON value against a deposit's
-/// descriptor. Routes through `Dep16Authorizer::authorize_receive` — the wallet signed the
-/// dep-17 preimage of `receive_op(deposit_id, nonce, expiry, transfer_id=None)`, the node
-/// reconstructs that preimage and verifies. Used by `make_offer` and `make_invoice` whenever
-/// the deposit (or proposed deposit) has `receive_requires_sig`.
-///
-/// `chain_tip` is the operator's current height; once phase 3 per-deposit nonce/expiry lands
-/// it'll feed the expiry/nonce gating.
-pub(super) fn verify_receive_witness(
-    descriptor: &str,
-    deposit_id: &deposits_core::types::DepositId,
-    request: &crate::nostr::LedgerRequest,
-    chain_tip: u32,
-) -> Result<(), String> {
-    let witness_value = request
-        .params
-        .get("receive_witness")
-        .ok_or_else(|| "Deposit requires receive_witness".to_string())?;
-    let witness: deposits_core::dep16::ReceiveWitness =
-        serde_json::from_value(witness_value.clone())
-            .map_err(|e| format!("Invalid receive_witness shape: {}", e))?;
-    if witness.expiry < chain_tip {
-        return Err(format!(
-            "receive_witness expired (expiry={} < chain_tip={})",
-            witness.expiry, chain_tip
-        ));
-    }
-    let authorizer = deposits_core::dep16::Dep16Authorizer::new();
-    if authorizer.authorize_receive(descriptor, deposit_id, None, &witness) {
-        Ok(())
-    } else {
-        Err("receive_witness does not satisfy deposit descriptor".to_string())
+impl Node {
+    /// DEP-08 §Receive Authorization: a deposit that asked for it takes no offer, invoice or
+    /// incoming transfer without a `receive_witness` of its descriptor for this ledger, this
+    /// network and `asked`, judged at our tip, its expiry within the quorum's window, and its
+    /// nonce not spent: one witness, one request. The nonce is spent here, on disk, before the
+    /// request is acted on. `Ok` at once for a deposit that did not ask, or that is not open.
+    pub(crate) fn check_receive(
+        &self,
+        ledger_id: &str,
+        deposit_id: &deposits_core::types::DepositId,
+        asked: deposits_core::dep16::operations::ReceiveRequest,
+        request: &crate::nostr::LedgerRequest,
+    ) -> Result<(), String> {
+        let tip = self.wallet.get_block_height().unwrap_or(0);
+        let found = {
+            let ledgers = self.handler.ledgers.lock().unwrap();
+            ledgers.get(ledger_id).and_then(|arc| {
+                let ledger = arc.read().unwrap();
+                ledger
+                    .state
+                    .deposits
+                    .get(deposit_id)
+                    .filter(|d| d.receive_requires_sig)
+                    .map(|d| {
+                        (
+                            d.descriptor.clone(),
+                            deposits_core::types::Readings::of_deposit(d, tip),
+                            ledger
+                                .state
+                                .max_op_expiry_blocks
+                                .unwrap_or(deposits_core::types::DEFAULT_MAX_OP_EXPIRY_BLOCKS),
+                        )
+                    })
+            })
+        };
+        let Some((descriptor, readings, window)) = found else {
+            return Ok(());
+        };
+        let ledger_bytes: [u8; 32] = hex::decode(ledger_id)
+            .ok()
+            .and_then(|v| v.try_into().ok())
+            .ok_or_else(|| "the ledger id is not 32 bytes of hex".to_string())?;
+        let scope = deposits_core::dep16::operations::ReceiveScope {
+            ledger_id: ledger_bytes,
+            network: deposits_core::dep16::operations::network_name(self.wallet.network()),
+            request: asked,
+        };
+        let witness = request.params.get("receive_witness");
+        if let Some(why) = deposits_core::dep16::receive_refusal(
+            &descriptor,
+            deposit_id,
+            &scope,
+            witness,
+            tip,
+            window,
+            &readings,
+        ) {
+            return Err(why);
+        }
+        // receive_refusal read its shape: a nonce of 64 bits, an expiry of 32
+        let w = witness.expect("a witness was judged");
+        let nonce = w.get("nonce").and_then(|v| v.as_u64()).unwrap_or_default();
+        let expiry = w.get("expiry").and_then(|v| v.as_u64()).unwrap_or_default() as u32;
+        self.receive_nonces
+            .spend(ledger_id, &hex::encode(deposit_id), nonce, expiry, tip)
     }
 }
 
@@ -492,40 +525,16 @@ impl Node {
             return (false, None, Some(format!("offer refused: {why}")));
         }
 
-        // Extract required parameters
-        let max_sats = match request.params.get("max_sats").and_then(|v| v.as_u64()) {
-            Some(v) => v,
-            None => return (false, None, Some("Missing max_sats parameter".to_string())),
-        };
-        // In millisats it would wrap, in a release build, and pass the limit on one deposit, which is
-        // not looked at again when the payment is credited.
-        let Some(max_msats) = max_sats.checked_mul(1000) else {
-            return (false, None, Some("max_sats is too large".to_string()));
-        };
-
-        let min_sats = match request.params.get("min_sats").and_then(|v| v.as_u64()) {
-            Some(v) => v,
-            None => return (false, None, Some("Missing min_sats parameter".to_string())),
-        };
-
-        let blocks_valid = match request.params.get("blocks_valid").and_then(|v| v.as_u64()) {
-            Some(v) => v as u32,
-            None => {
-                return (
-                    false,
-                    None,
-                    Some("Missing blocks_valid parameter".to_string()),
-                )
-            }
-        };
-
-        if min_sats >= max_sats {
-            return (
-                false,
-                None,
-                Some("min_sats must be less than max_sats".to_string()),
-            );
+        // The terms, in range or refused: never cut to fit (DEP-10 §Offers, `offer_terms.json`).
+        if let Some(why) = deposits_core::operation_validation::offer_terms_refusal(&request.params) {
+            return (false, None, Some(why));
         }
+        let term = |k: &str| request.params[k].as_u64().unwrap_or_default();
+        let max_sats = term("max_sats");
+        // in range: max_sats * 1000 fits
+        let max_msats = max_sats * 1000;
+        let min_sats = term("min_sats");
+        let blocks_valid = term("blocks_valid") as u32;
 
         // Fetch the advertisement to get fee minimums
         let advertisement = match self
@@ -619,30 +628,19 @@ impl Node {
             return (false, None, Some(format!("Fee validation failed: {}", e)));
         }
 
-        // If the deposit already exists with `receive_requires_sig`,
-        // require a `receive_witness` that satisfies the descriptor.
-        // The witness covers the deposit_id padded to 32 bytes.
-        {
-            let needs_witness = {
-                let ledgers = self.handler.ledgers.lock().unwrap();
-                ledgers
-                    .get(&resolved_ledger_id)
-                    .and_then(|ledger_arc| {
-                        let ledger = ledger_arc.read().unwrap();
-                        ledger
-                            .state
-                            .deposits
-                            .get(&deposit_id)
-                            .map(|d| d.receive_requires_sig)
-                    })
-                    .unwrap_or(false)
-            };
-            if needs_witness {
-                let tip = self.wallet.get_block_height().unwrap_or(0);
-                if let Err(msg) = verify_receive_witness(&descriptor, &deposit_id, request, tip) {
-                    return (false, None, Some(msg));
-                }
-            }
+        // A deposit that asked for it takes an offer only with a receive witness for these terms.
+        if let Err(msg) = self.check_receive(
+            &resolved_ledger_id,
+            &deposit_id,
+            deposits_core::dep16::operations::ReceiveRequest::Offer {
+                max_sats,
+                min_sats,
+                blocks_valid: u64::from(blocks_valid),
+                descriptor: &descriptor,
+            },
+            request,
+        ) {
+            return (false, None, Some(msg));
         }
 
         // What we may promise (DEP-10 §Obligation Limits, and this operator's policy on it):

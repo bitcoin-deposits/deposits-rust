@@ -867,3 +867,47 @@ async fn one_payment_on_two_counted_forks_in_two_writings() {
     })
     .await;
 }
+
+/// DEP-08 §Receive Authorization: the residue's credit opens a deposit it finds unopened without
+/// `receive_requires_sig`, and credits one that exists as it stands. The depositor of the payment to
+/// the unopened deposit opens it flagged first, with the deposed operator: its flag stands.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_residue_credit_keeps_the_flag_of_a_deposit_opened_first() {
+    let descriptor = format!("pk({})", kp(96).public_key());
+    let deposit = deposits_core::compute_deposit_id(&descriptor);
+    let open = LedgerOperation::DepositOpen {
+        deposit_id: deposit,
+        descriptor: descriptor.clone(),
+        fees: None,
+        transfer_fees: None,
+        payment_hash: None,
+        invoice: None,
+        cosigner_guarantee_signature: None,
+        receive_requires_sig: true,
+        fee_change_after_blocks: None,
+        fee_change_notice_blocks: None,
+        fee_change_limit_bps: None,
+        commitment: None,
+    };
+    let before = move |_: &TestNet, c: &mut Chain, op: &Keypair, signers: &[&Keypair]| {
+        c.push(op, open.clone(), 310, signers);
+        Vec::new()
+    };
+    let w = World::after(4, OWED, 49_000_000, &DUST, before, |_| Vec::new()).await;
+    w.settle(6).await.unwrap();
+    w.drive(6).await;
+    assert_eq!(w.credits(), (vec![300_000, 301_000], true));
+    assert!(
+        !w.since()
+            .iter()
+            .any(|o| matches!(o, LedgerOperation::DepositOpen { .. })),
+        "nothing opened for the residue: {:?}",
+        w.since()
+    );
+    in_step(&w).await;
+    for l in std::iter::once(&w.w).chain(w.ms.iter()) {
+        let d = &l.ledger(&w.id).state.deposits[&deposit];
+        assert!(d.receive_requires_sig, "the flag stands");
+        assert_eq!(d.balance, 301_000);
+    }
+}

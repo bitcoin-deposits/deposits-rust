@@ -1643,11 +1643,13 @@ impl Node {
         let filter = Filter::new()
             .kind(Kind::Custom(crate::nostr::KIND_LEDGER_RESPONSE))
             .since(nostr_sdk::Timestamp::from(since));
-        let events = match self
-            .nostr
-            .client()
-            .fetch_events(vec![filter], Some(std::time::Duration::from_secs(5)))
-            .await
+        // The mark moves past what this read gives: a short one lost signatures for good.
+        let events = match crate::nostr::fetch_eose(
+            self.nostr.client(),
+            vec![filter],
+            std::time::Duration::from_secs(5),
+        )
+        .await
         {
             Ok(e) => e,
             Err(e) => {

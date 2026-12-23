@@ -16,6 +16,24 @@ use deposits_core::dep16::operations::receive_op_sighash;
 use deposits_core::dep16::{Dep16Authorizer, ReceiveWitness};
 use std::collections::BTreeMap;
 
+/// The scope these examples sign: an invoice of 1,000 msat on one ledger of signet.
+fn inv() -> deposits_core::dep16::operations::ReceiveScope<'static> {
+    deposits_core::dep16::operations::ReceiveScope {
+        ledger_id: [0x4c; 32],
+        network: "signet",
+        request: deposits_core::dep16::operations::ReceiveRequest::Invoice { amount_msats: 1000 },
+    }
+}
+
+/// The scope of the transfer `t` on that ledger.
+fn xfer(t: &[u8]) -> deposits_core::dep16::operations::ReceiveScope<'_> {
+    deposits_core::dep16::operations::ReceiveScope {
+        ledger_id: [0x4c; 32],
+        network: "signet",
+        request: deposits_core::dep16::operations::ReceiveRequest::Transfer { transfer_id: t },
+    }
+}
+
 fn main() {
     let secp = Secp256k1::new();
 
@@ -29,10 +47,11 @@ fn main() {
     let descriptor = format!("wsh(prove(pk({})))", pk);
     let deposit_id = [0xCC; 16];
     let nonce: u64 = 1;
-    let expiry: u32 = u32::MAX;
+    // a wallet signs its tip + 144: an operator refuses one past its window, and none is for ever
+    let expiry: u32 = 900_144;
 
     // --- (1) Happy path -------------------------------------------------
-    let sighash = receive_op_sighash(&deposit_id, nonce, expiry, None);
+    let sighash = receive_op_sighash(&deposit_id, nonce, expiry, &inv());
     let sig = secp
         .sign_ecdsa(&Message::from_digest(sighash), &sk)
         .serialize_compact();
@@ -51,7 +70,7 @@ fn main() {
     println!("=== happy path ===\nreceive_witness JSON:\n{}\n", wire_json);
 
     let authorizer = Dep16Authorizer::new();
-    let ok = authorizer.authorize_receive(&descriptor, &deposit_id, None, &witness);
+    let ok = authorizer.authorize_receive(&descriptor, &deposit_id, &inv(), &witness);
     assert!(ok, "happy path must authorize");
     println!("verdict: AUTHORIZED ✓\n");
 
@@ -61,13 +80,13 @@ fn main() {
     // preimage with deposit_id = 0xCC..., so it doesn't satisfy the
     // preimage built with deposit_id = 0xDD....
     let other_deposit_id = [0xDD; 16];
-    let replayed = authorizer.authorize_receive(&descriptor, &other_deposit_id, None, &witness);
+    let replayed = authorizer.authorize_receive(&descriptor, &other_deposit_id, &inv(), &witness);
     assert!(!replayed, "replay across deposit_ids must be rejected");
     println!("=== cross-deposit replay ===\nverdict: REJECTED ✓ (signature bound to original deposit_id)\n");
 
     // --- (3) Transfer-release: receive op carries transfer_id -----------
     let transfer_id = [0xAB; 32];
-    let release_sighash = receive_op_sighash(&deposit_id, nonce, expiry, Some(&transfer_id));
+    let release_sighash = receive_op_sighash(&deposit_id, nonce, expiry, &xfer(&transfer_id));
     let release_sig = secp
         .sign_ecdsa(&Message::from_digest(release_sighash), &sk)
         .serialize_compact();
@@ -83,7 +102,7 @@ fn main() {
     let release_ok = authorizer.authorize_receive(
         &descriptor,
         &deposit_id,
-        Some(&transfer_id),
+        &xfer(&transfer_id),
         &release_witness,
     );
     assert!(release_ok, "transfer-release receive must authorize");
@@ -95,7 +114,7 @@ fn main() {
     let replayed_release = authorizer.authorize_receive(
         &descriptor,
         &deposit_id,
-        Some(&other_transfer_id),
+        &xfer(&other_transfer_id),
         &release_witness,
     );
     assert!(!replayed_release, "cross-transfer replay must be rejected");

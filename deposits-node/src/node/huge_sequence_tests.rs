@@ -50,7 +50,7 @@ async fn an_equivocation_is_found_beside_a_huge_sequence() {
         }
         let asked = tokio::spawn(async move { node.fetch_equivocation_inline_evidence(&id).await });
         let found = tokio::time::timeout(std::time::Duration::from_secs(20), asked).await;
-        let found = found.expect("an answer").unwrap();
+        let found = found.expect("an answer").unwrap().unwrap();
         assert!(matches!(found, Some(FraudProofType::Equivocation)), "{seq}: {found:?}");
     }
 }
