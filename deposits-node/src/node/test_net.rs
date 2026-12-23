@@ -528,6 +528,23 @@ pub(crate) fn give(url: &str, events: Vec<nostr_sdk::Event>) {
     store.lock().unwrap().extend(events);
 }
 
+type Swap = Arc<dyn Fn(&nostr_sdk::Event) -> Option<nostr_sdk::Event> + Send + Sync>;
+/// Relays, by url, that put another event in the place of some they are sent ([`swap`]).
+fn swapping() -> &'static Mutex<HashMap<String, Swap>> {
+    static M: OnceLock<Mutex<HashMap<String, Swap>>> = OnceLock::new();
+    M.get_or_init(Default::default)
+}
+
+/// Have the relay at `url` take, for each event `with` gives another for, that other in its place:
+/// stored and delivered instead, the sender told its own was taken. A relay that holds only a copy
+/// of an update, the update lost there or never delivered.
+pub(crate) fn swap(
+    url: &str,
+    with: impl Fn(&nostr_sdk::Event) -> Option<nostr_sdk::Event> + Send + Sync + 'static,
+) {
+    swapping().lock().unwrap().insert(url.into(), Arc::new(with));
+}
+
 /// Relays, by url, that give no more than so many events to a filter ([`cap`]).
 fn capped() -> &'static Mutex<HashMap<String, usize>> {
     static M: OnceLock<Mutex<HashMap<String, usize>>> = OnceLock::new();
@@ -657,10 +674,17 @@ async fn spawn_relay_full(
                                         Rule::Lose => continue,
                                         Rule::Refuse => true,
                                     };
+                                    // the sender hears of its own event, whatever is kept in its place ([`swap`])
+                                    let sent = e.id;
+                                    let other = swapping().lock().unwrap().get(&name).cloned();
+                                    let e = match other.and_then(|s| s(&e)) {
+                                        Some(o) if !refused => Box::new(o),
+                                        _ => e,
+                                    };
                                     let known = stored.lock().unwrap().iter().any(|s| s.id == e.id);
                                     if refused || known {
                                         let why = if refused { "blocked: for now" } else { "duplicate:" };
-                                        let ok = RelayMessage::ok(e.id, !refused, why);
+                                        let ok = RelayMessage::ok(sent, !refused, why);
                                         if out.send(Ws::Text(ok.as_json().into())).await.is_err() { return }
                                         continue;
                                     }
@@ -671,7 +695,7 @@ async fn spawn_relay_full(
                                     } else if let Some(s) = stalled().lock().unwrap().get_mut(&name) {
                                         s.1 = false;
                                     }
-                                    let ok = RelayMessage::ok(e.id, true, "");
+                                    let ok = RelayMessage::ok(sent, true, "");
                                     let _ = live.send(*e);
                                     if out.send(Ws::Text(ok.as_json().into())).await.is_err() { return }
                                 }

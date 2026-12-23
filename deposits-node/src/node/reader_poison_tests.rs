@@ -396,3 +396,259 @@ async fn a_strangers_events_stop_nobody_following() {
         c.updates.len() - 1
     );
 }
+
+/// A window reads as the whole (review 2026-12-23): the relay holds only what the operator recorded
+/// since the member's tip, with every copy of each update first, and no `LedgerOpen`. The window
+/// fetch takes its key forms from what the member's own replica seats (`held_seats`), so each copy
+/// is restored to the update it copies: the window is exactly those updates, as a set.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_window_without_the_ledger_open_restores_the_copies() {
+    use deposits_core::tlv::TlvEncode;
+    let net = TestNet::new(100).await;
+    let (m, c, us) = behind(&net).await;
+    let lid = id(&c);
+    let held = c.updates.len() - 4;
+    publish_old(&net, &us).await;
+    let mut want: Vec<Vec<u8>> = c.updates[held..].iter().map(|u| u.tlv_encode()).collect();
+    want.sort();
+    let mut got = Vec::new();
+    for _ in 0..10 {
+        let (w, _) = m.node.fetch_ledger_updates_window(&lid, &[], None).await;
+        got = w.iter().map(|u| u.tlv_encode()).collect::<Vec<_>>();
+        got.sort();
+        if got.len() >= want.len() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    }
+    assert_eq!(got, want, "the window holds exactly the updates, every copy restored to its update");
+}
+
+/// Only the copy comes (review 2026-12-23, the twin bus): the relay delivers the operator-flipped
+/// copy of the operator's next update and never the update. The copy is that update, so the replica
+/// takes it, restored to the key its ledger seats, and the chain goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_the_copy_comes_live_and_the_replica_follows() {
+    let net = TestNet::new(100).await;
+    let (mut m, mut c) = member(&net, 3, 0).await;
+    let lid = id(&c);
+    m.start().await;
+    for seed in [40, 41] {
+        c.push(&kp(OP), open(seed), 100, &[&kp(11), &kp(12)]);
+        let genuine = c.updates.last().unwrap().clone();
+        m.node.handle_ledger_update(arrived(&operator_flipped(&genuine))).await;
+        assert!(
+            until(10, || tip(&m, &lid).as_ref() == Some(&genuine)).await,
+            "the replica is at {} of {}, or holds the copy as it came",
+            m.ledger(&lid).state.sequence,
+            genuine.sequence_number
+        );
+    }
+}
+
+/// The updates a cosign request carries (`previous_updates`), each only as its operator-flipped copy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cosign_request_that_carries_only_copies_is_caught_up_from() {
+    use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
+    use deposits_core::tlv::TlvEncode;
+    let net = TestNet::new(100).await;
+    let (mut m, mut c) = member(&net, 3, 0).await;
+    let lid = id(&c);
+    let held = c.updates.len();
+    m.start().await;
+    for seed in 40..43 {
+        c.push(&kp(OP), open(seed), 100, &[&kp(11), &kp(12)]);
+    }
+    let carried: Vec<String> = c.updates[held..]
+        .iter()
+        .map(|u| BASE64.encode(operator_flipped(u).tlv_encode()))
+        .collect();
+    c.push(&kp(OP), open(60), 100, &[]);
+    let u = c.updates.last().unwrap();
+    let mut req = request(
+        "cosign_update",
+        &c,
+        serde_json::json!({
+            "sequence_number": u.sequence_number,
+            "cosign_data_hex": hex::encode(u.cosign_data()),
+            "content_hash_hex": hex::encode(u.content_hash),
+            "message_type": u.message_type,
+            "previous_updates": carried,
+        }),
+    );
+    req.sender = kp(OP).x_only_public_key().0.to_string();
+    let _ = m.node.process_cosign_request(&req).await;
+    let prior = &c.updates[c.updates.len() - 2];
+    assert!(
+        until(10, || tip(&m, &lid).as_ref() == Some(prior)).await,
+        "at {} of {}",
+        m.ledger(&lid).state.sequence,
+        prior.sequence_number
+    );
+}
+
+/// The event a relay that holds only the copy holds in the place of `e`: for an update (each one
+/// with `all`, else those whose sha256(chain hash) is odd), its operator-flipped copy under a
+/// stranger's name, with `e`'s tags and time (cl-deposits' twin bus, inspect/reader-poison-test.lisp).
+fn twin_event(e: &nostr_sdk::Event, all: bool) -> Option<nostr_sdk::Event> {
+    use base64::Engine as _;
+    use bitcoin::hashes::{sha256, Hash};
+    use deposits_core::tlv::{TlvDecode, TlvEncode};
+    if e.kind.as_u16() != 9100 {
+        return None;
+    }
+    let bytes = base64::engine::general_purpose::STANDARD.decode(&e.content).ok()?;
+    let u = SignedLedgerUpdate::tlv_decode(&bytes).ok()?;
+    if !all && sha256::Hash::hash(&u.chain_hash()).to_byte_array()[0] & 1 == 0 {
+        return None;
+    }
+    let mut k = u.operator_id.serialize();
+    k[0] ^= 1;
+    let mut c = u.clone();
+    c.operator_id = PublicKey::from_slice(&k).ok()?;
+    let c = SignedLedgerUpdate::tlv_decode(&c.tlv_encode()).ok()?;
+    if c.verify_authentic().is_err() || c == u {
+        return None;
+    }
+    TWINS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let stranger = nostr_sdk::Keys::parse(&hex::encode([0x5e; 32])).unwrap();
+    nostr_sdk::EventBuilder::new(
+        e.kind,
+        base64::engine::general_purpose::STANDARD.encode(c.tlv_encode()),
+    )
+    .tags(e.tags.clone())
+    .custom_created_at(e.created_at)
+    .sign_with_keys(&stranger)
+    .ok()
+}
+static TWINS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static LIVE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// A lapsed ledger's three members dispute it, confiscate, draw the lottery and one claims, all
+/// over the relay: what each has seen of the others, who won, and who each then takes for the
+/// ledger's operator.
+/// `twin`: 0 on a plain relay, 1 on one that holds a copy in the place of about half the updates,
+/// 2 of every update.
+async fn live_dispute(parity: u8, twin: u8) {
+    use super::named_dispute_tests::Spread;
+    let _one = LIVE.lock().await; // TWINS is counted per world
+    let s = Spread::of_parity(parity, &[], |relay| {
+        if twin > 0 {
+            super::test_net::swap(relay, move |e| twin_event(e, twin == 2));
+        }
+    })
+    .await;
+    // from here on, what the members publish as they go
+    let before = TWINS.load(std::sync::atomic::Ordering::Relaxed);
+    for i in 0..3 {
+        s.dispute(i, s.tip).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    s.mine(6); // the arm window closes
+    let claim_pass = async || {
+        for m in &s.ms {
+            m.node.auto_reveal_on_confiscation().await;
+            m.node.auto_lottery_claim_or_yield().await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    };
+    for _ in 0..60 {
+        if s.net.chain.spender(s.vault).is_some() {
+            break;
+        }
+        s.ms[0].node.initiate_confiscations().await;
+        s.ms[0].node.collect_confiscation_signatures().await;
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    let tx = s.net.chain.spender(s.vault).expect("confiscated");
+    s.mine(1);
+    let h = s.net.chain.tip();
+    for m in &s.ms {
+        let ups = m.node.fetch_settled_updates(&s.id).await;
+        let manifests = m.node.arm_manifests(&s.id, 1, &ups, None).await.unwrap();
+        let named = m.node.named_disputes(&ups, &manifests, Some(h)).await;
+        assert!(
+            named.iter().any(|n| n.manifest.len() == 3),
+            "every member's arm is in a draw each member reads"
+        );
+        assert!(s.excused(m, &tx, h).await, "each member excuses the confiscation");
+    }
+    let output = bitcoin::OutPoint::new(tx.compute_txid(), 0);
+    let mut claim = None;
+    for _ in 0..40 {
+        s.mine(1);
+        claim_pass().await;
+        claim = s.net.chain.spender(output);
+        if claim.is_some() {
+            break;
+        }
+    }
+    let claim = claim.expect("somebody won").compute_txid();
+    let path = format!("lottery_claim_{claim}.hex");
+    let w = s.ms.iter().position(|m| m.node.data_dir.join(&path).exists()).expect("the winner");
+    let winner = s.ms[w].pk();
+    s.mine(1);
+    // every member comes to hold the winner's DisputeAcquire: the winner is its ledger's operator
+    let follows = |m: &TestNode| {
+        deposits_core::acceptance::same_party(&m.ledger(&s.id).state.operator_key, &winner)
+    };
+    for _ in 0..40 {
+        for m in &s.ms {
+            m.node.auto_lottery_claim_or_yield().await;
+            m.node.auto_post_win_cleanup().await;
+            if !follows(m) {
+                let _ = m.node.reimport_joined_ledger(&s.id).await;
+            }
+        }
+        if s.ms.iter().all(follows) {
+            break;
+        }
+        s.mine(1);
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    }
+    for (i, m) in s.ms.iter().enumerate() {
+        assert!(follows(m), "member {i} holds the winner's ({w}) DisputeAcquire");
+    }
+    let swapped = TWINS.load(std::sync::atomic::Ordering::Relaxed) - before;
+    println!("live dispute (parity {parity:02x}, twin {twin}): winner {w}; copies in place of the dispute's own updates: {swapped}");
+    if twin == 2 {
+        assert!(swapped >= 6, "the relay held a copy in the place of each entry and each arm");
+    }
+}
+
+/// The plain relay, for what the others are held to.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_live_dispute_runs_to_its_winner() {
+    live_dispute(2, 0).await;
+}
+
+/// A relay that holds a parity copy in the place of about half the updates (review 2026-12-23; the
+/// cl-deposits twin bus, where the live ingest dropped a member's arm and the operator's update):
+/// the dispute runs as on the plain relay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_live_dispute_on_a_relay_of_copies_runs_as_on_the_plain_one() {
+    live_dispute(2, 1).await;
+}
+
+/// And one that holds a copy in the place of every update: no member's entry, arm or acquire reaches
+/// another as it was signed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_live_dispute_on_a_relay_of_nothing_but_copies_runs_as_on_the_plain_one() {
+    live_dispute(2, 2).await;
+}
+
+/// The same where every member's key has an odd y.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_live_dispute_of_odd_keys_runs_to_its_winner() {
+    live_dispute(3, 0).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_live_dispute_of_odd_keys_on_a_relay_of_copies_runs_as_on_the_plain_one() {
+    live_dispute(3, 1).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_live_dispute_of_odd_keys_on_a_relay_of_nothing_but_copies_runs_as_on_the_plain_one() {
+    live_dispute(3, 2).await;
+}
