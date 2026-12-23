@@ -219,7 +219,7 @@ impl crate::node::Node {
             .filter(|(k, _)| k.len() == 64)
             .find(|(_, arc)| {
                 let l = arc.read().unwrap();
-                l.state.operator_key == self.node_id
+                l.state.operator_key.x_only_public_key().0 == self.node_id.x_only_public_key().0
                     && l.state.quorum_state == deposits_core::QuorumState::Active
             })
             .map(|(k, _)| k.clone())

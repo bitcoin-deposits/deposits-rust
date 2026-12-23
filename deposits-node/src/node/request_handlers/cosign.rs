@@ -1521,6 +1521,7 @@ impl Node {
         };
 
         self.publish_cosigned_challenge(&cosign_data).await;
+        self.publish_cosigned_answer(&cosign_data).await;
 
         tracing::debug!(
             "Co-signed update seq={} for ledger {}... (member_ledger_hash: {}...)",

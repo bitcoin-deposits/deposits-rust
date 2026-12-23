@@ -56,6 +56,11 @@ impl Node {
                 Some("we hold no fork of this dispute".to_string()),
             );
         }
+        // DEP-06 §Spend challenge, decision 48 (c′): on a lapsed challenge, only from our own
+        // challenge's H + w + 2t + 1, and having read no answer.
+        if let Some(why) = self.lapse_sign_wait(&request.ledger_id).await {
+            return (false, None, Some(format!("not yet: {why}")));
+        }
         // DEP-05 §"After a late rotation", whatever the proposer says.
         if self.our_dispute_is_expiry(&request.ledger_id) {
             if let Some(why) = self.expiry_wait(&request.ledger_id).await {

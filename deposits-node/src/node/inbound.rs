@@ -1547,6 +1547,11 @@ impl Node {
         let Some(w) = self.verify_fraud_broadcast_as_it_is(broadcast, grounds_at).await? else {
             return Ok(());
         };
+        if super::accusations::lapsed_challenge(&broadcast.proof)
+            .is_some_and(|(spent, txid, _)| super::lapse_excuse::excused_here(spent, &txid))
+        {
+            return Ok(());
+        }
         // That its challenge went unanswered is its challenger's word, at a date of its choosing.
         match self.may_still_answer(&broadcast.proof, w).await {
             None => Ok(()),
@@ -1758,6 +1763,32 @@ impl Node {
                             )
                             .await;
                         confiscation_answer = verdict == Some(true);
+                        // DEP-06 §Spend challenge, decision 48 (c′): no confiscation now, for its
+                        // dispute's lapsed ground was answered since; but the accused may be
+                        // excused on it, and then the ground stands for it as it did then.
+                        if verdict == Some(false) {
+                            let accused = (broadcast.proof.accused.parse::<bitcoin::secp256k1::PublicKey>())
+                                .map(|k| k.x_only_public_key().0);
+                            if let Ok(accused) = accused {
+                                let updates = self.judge_updates(spent_ledger_id).await;
+                                let excused = self
+                                    .lapse_excuses(&updates, *height, &accused, &broadcast.proof.ledger_id)
+                                    .await;
+                                if !excused.is_empty() {
+                                    let again = super::lapse_excuse::with_excused(
+                                        excused,
+                                        self.confiscation_verdict(
+                                            spent_ledger_id,
+                                            &tx,
+                                            Some(*height),
+                                            super::confiscation_rebuild::Asker::Proof,
+                                        ),
+                                    )
+                                    .await;
+                                    confiscation_answer = again == Some(true);
+                                }
+                            }
+                        }
                         // it may be the answer: no lapse is judged until we can say
                         answers_readable &= verdict.is_some();
                     }
@@ -2082,8 +2113,13 @@ impl Node {
                 chain: &*self.wallet,
                 read: spend_read.as_ref(),
             };
+            // decision 48 (c′): judged for an accused excused on this spend, its late answers count not
+            let excused = (spend_read.as_ref())
+                .is_some_and(|(t, _, _)| super::lapse_excuse::excused_here(spent_ledger_id, t));
+            let answers_readable = answers_readable || excused;
             let answered = |txid: &[u8; 32], anchor: &[u8; 32], tier: usize| {
-                confiscation_answer
+                !excused
+                    && (confiscation_answer
                     || deposits_core::vault_spend::rotation_answer(
                         &answer_pool,
                         &history,
@@ -2092,7 +2128,7 @@ impl Node {
                         txid,
                         tier,
                     )
-                    .is_some()
+                    .is_some())
             };
             deposits_core::vault_spend::verify_unauthorized_vault_spend_read(
                 &broadcast.proof,

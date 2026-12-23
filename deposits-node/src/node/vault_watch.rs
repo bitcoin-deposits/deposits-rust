@@ -1383,7 +1383,23 @@ impl crate::Node {
                     .await
                     .is_ok()
                 {
-                    self.handler.answered_challenges.lock().unwrap().insert(key);
+                    // decision 48 (c′): an answer to a challenge of a spend we signed is recorded
+                    // on our own ledger too, dated
+                    let me = self.node_id.x_only_public_key().0;
+                    let signed = answer.operator_id.x_only_public_key().0 == me
+                        || (answer.cosignatures.iter())
+                            .any(|c| c.cosigner_pubkey.x_only_public_key().0 == me);
+                    let (t, a): (Option<[u8; 32]>, Option<[u8; 32]>) =
+                        (txid.clone().try_into().ok(), anchor.clone().try_into().ok());
+                    let recorded = match (signed, t, a) {
+                        (true, Some(t), Some(a)) => {
+                            self.record_answer(&id, t, a, std::slice::from_ref(answer)).await
+                        }
+                        _ => true,
+                    };
+                    if recorded {
+                        self.handler.answered_challenges.lock().unwrap().insert(key);
+                    }
                 }
             }
         }

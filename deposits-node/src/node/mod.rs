@@ -1005,6 +1005,7 @@ pub mod vault_watch;
 pub mod write_ahead;
 #[cfg(test)]
 mod hidden_challenge_tests;
+pub(crate) mod lapse_excuse;
 mod lasting_events;
 mod manifests;
 mod relays_gone;

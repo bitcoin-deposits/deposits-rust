@@ -30,9 +30,11 @@ pub(crate) fn ladder_rung_due(n: usize, h_c: u32, height: u32) -> usize {
     (((height - h_c) / 6) as usize).min(n - 1)
 }
 
-/// The height a voter's "not yet: the arm window closes at C, …" refusal names ([`crate::Node::arm_window_open`]).
+/// The height a voter's "not yet: the arm window closes at C, …" refusal names ([`crate::Node::arm_window_open`]),
+/// or its "… is signed from C" (decision 48: on a lapsed challenge, from its H + w + 2t + 1).
 pub(crate) fn window_closes_named(error: &str) -> Option<u32> {
-    let rest = error.split("the arm window closes at ").nth(1)?;
+    let rest = (error.split("the arm window closes at ").nth(1))
+        .or_else(|| error.split(super::lapse_excuse::SIGNED_FROM).nth(1))?;
     rest.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()
 }
 

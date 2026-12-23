@@ -1287,7 +1287,11 @@ impl crate::node::Node {
         }
         match judged {
             Judged::Yes => {
-                matched.lock().unwrap().insert(txid);
+                // a rebuild for an accused excused on a lapsed ground (decision 48) is its own, and
+                // nobody else's
+                if !super::lapse_excuse::excusing() {
+                    matched.lock().unwrap().insert(txid);
+                }
                 Some(true)
             }
             // the manifest it rebuilds from may be among those we could not read

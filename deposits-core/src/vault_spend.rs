@@ -343,7 +343,7 @@ pub fn vault_script(u: &SignedLedgerUpdate) -> Result<Vec<u8>, deposits_protocol
         .ok_or_else(|| "the QuorumBegin declares no vault".into())
 }
 
-fn parse_prevouts(strings: &[String]) -> Result<Vec<TxOut>, String> {
+pub fn parse_prevouts(strings: &[String]) -> Result<Vec<TxOut>, String> {
     strings
         .iter()
         .map(|s| {
@@ -699,4 +699,123 @@ pub fn verify_unauthorized_vault_spend_read(
         ));
     }
     Ok(())
+}
+
+/// DEP-02: how far from its tip a cosigner accepts an update's `block_height`, either way (`t`).
+/// An update can be dated up to `t` blocks earlier than it was made.
+pub const DATE_TOLERANCE: u32 = 6;
+
+/// DEP-06 §Spend challenge, decision 48 (c′): whether a signer of a confiscation that rests on a
+/// lapsed challenge is excused, though the spend was answered after all. Its own ledger holds a
+/// cosigned `QuorumChallenge` of the spend dated `h`; the signers' window is `w`; the confiscation
+/// confirmed at `confirmed`; `answer_dates` are the dates of the answer records of the spend
+/// ([`answer_record_date`]). Excused iff the confiscation confirmed at or after `h + w + 2t + 1`
+/// and no answer record is dated at or before `h + w + t`. Vector `answer_excuse.json`.
+pub fn lapse_excused(h: u32, w: u32, confirmed: u32, answer_dates: &[u32]) -> Result<(), String> {
+    let t = DATE_TOLERANCE;
+    let deadline = h.saturating_add(w).saturating_add(t);
+    let first = h.saturating_add(w).saturating_add(2 * t + 1);
+    if confirmed < first {
+        return Err(format!(
+            "the confiscation confirmed at {confirmed}, before {first} (its challenge at {h}, window {w})"
+        ));
+    }
+    match answer_dates.iter().filter(|d| **d <= deadline).min() {
+        Some(d) => Err(format!("an answer was recorded at {d}, by {deadline}")),
+        None => Ok(()),
+    }
+}
+
+/// DEP-06 §Spend challenge, decision 48 (c′) point 4: whether a judge whose own challenge of a spend
+/// is dated `h` may sign, at `tip`, a confiscation that rests on that challenge's lapse (having read
+/// no answer): not before `h + w + 2t + 1`. Vector `answer_excuse.json`.
+pub fn may_sign_on_lapse(h: u32, w: u32, tip: u32) -> bool {
+    tip >= h.saturating_add(w).saturating_add(2 * DATE_TOLERANCE + 1)
+}
+
+/// DEP-06 §Spend challenge, decision 48 (c′): the date of `record`, an answer record of the spend
+/// `txid` (anchored at `anchor`) of `spent_ledger_id`'s vault, if it counts: a
+/// `QuorumChallengeAnswer` of that spend, by a party the spend names as a signer (`spend_signers`,
+/// x-only: a copy under the key's other parity is the same party), authentic, the next update of
+/// `answerer_chain` (its ledger from the `LedgerOpen`, in order) and cosigned there at its
+/// threshold, whose answer `answers` says answers the spend. Its date is its `block_height`, which
+/// its cosigners accepted within [`DATE_TOLERANCE`] of their tips. Anything else (undecodable, past
+/// the bounds, another spend, a stranger's, under-cosigned) is `Err`: skipped, never a throw.
+/// Vector `answer_excuse.json`.
+pub fn answer_record_date(
+    record: &SignedLedgerUpdate,
+    answerer_chain: &[SignedLedgerUpdate],
+    spent_ledger_id: &[u8; 32],
+    txid: &[u8; 32],
+    anchor: &[u8; 32],
+    spend_signers: &[XOnlyPublicKey],
+    answers: impl Fn(&[SignedLedgerUpdate]) -> bool,
+) -> Result<u32, String> {
+    let op = LedgerOperation::tlv_decode(&record.message).map_err(|e| format!("undecodable: {e}"))?;
+    let LedgerOperation::QuorumChallengeAnswer {
+        challenged_ledger_id,
+        challenged_txid,
+        challenged_anchor,
+        challenge_answer,
+    } = &op
+    else {
+        return Err("not a QuorumChallengeAnswer".into());
+    };
+    if (challenged_ledger_id, challenged_txid, challenged_anchor) != (spent_ledger_id, txid, anchor) {
+        return Err("an answer record of another spend".into());
+    }
+    if let Some(why) = deposits_protocol::messages::challenge_answer_refusal(challenge_answer) {
+        return Err(why);
+    }
+    let by = record.operator_id.x_only_public_key().0;
+    if !spend_signers.contains(&by) {
+        return Err("by a party that did not sign the spend".into());
+    }
+    own_cosigned_update(record, answerer_chain)?;
+    let updates: Vec<SignedLedgerUpdate> = (challenge_answer.iter())
+        .filter_map(|b| SignedLedgerUpdate::tlv_decode(b).ok())
+        .collect();
+    if !answers(&updates) {
+        return Err("its answer answers nothing".into());
+    }
+    Ok(record.block_height)
+}
+
+/// That `u` is its operator's own update, authentic, the next of `chain` (its ledger from the
+/// `LedgerOpen`, in order), and cosigned there at its threshold (`acceptance::cosigned`): what its
+/// `block_height` then says, its cosigners accepted within [`DATE_TOLERANCE`] of their tips.
+/// The operation, decoded.
+pub fn own_cosigned_update(u: &SignedLedgerUpdate, chain: &[SignedLedgerUpdate]) -> Result<LedgerOperation, String> {
+    let op = LedgerOperation::tlv_decode(&u.message).map_err(|e| format!("undecodable: {e}"))?;
+    let record = u;
+    let by = record.operator_id.x_only_public_key().0;
+    record.verify_authentic()?;
+    let answerer_chain = chain;
+    let genesis = answerer_chain.first().ok_or("no chain of the answerer's")?;
+    let mut state = deposits_protocol::fraud::genesis_state(genesis)?;
+    for (i, u) in answerer_chain.iter().enumerate() {
+        if i > 0 {
+            let prev = &answerer_chain[i - 1];
+            if u.sequence_number != prev.sequence_number + 1 || u.previous_hash != prev.chain_hash() {
+                return Err(format!("the answerer's chain breaks at {}", u.sequence_number));
+            }
+        }
+        state
+            .apply_update_in_place(u)
+            .map_err(|e| format!("the answerer's chain does not replay: {e}"))?;
+    }
+    let last = answerer_chain.last().expect("non-empty");
+    if record.sequence_number != last.sequence_number + 1 || record.previous_hash != last.chain_hash() {
+        return Err("not the next update of the answerer's chain".into());
+    }
+    // DEP-02 §Block height and hash: heights along a chain do not decrease; a record dated below its
+    // predecessor is dated by nobody (the bound on what a colluding quorum can backdate, decision 48)
+    if record.block_height < last.block_height {
+        return Err(format!("dated {} below its predecessor's {}", record.block_height, last.block_height));
+    }
+    if state.operator_key.x_only_public_key().0 != by {
+        return Err("not the answerer's own ledger".into());
+    }
+    crate::acceptance::cosigned(&state, &op, record)?;
+    Ok(op)
 }
