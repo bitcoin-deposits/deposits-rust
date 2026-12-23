@@ -982,8 +982,18 @@ impl TestNode {
         l.clone()
     }
 
-    /// Start answering: what `Node::run` does with messages, without its periodic work.
+    /// Start answering: what `Node::run` does with messages, without its periodic work; and its
+    /// read of our own ledgers back from the relays, in the background as there.
     pub async fn start(&mut self) {
+        self.start_unread().await;
+        let node = self.node.clone();
+        self.pumps.push(tokio::spawn(async move {
+            node.catch_up_owned_ledgers_at_startup().await;
+        }));
+    }
+
+    /// [`Self::start`] without the read of our own ledgers: the time before it has finished.
+    pub async fn start_unread(&mut self) {
         self.node.start().await.unwrap();
         let mut rx = self.node.actor_outbox_rx.lock().unwrap().take().unwrap();
         let node = self.node.clone();
