@@ -787,3 +787,74 @@ async fn a_member_seated_in_its_other_form_disputes_a_fault_noted_before_a_resta
         }
     }
 }
+
+/// A cooperative refund (`recovery refund`: a ledger whose reserves were never funded, the armed
+/// disputants pool their pledged coins into the lottery's script) spends each participant's
+/// pledged coin, and what an input's signature commits to is that coin's own script, as the chain
+/// has it. A member the ledger seats in the form its key does not have pledged a coin of its
+/// wallet: a P2WPKH of the key it has, which no reader can derive from the key the ledger names
+/// it by. The refund as its builder makes it (`refund_inputs`, `refund_sighashes`) is put to the
+/// member, and what the member answers spends the coin.
+async fn refunds(odd: bool, flipped: bool) {
+    use super::request_handlers::cooperative_refund::{refund_inputs, refund_sighashes, refund_transaction};
+    use deposits_core::tapscript_reserves::LotteryScriptBuilder;
+    let (s, judge) = armed(odd, flipped).await;
+    let me = s.ms[0].pk();
+    // the reserves were never funded: nothing is, or was, at the vault's address
+    s.net.chain.forget(s.vault.txid);
+    let mut updates = judge.node.fetch_settled_updates(&s.id).await;
+    updates.sort_by_key(|u| (u.sequence_number, u.operator_id));
+    let set = judge.node.lottery_armer_set(&s.id).await.expect("the lottery's participants");
+    let seated: Vec<PublicKey> = set.participants.iter().map(|a| a.key).filter(|k| x(k) == x(&me)).collect();
+    assert_eq!(seated, [s.seat], "it takes part once, as the ledger names it");
+    let inputs = refund_inputs(&*s.net.chain, &set).expect("every participant pledged");
+    let (voters, threshold) = judge.node.lottery_voters(&updates).await.expect("the recovery voters");
+    let lottery = LotteryScriptBuilder::new(set.lottery_participants(), voters, threshold, bitcoin::Network::Regtest)
+        .build()
+        .unwrap();
+    let tx = refund_transaction(&inputs, lottery.address.script_pubkey()).unwrap();
+    let digests = refund_sighashes(&tx, &inputs).unwrap();
+    let i = inputs.iter().position(|n| x(&n.owner) == x(&me)).expect("its coin is an input");
+    let coin = s.net.chain.output(inputs[i].outpoint);
+    assert_eq!(coin.script_pubkey, s.ms[0].script(), "its pledge is a coin of its wallet: of the key it has");
+    let request = crate::nostr::LedgerRequest {
+        action: "cooperative_refund_sign".into(),
+        ledger_id: s.id.clone(),
+        params: serde_json::json!({
+            "unsigned_tx": hex::encode(bitcoin::consensus::encode::serialize(&tx)),
+            "input_index": i,
+            "sighash": hex::encode(digests[i]),
+        }),
+        event_id: "0".repeat(64),
+        sender: s.ms[1].pk().x_only_public_key().0.to_string(),
+        timestamp: 0,
+        gift_wrap_sender: None,
+        subkey_account: None,
+        subkey_attestation: None,
+        addressee: None,
+    };
+    let (ok, result, error) = s.ms[0].node.process_cooperative_refund_sign_request(&request).await;
+    assert!(ok, "the member signs the refund of its own coin: {error:?}");
+    let r: serde_json::Value = serde_json::from_str(&result.unwrap()).unwrap();
+    let mut sig = hex::decode(r["signature_der"].as_str().unwrap()).unwrap();
+    sig.push(bitcoin::sighash::EcdsaSighashType::All as u8);
+    let mut w = bitcoin::Witness::new();
+    w.push(&sig);
+    w.push(hex::decode(r["pubkey"].as_str().unwrap()).unwrap());
+    assert!(spends_p2wpkh(&tx, i, &coin, &w), "and what it answers spends the coin");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_signs_the_cooperative_refund_of_its_pledge() {
+    refunds(false, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_02_member_seated_as_03_signs_the_cooperative_refund_of_its_pledge() {
+    refunds(false, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_03_member_seated_as_02_signs_the_cooperative_refund_of_its_pledge() {
+    refunds(true, true).await;
+}

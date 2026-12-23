@@ -32,6 +32,44 @@ pub fn key_form_in(own: &PublicKey, ledger: &deposits_core::ledger::Ledger) -> P
     key_form_on(own, &seated_keys(&ledger.state), &ledger.history)
 }
 
+/// Which form of `own` the P2WPKH script `spk` pays, if either. A P2WPKH output commits to all 33
+/// bytes of a key, so a coin of ours is of one form: the key we have (a coin of our wallet), or
+/// the other where a ledger that names us so pays us (the change of a respectful confiscation
+/// goes to hash160 of the operator's 33 bytes as written, DEP-03 §Confiscation).
+pub fn p2wpkh_form(own: &PublicKey, spk: &bitcoin::Script) -> Option<PublicKey> {
+    let mut other = own.serialize();
+    other[0] ^= 1;
+    [Some(*own), PublicKey::from_slice(&other).ok()]
+        .into_iter()
+        .flatten()
+        .find(|k| spk == bitcoin::ScriptBuf::new_p2wpkh(&bitcoin::CompressedPublicKey(*k).wpubkey_hash()).as_script())
+}
+
+/// An ECDSA signature over the BIP-143 `digest` that verifies under `key`, a form of `own`, by
+/// the signer that holds `own`'s secret d. The other form's secret is n − d, which no signer of
+/// ours holds: a signature (r, s) by d over −z is one by −d over z, since s = k⁻¹(−z + r d) and
+/// s⁻¹(z G + r (−d) G) = −k G, whose x is r. So the digest is negated and d signs it.
+pub fn sign_p2wpkh_digest<S: deposits_signer_api::Signer + ?Sized>(
+    signer: &S,
+    own: &PublicKey,
+    key: &PublicKey,
+    mut digest: [u8; 32],
+) -> Result<bitcoin::secp256k1::ecdsa::Signature, String> {
+    use deposits_signer_api::{SigPurpose, SignContext};
+    if !same_party(own, key) {
+        return Err("not a form of our key".to_string());
+    }
+    if key != own {
+        digest = bitcoin::secp256k1::SecretKey::from_slice(&digest)
+            .map_err(|e| format!("sighash: {e}"))?
+            .negate()
+            .secret_bytes();
+    }
+    signer
+        .ecdsa_sign_sighash(&SignContext::no_ledger(SigPurpose::OnchainSighash), &digest)
+        .map_err(|e| format!("sighash sign: {e}"))
+}
+
 /// The base ledger's id of a key of the ledger table (`<ledger_id>` or a fork tracking key
 /// `<ledger_id>_<seq>_<pk16>`).
 pub(crate) fn base_id(key: &str) -> &str {
@@ -67,20 +105,9 @@ impl super::Node {
         }
     }
 
-    /// [`crate::handler::DepositsHandler::key_on`].
-    /// Which form of our key the P2WPKH script `spk` pays, if either. A ledger that names us in
-    /// the form our key does not have pays us there: the change of a respectful confiscation goes
-    /// to hash160 of the operator's 33 bytes as written (DEP-03 §Confiscation).
+    /// [`p2wpkh_form`] of our key.
     pub(crate) fn own_p2wpkh_form(&self, spk: &bitcoin::Script) -> Option<PublicKey> {
-        let mut other = self.node_id.serialize();
-        other[0] ^= 1;
-        [Some(self.node_id), PublicKey::from_slice(&other).ok()]
-            .into_iter()
-            .flatten()
-            .find(|k| {
-                spk == bitcoin::ScriptBuf::new_p2wpkh(&bitcoin::CompressedPublicKey(*k).wpubkey_hash())
-                    .as_script()
-            })
+        p2wpkh_form(&self.node_id, spk)
     }
 
     /// The witness that spends input `index` of `tx`, a P2WPKH output of our key in either form
@@ -92,28 +119,13 @@ impl super::Node {
         prevout: &bitcoin::TxOut,
     ) -> Result<bitcoin::Witness, String> {
         use bitcoin::sighash::{EcdsaSighashType, SighashCache};
-        use deposits_signer_api::{SigPurpose, SignContext};
         let Some(key) = self.own_p2wpkh_form(&prevout.script_pubkey) else {
             return Err("not a P2WPKH output of our key".to_string());
         };
         let h = SighashCache::new(tx)
             .p2wpkh_signature_hash(index, &prevout.script_pubkey, prevout.value, EcdsaSighashType::All)
             .map_err(|e| format!("sighash: {e}"))?;
-        let mut h: [u8; 32] = *h.as_ref();
-        if key != self.node_id {
-            // The other form's secret is ours negated, and the signer holds ours. A signature
-            // (r, s) by d over -z is one by -d over z: s = k^-1(-z + r d), so
-            // s^-1 (z G + r (-d) G) = -k G, whose x is r.
-            h = bitcoin::secp256k1::SecretKey::from_slice(&h)
-                .map_err(|e| format!("sighash: {e}"))?
-                .negate()
-                .secret_bytes();
-        }
-        let sig = self
-            .handler
-            .signer
-            .ecdsa_sign_sighash(&SignContext::no_ledger(SigPurpose::OnchainSighash), &h)
-            .map_err(|e| format!("sighash sign: {e}"))?;
+        let sig = sign_p2wpkh_digest(&*self.handler.signer, &self.node_id, &key, *h.as_ref())?;
         let mut der = sig.serialize_der().to_vec();
         der.push(EcdsaSighashType::All as u8);
         let mut w = bitcoin::Witness::new();
@@ -122,6 +134,7 @@ impl super::Node {
         Ok(w)
     }
 
+    /// [`crate::handler::DepositsHandler::key_on`].
     pub(crate) fn key_on(&self, ledger_id: &str) -> PublicKey {
         self.handler.key_on(ledger_id)
     }

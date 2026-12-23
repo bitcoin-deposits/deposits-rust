@@ -331,14 +331,21 @@ impl Node {
             );
         }
 
-        // 7. Re-derive the BIP143 P2WPKH sighash for OUR input and
-        //    compare to the caller's claim.
-        let our_compressed = match bitcoin::CompressedPublicKey::from_slice(&our_pk.serialize()) {
-            Ok(c) => c,
-            Err(e) => return (false, None, Some(format!("compressed pubkey: {}", e))),
-        };
+        // 7. Re-derive the BIP143 P2WPKH sighash for OUR input, over the script our pledged coin
+        //    has on the chain, and compare to the caller's claim. The coin is a P2WPKH of our key
+        //    in the form our wallet has, whichever form the ledger seats us in.
         let our_script =
-            bitcoin::Address::p2wpkh(&our_compressed, self.wallet.network()).script_pubkey();
+            match pledged_script(self.wallet.chain_backend().as_ref(), &our_input.previous_output) {
+                Ok(s) => s,
+                Err(e) => return (false, None, Some(e)),
+            };
+        let Some(coin_key) = self.own_p2wpkh_form(&our_script) else {
+            return (
+                false,
+                None,
+                Some(format!("input {} is not a P2WPKH output of our key: we cannot sign for it", input_index)),
+            );
+        };
         let mut cache = SighashCache::new(&proposed_tx);
         let sighash = match cache.p2wpkh_signature_hash(
             input_index,
@@ -358,23 +365,23 @@ impl Node {
             );
         }
 
-        // 8. Sign — ECDSA over P2WPKH sighash via the Signer trait.
-        let sig = match self.handler.signer.ecdsa_sign_sighash(
-            &SignContext::no_ledger(SigPurpose::OnchainSighash),
-            &sighash_bytes,
+        // 8. Sign — ECDSA over the P2WPKH sighash, valid under the key the coin commits to.
+        let sig = match crate::node::self_key::sign_p2wpkh_digest(
+            &*self.handler.signer,
+            &self.node_id,
+            &coin_key,
+            sighash_bytes,
         ) {
             Ok(s) => s,
             Err(e) => return (false, None, Some(format!("ecdsa_sign_sighash: {}", e))),
         };
         let sig_der = sig.serialize_der();
-        // Prevout script + amount go alongside for caller convenience
-        // (witness assembly only needs the DER sig + pubkey, but
-        // surfacing them aids debugging).
+        // `pubkey` is what the witness carries: the 33 bytes the coin commits to.
         let result = serde_json::json!({
             "signer": hex::encode(self.node_id.serialize()),
             "input_index": input_index,
             "signature_der": hex::encode(sig_der.as_ref()),
-            "pubkey": hex::encode(self.node_id.serialize()),
+            "pubkey": hex::encode(coin_key.serialize()),
         });
 
         tracing::info!(
@@ -384,6 +391,100 @@ impl Node {
         );
         (true, Some(result.to_string()), None)
     }
+}
+
+/// The script a refund's input is signed for: the pledged coin's own, as the chain has it. It is
+/// no function of the key the ledger names its pledger by: the declaration names an outpoint the
+/// pledger controls (DEP-03 §"Replacement collateral declaration"), a coin of its wallet, and a
+/// P2WPKH commits to all 33 bytes of the key its wallet has, whichever form the ledger seats.
+pub fn pledged_script(
+    chain: &dyn crate::chain_backend::ChainBackend,
+    outpoint: &bitcoin::OutPoint,
+) -> Result<bitcoin::ScriptBuf, String> {
+    let tx = chain
+        .get_tx(&outpoint.txid)
+        .map_err(|e| format!("not yet: the chain was not read for the pledge {outpoint}: {e}"))?
+        .ok_or_else(|| format!("the pledge {outpoint} is not on our chain"))?;
+    tx.output
+        .get(outpoint.vout as usize)
+        .map(|o| o.script_pubkey.clone())
+        .ok_or_else(|| format!("the pledge {outpoint} does not exist"))
+}
+
+/// One input of a cooperative refund: a participant's pledged coin.
+#[derive(Clone, Debug)]
+pub struct RefundInput {
+    pub outpoint: bitcoin::OutPoint,
+    pub amount: u64,
+    pub owner: bitcoin::secp256k1::PublicKey,
+    /// what the input's BIP-143 digest commits to
+    pub script: bitcoin::ScriptBuf,
+}
+
+/// The inputs of the cooperative refund of a lottery's participants, in the transaction's order
+/// (by txid bytes, then vout). Every participant pledged a coin, or there is no refund.
+pub fn refund_inputs(
+    chain: &dyn crate::chain_backend::ChainBackend,
+    set: &crate::node::armers::ArmerSet,
+) -> Result<Vec<RefundInput>, String> {
+    use bitcoin::hashes::Hash;
+    let mut inputs = Vec::new();
+    for a in &set.participants {
+        let Some(rc) = a.collateral.as_ref() else {
+            return Err(format!(
+                "participant {} declared no replacement collateral: nothing of its to refund from",
+                &a.key.to_string()[..16]
+            ));
+        };
+        let outpoint = bitcoin::OutPoint::new(bitcoin::Txid::from_byte_array(rc.txid), rc.vout);
+        let script = pledged_script(chain, &outpoint)?;
+        inputs.push(RefundInput { outpoint, amount: rc.amount, owner: a.key, script });
+    }
+    inputs.sort_by(|a, b| {
+        let (at, bt): ([u8; 32], [u8; 32]) = (*a.outpoint.txid.as_ref(), *b.outpoint.txid.as_ref());
+        at.cmp(&bt).then(a.outpoint.vout.cmp(&b.outpoint.vout))
+    });
+    Ok(inputs)
+}
+
+/// The unsigned cooperative refund of `inputs` to the lottery's script.
+pub fn refund_transaction(
+    inputs: &[RefundInput],
+    lottery_script: bitcoin::ScriptBuf,
+) -> Result<bitcoin::Transaction, String> {
+    let total: u64 = inputs.iter().map(|s| s.amount).sum();
+    let value = total
+        .checked_sub(expected_cooperative_refund_fee(inputs.len()))
+        .ok_or("total RC inputs less than required fee")?;
+    Ok(bitcoin::Transaction {
+        version: bitcoin::transaction::Version::TWO,
+        lock_time: bitcoin::absolute::LockTime::ZERO,
+        input: inputs
+            .iter()
+            .map(|s| bitcoin::TxIn {
+                previous_output: s.outpoint,
+                script_sig: bitcoin::ScriptBuf::new(),
+                sequence: bitcoin::Sequence::ENABLE_RBF_NO_LOCKTIME,
+                witness: bitcoin::Witness::new(),
+            })
+            .collect(),
+        output: vec![bitcoin::TxOut { value: bitcoin::Amount::from_sat(value), script_pubkey: lottery_script }],
+    })
+}
+
+/// The BIP-143 digest each input of the refund `tx` is signed over.
+pub fn refund_sighashes(tx: &bitcoin::Transaction, inputs: &[RefundInput]) -> Result<Vec<[u8; 32]>, String> {
+    let mut cache = bitcoin::sighash::SighashCache::new(tx);
+    inputs
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            cache
+                .p2wpkh_signature_hash(i, &s.script, bitcoin::Amount::from_sat(s.amount), bitcoin::sighash::EcdsaSighashType::All)
+                .map(|h| *h.as_ref())
+                .map_err(|e| format!("sighash for input {i}: {e}"))
+        })
+        .collect()
 }
 
 /// The coins a cooperative refund spends: what each participant of the lottery pledged, as

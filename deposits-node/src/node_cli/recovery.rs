@@ -6688,11 +6688,10 @@ pub async fn recovery_refund(args: &[String]) -> Result<(), Box<dyn std::error::
 
     // The lottery's participants and what each pledged, by the DEP-03 cut: as the signers read them.
     let set = crate::node::armers::cli_armer_set_updates(&config.electrum_url, &updates)?;
-    let rc_decls: std::collections::HashMap<PublicKey, ReplacementCollateral> = set
-        .participants
-        .iter()
-        .filter_map(|a| Some((a.key, a.collateral.clone()?)))
-        .collect();
+    let input_specs = crate::node::request_handlers::cooperative_refund::refund_inputs(
+        &*crate::chain_backend::from_env(&config.electrum_url),
+        &set,
+    )?;
     let participants: Vec<(PublicKey, LotteryParticipant)> = set
         .participants
         .into_iter()
@@ -6706,55 +6705,7 @@ pub async fn recovery_refund(args: &[String]) -> Result<(), Box<dyn std::error::
         .into());
     }
     println!("  {} lottery participants", participants.len());
-    println!("  {} replacement-collateral declarations", rc_decls.len());
-
-    // All participants MUST have declared RCs — otherwise we have no
-    // input to spend for them.
-    let mut missing_rc: Vec<PublicKey> = Vec::new();
-    for (pk, _) in &participants {
-        if !rc_decls.contains_key(pk) {
-            missing_rc.push(*pk);
-        }
-    }
-    if !missing_rc.is_empty() {
-        return Err(format!(
-            "{} participant(s) lack replacement_collateral declarations — \
-             cannot fund cooperative refund without their pledged UTXO",
-            missing_rc.len()
-        )
-        .into());
-    }
-
-    // Build deterministic input set: each disputant's RC outpoint,
-    // sorted by (txid_bytes, vout). Track each input's owner pubkey
-    // and amount for sighashing.
-    #[derive(Clone)]
-    struct InputSpec {
-        outpoint: OutPoint,
-        amount: u64,
-        owner: PublicKey,
-        script: ScriptBuf,
-    }
-    let mut input_specs: Vec<InputSpec> = Vec::new();
-    for (pk, _) in &participants {
-        let rc = rc_decls[pk];
-        let txid = bitcoin::Txid::from_raw_hash(bitcoin::hashes::Hash::from_byte_array(rc.txid));
-        let outpoint = OutPoint::new(txid, rc.vout);
-        let compressed = bitcoin::CompressedPublicKey::from_slice(&pk.serialize())
-            .map_err(|e| format!("compressed pubkey for {}: {}", &pk.to_string()[..16], e))?;
-        let script = bitcoin::Address::p2wpkh(&compressed, config.network).script_pubkey();
-        input_specs.push(InputSpec {
-            outpoint,
-            amount: rc.amount,
-            owner: *pk,
-            script,
-        });
-    }
-    input_specs.sort_by(|a, b| {
-        let at: [u8; 32] = *a.outpoint.txid.as_ref();
-        let bt: [u8; 32] = *b.outpoint.txid.as_ref();
-        at.cmp(&bt).then(a.outpoint.vout.cmp(&b.outpoint.vout))
-    });
+    println!("  {} replacement-collateral declarations", input_specs.len());
 
     // DEP-06: the recovery voters of the vault's governing QuorumBegin (≤ the fork point).
     let (recovery_voters, recovery_threshold) =
@@ -6861,18 +6812,16 @@ pub async fn recovery_refund(args: &[String]) -> Result<(), Box<dyn std::error::
 
     for (i, spec) in input_specs.iter().enumerate() {
         if deposits_core::acceptance::same_party(&spec.owner, &our_pubkey) {
-            // Sign locally.
-            let sig = signer
-                .ecdsa_sign_sighash(
-                    &SignContext::no_ledger(SigPurpose::OnchainSighash),
-                    &sighashes[i],
-                )
+            // Sign locally, under the form of our key our pledged coin commits to.
+            let coin_key = crate::node::self_key::p2wpkh_form(&our_pubkey, &spec.script)
+                .ok_or_else(|| format!("input {} is not a P2WPKH output of our key", i))?;
+            let sig = crate::node::self_key::sign_p2wpkh_digest(&*signer, &our_pubkey, &coin_key, sighashes[i])
                 .map_err(|e| format!("local sign for input {}: {}", i, e))?;
             let mut sig_bytes = sig.serialize_der().to_vec();
             sig_bytes.push(EcdsaSighashType::All as u8);
             let mut w = Witness::new();
             w.push(&sig_bytes);
-            w.push(our_pubkey.serialize());
+            w.push(coin_key.serialize());
             witnesses[i] = Some(w);
             println!("    Input {} signed locally (us)", i);
         } else {
