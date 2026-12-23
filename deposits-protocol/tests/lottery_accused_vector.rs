@@ -83,5 +83,5 @@ fn lottery_accused_vector() {
             }
         }
     }
-    assert_eq!(n, 26, "every lottery_accused case ran");
+    assert_eq!(n, 27, "every lottery_accused case ran");
 }

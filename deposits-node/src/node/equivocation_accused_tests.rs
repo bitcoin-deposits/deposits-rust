@@ -1,4 +1,5 @@
-//! Decision 57: an Equivocation convicts its operator alone. An in-process member (not behind
+//! Decision 57, option (f): an Equivocation of a draft and its re-stage convicts its operator alone,
+//! and a member cosigns no other update at a sequence it cosigned. An in-process member (not behind
 //! deposits-signer) asked for two drafts at one sequence cosigns both, as a re-stage asks; the
 //! operator signs both. Before, every member that cosigned both was accused by its own dispute's
 //! grounds, the lottery had no voter, and the vault waited for its time tiers, the first of which the
@@ -78,47 +79,44 @@ fn proof(a: &deposits_core::types::SignedLedgerUpdate, b: &deposits_core::types:
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_member_that_cosigns_two_drafts_at_one_sequence_is_not_accused() {
+async fn a_member_cosigns_a_re_stage_and_nothing_else_at_a_sequence() {
     let net = TestNet::new(100).await;
     let (m, c) = member(&net, 3, 0).await;
     m.node.start().await.unwrap();
     let mx = m.kp.x_only_public_key().0;
     let _ = id(&c);
 
-    // 1. two unrelated drafts at one sequence
+    // a draft, then another operation at that sequence: refused (member policy, on disk)
     let (mut a, mut b) = (c.clone(), c.clone());
-    a.push(&kp(OP), open(42), 100, &[&kp(11)]);
-    b.push(&kp(OP), open(43), 100, &[&kp(12)]);
+    a.push(&kp(OP), open(42), 97, &[]);
+    b.push(&kp(OP), open(43), 100, &[]);
     let (oka, ra, wa) = m.node.process_cosign_request(&ask(&a)).await;
-    let (okb, rb, wb) = m.node.process_cosign_request(&ask(&b)).await;
-    assert!(oka && okb, "{wa:?} {wb:?}");
-    {
-        let (ua, ub) = (with_cosig(&mut a, m.kp.public_key(), &ra.unwrap()), with_cosig(&mut b, m.kp.public_key(), &rb.unwrap()));
-        let p = proof(&ua, &ub);
-        let v = deposits_core::fraud::verify_equivocation(&p, &c.updates);
-        let keys = p.accused_keys();
-        let (voters, t) = deposits_core::types::strict_voters(&[mx, kp(11).x_only_public_key().0, kp(12).x_only_public_key().0], &keys);
-        assert_eq!((ua.cosignatures.len(), ub.cosignatures.len()), (2, 2), "each version carries the threshold");
-        assert_eq!(v, Ok(()));
-        assert_eq!(keys, vec![kp(OP).x_only_public_key().0], "the operator alone");
-        assert!(!keys.contains(&mx));
-        assert_eq!((voters.len(), t), (3, 2), "every member votes");
-    }
+    let (okb, _, wb) = m.node.process_cosign_request(&ask(&b)).await;
+    assert!(oka, "{wa:?}");
+    assert!(!okb && wb.as_deref().is_some_and(|w| w.contains("member policy")), "{wb:?}");
 
-    // 2. the honest version: one operation re-dated (a re-stage), cosigned again
-    let (mut old, mut new) = (c.clone(), c.clone());
-    old.push(&kp(OP), open(44), 97, &[]);
-    new.push(&kp(OP), open(44), 100, &[]);
-    let (ok1, r1, w1) = m.node.process_cosign_request(&ask(&old)).await;
-    let (ok2, r2, w2) = m.node.process_cosign_request(&ask(&new)).await;
-    assert!(ok1 && ok2, "{w1:?} {w2:?}");
-    {
-        let (uo, un) = (with_cosig(&mut old, m.kp.public_key(), &r1.unwrap()), with_cosig(&mut new, m.kp.public_key(), &r2.unwrap()));
-        let p = proof(&uo, &un);
-        let v = deposits_core::fraud::verify_equivocation(&p, &c.updates);
-        assert_eq!(v, Ok(()));
-        assert_eq!(p.accused_keys(), vec![kp(OP).x_only_public_key().0]);
+    // the draft re-dated (a re-stage): cosigned again, and the pair convicts the operator alone
+    let mut a2 = c.clone();
+    a2.push(&kp(OP), open(42), 100, &[]);
+    let (ok2, r2, w2) = m.node.process_cosign_request(&ask(&a2)).await;
+    assert!(ok2, "{w2:?}");
+    let (ua, ua2) = (with_cosig(&mut a, m.kp.public_key(), &ra.unwrap()), with_cosig(&mut a2, m.kp.public_key(), &r2.unwrap()));
+    let p = proof(&ua, &ua2);
+    assert_eq!(deposits_core::fraud::verify_equivocation(&p, &c.updates), Ok(()));
+    assert_eq!(p.accused_keys(), vec![kp(OP).x_only_public_key().0], "the operator alone");
+
+    // two updates that say different things, cosigned by the same keys (colluders, past any
+    // member policy): every key on both is convicted
+    let (mut x, mut y) = (c.clone(), c.clone());
+    x.push(&kp(OP), open(42), 100, &[&kp(11), &kp(12)]);
+    y.push(&kp(OP), open(43), 100, &[&kp(11), &kp(12)]);
+    let p = proof(x.updates.last().unwrap(), y.updates.last().unwrap());
+    assert_eq!(deposits_core::fraud::verify_equivocation(&p, &c.updates), Ok(()));
+    let keys = p.accused_keys();
+    for k in [kp(OP), kp(11), kp(12)] {
+        assert!(keys.contains(&k.x_only_public_key().0));
     }
+    assert!(!keys.contains(&mx));
 }
 
 /// Every member disputes on the operator's equivocation of one draft re-dated (as the published

@@ -1508,6 +1508,23 @@ impl Node {
             None => return (false, None, Some("invalid operator ledger_id".to_string())),
         };
         use deposits_signer_api::SignContext;
+        // Member policy (decision 57): at a sequence we cosigned, only a re-stage of that draft.
+        // Kept on disk before our signature goes out; deposits-signer keeps the same rule.
+        let memory = match cosign_memory(&self.handler.data_dir) {
+            Ok(m) => m,
+            Err(e) => return (false, None, Some(e)),
+        };
+        if let Err(e) = memory.check_and_record_signing(
+            &deposits_signer_api::SigRole::CosignUpdate {
+                operator_ledger_id: operator_ledger_id_bytes,
+                seq: sequence_number,
+                member_ledger_hash,
+                cosign_data: cosign_data.clone(),
+            },
+            Some(&hash),
+        ) {
+            return (false, None, Some(format!("member policy: {e}")));
+        }
         let sig_bytes = match self.handler.signer.bip340_sign(
             &SignContext::cosign_update(
                 operator_ledger_id_bytes,
@@ -2096,4 +2113,25 @@ mod catchup_gate_tests {
         assert!(!catchup_try_admit(&mut gates, "L", 10, 15, 100_000));
         assert_eq!(gates["L"].last_start_ms, Some(7000));
     }
+}
+
+/// What this member cosigned at each operator ledger's highest sequence, on disk under its data dir
+/// (`cosign_memory.json`): deposits-signer's policy, so that an in-process member keeps the rule a
+/// separate signer keeps (decision 57). One per data dir, for the process.
+fn cosign_memory(data_dir: &std::path::Path) -> Result<std::sync::Arc<deposits_signer::policy::SeqPolicy>, String> {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock};
+    static MEMORIES: OnceLock<Mutex<HashMap<std::path::PathBuf, Arc<deposits_signer::policy::SeqPolicy>>>> = OnceLock::new();
+    let mut all = MEMORIES.get_or_init(Default::default).lock().unwrap();
+    if let Some(m) = all.get(data_dir) {
+        return Ok(m.clone());
+    }
+    // unreadable: nothing is cosigned until it is repaired, never a fresh memory that forgot
+    let path = data_dir.join("cosign_memory.json");
+    let m = Arc::new(
+        deposits_signer::policy::SeqPolicy::load(&path)
+            .map_err(|e| format!("member policy: cosign memory {} unreadable: {e}", path.display()))?,
+    );
+    all.insert(data_dir.to_path_buf(), m.clone());
+    Ok(m)
 }

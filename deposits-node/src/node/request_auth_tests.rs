@@ -714,9 +714,9 @@ async fn a_refund_is_refused_unless_the_reserves_are_seen_empty() {
 }
 
 /// Decision 57: an operator asks for one draft and its re-stage (the same update re-dated) and for
-/// a draft of another operation at that sequence, then signs what it got. In-process, every member
-/// cosigns all three; behind deposits-signer, each cosigns the draft and its re-stage (the same
-/// restage digest) and refuses the other operation. Either way the Equivocation the operator can
+/// a draft of another operation at that sequence, then signs what it got. In-process and behind
+/// deposits-signer alike, each member cosigns the draft and its re-stage (the same re-stage digest)
+/// and refuses the other operation (member policy, on disk). Either way the Equivocation the operator can
 /// build convicts it alone. (The adversarial review's double cosign, 2026-12-22, made a test.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_re_stage_is_cosigned_again_and_its_equivocation_convicts_the_operator_alone() {
@@ -782,7 +782,7 @@ async fn a_re_stage_is_cosigned_again_and_its_equivocation_convicts_the_operator
         let n = q.ms.len();
         let count = |which| signed.iter().filter(|(w, ok, _)| *w == which && *ok).count();
         assert_eq!((count("d1"), count("d2")), (n, n), "signers={signers}: the draft and its re-stage: {signed:?}");
-        assert_eq!(count("d3"), if signers { 0 } else { n }, "signers={signers}: another operation: {signed:?}");
+        assert_eq!(count("d3"), 0, "signers={signers}: another operation: {signed:?}");
         for other in [&d2, &d3] {
             let proof = FraudProof {
                 proof_type: FraudProofType::Equivocation,
