@@ -906,9 +906,17 @@ impl crate::node::Node {
     pub(crate) async fn fetch_evidence_updates(
         &self,
         ledger_id: &str,
-    ) -> Vec<deposits_core::SignedLedgerUpdate> {
-        let updates = self.fetch_all_ledger_updates_paginated(ledger_id).await;
-        self.custody_settled(ledger_id, updates).await
+    ) -> Result<Vec<deposits_core::SignedLedgerUpdate>, String> {
+        let read = self.fetch_ledger_updates_window(ledger_id, &[], None).await;
+        // Tag-wide and paged by time: a short walk is taken as merge9 took it, and logged (read by
+        // author in `author-scoped-reads`).
+        if !read.whole {
+            tracing::warn!(
+                "evidence updates of {}: a relay did not finish a page; read short",
+                &ledger_id[..16.min(ledger_id.len())]
+            );
+        }
+        Ok(self.custody_settled(ledger_id, read.updates).await)
     }
 
     /// What a dispute of `ledger_id` is read from: `updates`, custody settled

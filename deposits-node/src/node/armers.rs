@@ -1894,7 +1894,10 @@ impl crate::node::Node {
     /// operations over the whole time range. A whole refetch again only when a pass cannot vouch
     /// for what it holds ([`lottery_needs_whole`]), at most every [`LOTTERY_FULL_REFETCH`]; it
     /// MERGES, so a capped refetch never drops what an earlier pass held.
-    async fn lottery_updates(&self, ledger_id: &str) -> std::sync::Arc<Vec<SignedLedgerUpdate>> {
+    async fn lottery_updates(
+        &self,
+        ledger_id: &str,
+    ) -> Result<std::sync::Arc<Vec<SignedLedgerUpdate>>, String> {
         use std::sync::atomic::Ordering::Relaxed;
         let slot = lottery_updates_cache()
             .lock()
@@ -1906,6 +1909,12 @@ impl crate::node::Node {
         let now = std::time::Instant::now();
         let t = std::time::Instant::now();
         let counts = lottery_fetch_counts();
+        // A walk a relay did not finish moves no cursor.
+        let mut cut = false;
+        let mut read = |w: super::main_loop::UpdatesWindow| {
+            cut |= !w.whole;
+            (w.updates, w.newest_ts.filter(|_| w.whole))
+        };
         let mut kind = "whole ledger";
         let plan = guard
             .as_ref()
@@ -1915,18 +1924,18 @@ impl crate::node::Node {
             (Some(c), LotteryFetch::Incremental { since, sweep }) => {
                 kind = "incremental";
                 counts.incremental.fetch_add(1, Relaxed);
-                let (fetched, newest) = self
-                    .fetch_ledger_updates_window(ledger_id, &[], Some(since))
-                    .await;
+                let (fetched, newest) =
+                    read(self.fetch_ledger_updates_window(ledger_id, &[], Some(since)).await);
                 let fetched_any = !fetched.is_empty();
                 let merged = c.merge_checked(fetched, newest);
                 let mut fresh = merged.fresh;
                 if sweep {
                     kind = "incremental + sweep";
                     counts.sweep.fetch_add(1, Relaxed);
-                    let (swept, newest) = self
-                        .fetch_ledger_updates_window(ledger_id, &LOTTERY_SWEEP_OP_TYPES, None)
-                        .await;
+                    let (swept, newest) = read(
+                        self.fetch_ledger_updates_window(ledger_id, &LOTTERY_SWEEP_OP_TYPES, None)
+                            .await,
+                    );
                     fresh += c.merge(swept, newest);
                     c.mark_swept(now);
                 }
@@ -1941,7 +1950,7 @@ impl crate::node::Node {
                     kind = "whole ledger (overlap)";
                     counts.whole.fetch_add(1, Relaxed);
                     let (fetched, newest) =
-                        self.fetch_ledger_updates_window(ledger_id, &[], None).await;
+                        read(self.fetch_ledger_updates_window(ledger_id, &[], None).await);
                     c.merge(fetched, newest);
                     c.mark_full(now);
                 }
@@ -1949,14 +1958,15 @@ impl crate::node::Node {
             _ => {
                 counts.whole.fetch_add(1, Relaxed);
                 let (fetched, newest) =
-                    self.fetch_ledger_updates_window(ledger_id, &[], None).await;
+                    read(self.fetch_ledger_updates_window(ledger_id, &[], None).await);
                 if !fetched.is_empty() {
                     let mut c = LotteryUpdates::new(fetched, newest);
                     // A whole read of a long ledger ends before its oldest updates: the LedgerOpen,
                     // and the QuorumBegin it is disputed under.
-                    let (swept, newest) = self
-                        .fetch_ledger_updates_window(ledger_id, &LOTTERY_SWEEP_OP_TYPES, None)
-                        .await;
+                    let (swept, newest) = read(
+                        self.fetch_ledger_updates_window(ledger_id, &LOTTERY_SWEEP_OP_TYPES, None)
+                            .await,
+                    );
                     c.merge(swept, newest);
                     c.merge(self.fetch_missing_links(ledger_id, &c.updates).await, None);
                     *guard = Some(c);
@@ -1976,7 +1986,16 @@ impl crate::node::Node {
                 kind
             );
         }
-        updates
+        // A walk a relay did not finish moved no cursor; what it read is used as merge9 used it
+        // (the walk read by author is `author-scoped-reads`), and the short read is logged.
+        if cut {
+            tracing::warn!(
+                "lottery {}: a relay did not finish a page of its updates; read short, {} held",
+                &ledger_id[..16.min(ledger_id.len())],
+                updates.len()
+            );
+        }
+        Ok(updates)
     }
 
     /// The dispute's armer set for `ledger_id`. Once its confiscation has confirmed and is
@@ -1990,7 +2009,7 @@ impl crate::node::Node {
         }
         // DEP-03 §"The dispute": only the current dispute's arms (and the bound counts only
         // those); a stale DisputeEnter's fork takes no part. Vector rearm_round_agree.json.
-        let raw = self.lottery_updates(ledger_id).await;
+        let raw = self.lottery_updates(ledger_id).await?;
         if raw.is_empty() {
             return Err("failed to fetch ledger updates from relay".into());
         }
@@ -2824,18 +2843,18 @@ mod lottery_updates_cache_tests {
         let m = w.net.node(30).await;
         m.hold(&w.chain);
         let id = hex::encode(fork.id);
-        let first = m.node.lottery_updates(&id).await;
+        let first = m.node.lottery_updates(&id).await.unwrap();
         assert!(first.contains(fork.updates.last().unwrap()), "the first arm is read");
         // anyone republishes an authentic update of the ledger, dated next year
         give(&url, vec![published(&fork.updates[1], &Keys::generate(), now + 365 * 86_400)]);
-        let _ = m.node.lottery_updates(&id).await;
+        let _ = m.node.lottery_updates(&id).await.unwrap();
         // a second member arms, now
         let mut second = fork.clone();
         second.updates.truncate(fork.updates.len() - 1);
         second.push(&kp(12), arm(None), 201, &[]);
         let theirs = second.updates.last().unwrap().clone();
         give(&url, vec![published(&theirs, &Keys::generate(), now)]);
-        let read = m.node.lottery_updates(&id).await;
+        let read = m.node.lottery_updates(&id).await.unwrap();
         assert!(
             read.contains(&theirs),
             "the second member's arm, published after the dated-ahead copy, is not read: {} updates",

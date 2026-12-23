@@ -137,6 +137,14 @@ impl JoinedCache {
     }
 }
 
+/// What [`Node::fetch_ledger_updates_window`] read.
+pub(crate) struct UpdatesWindow {
+    pub updates: Vec<deposits_core::types::SignedLedgerUpdate>,
+    pub newest_ts: Option<u64>,
+    /// Every page read was finished (EOSE); false when the walk stopped at one that was not.
+    pub whole: bool,
+}
+
 pub(crate) fn plan_reimport_page(
     fresh: usize,
     page_min_ts: Option<u64>,
@@ -549,7 +557,7 @@ impl Node {
                     [crate::nostr::ledger_tag(ledger_id.as_str())],
                 );
 
-            let events = match crate::nostr::fetch_whole(
+            let events = match crate::nostr::fetch_eose(
                 self.nostr.fetch_client(),
                 vec![filter],
                 std::time::Duration::from_secs(60),
@@ -752,17 +760,20 @@ impl Node {
     ) -> Vec<deposits_core::types::SignedLedgerUpdate> {
         self.fetch_ledger_updates_window(ledger_id, op_types, None)
             .await
-            .0
+            .updates
     }
 
     /// The paginated fetch, from `since` (a `created_at`, inclusive) when given, else the
-    /// whole chain; also the newest `created_at` seen.
+    /// whole chain; also the newest `created_at` seen, and whether every page it read was
+    /// finished (`whole`): a walk cut at a page a relay did not finish is no answer to "is that
+    /// all". (The page cap, [`Self::RELAY_FETCH_MAX_PAGES`], is a bound its callers know of: a
+    /// long ledger's whole walk ends there by design, beside the `t`-filtered reads.)
     pub(crate) async fn fetch_ledger_updates_window(
         &self,
         ledger_id: &str,
         op_types: &[u8],
         since: Option<u64>,
-    ) -> (Vec<deposits_core::types::SignedLedgerUpdate>, Option<u64>) {
+    ) -> UpdatesWindow {
         use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
         use deposits_core::TlvDecode;
         use nostr_sdk::{Filter, Kind, Timestamp};
@@ -788,6 +799,7 @@ impl Node {
         let mut pages = 0u32;
         let mut stalls = 0u32;
         let mut newest_ts: Option<u64> = None;
+        let mut whole = true;
 
         loop {
             let mut filter = Filter::new()
@@ -810,7 +822,7 @@ impl Node {
                 filter = filter.since(Timestamp::from(ts));
             }
 
-            let events = match crate::nostr::fetch_whole(
+            let events = match crate::nostr::fetch_eose(
                 client,
                 vec![filter],
                 std::time::Duration::from_secs(15),
@@ -818,7 +830,10 @@ impl Node {
             .await
             {
                 Ok(e) => e,
-                Err(_) => break,
+                Err(_) => {
+                    whole = false;
+                    break;
+                }
             };
             if events.is_empty() {
                 break;
@@ -855,7 +870,11 @@ impl Node {
                 ReimportPage::Continue { until_ts: next } => until_ts = Some(next),
             }
         }
-        (all, newest_ts)
+        UpdatesWindow {
+            updates: all,
+            newest_ts,
+            whole,
+        }
     }
 
     /// Whether a backward reimport walk of `ledger_id` holds, whole, the branch of a winner that
@@ -1104,7 +1123,7 @@ impl Node {
                 filter = filter.until(Timestamp::from(ts));
             }
 
-            let events = crate::nostr::fetch_whole(
+            let events = crate::nostr::fetch_eose(
                 self.nostr.fetch_client(),
                 vec![filter],
                 std::time::Duration::from_secs(15),
@@ -1786,7 +1805,7 @@ impl Node {
             if let Some(ts) = until_ts {
                 filter = filter.until(Timestamp::from(ts));
             }
-            let events = crate::nostr::fetch_whole(
+            let events = crate::nostr::fetch_eose(
                 self.nostr.fetch_client(),
                 vec![filter],
                 std::time::Duration::from_secs(15),

@@ -2219,20 +2219,38 @@ impl Node {
         // DisputeEnter's grounds convicted the only armer of its round 2 (regtest 2026-11-21).
         {
             let armed_on_it = self.armed_on_proof(ledger_id, &broadcast.proof.proof_hash());
-            let confiscated = !armed_on_it
-                && !matches!(
+            let confiscated = if armed_on_it
+                || matches!(
                     broadcast.proof.evidence,
                     deposits_core::fraud::FraudEvidence::UnauthorizedVaultSpend { .. }
-                )
-                && {
-                    let updates = self.fetch_lottery_updates(ledger_id).await;
-                    super::lottery_recovery::confiscation_height(
+                ) {
+                false
+            } else {
+                match self.fetch_lottery_updates(ledger_id).await {
+                    Ok(updates) => super::lottery_recovery::confiscation_height(
                         &*self.wallet.chain_backend(),
                         &updates,
                         self.acquisition_confs().max(1),
                     )
-                    .is_some()
-                };
+                    .is_some(),
+                    // Whether its vault was confiscated is not told by part of its updates.
+                    Err(why) => {
+                        let outcome = self.parked_fraud_proofs.lock().unwrap().park_for_chain(
+                            ledger_id,
+                            super::parked_proofs::ProofId::of(broadcast),
+                            fp.clone(),
+                            std::time::Instant::now(),
+                        );
+                        tracing::warn!(
+                            "Fraud proof not judgeable yet ({}...): {}; {:?}",
+                            &proof_hash_hex[..16],
+                            why,
+                            outcome
+                        );
+                        return Judged::NotYet;
+                    }
+                }
+            };
             if let Some(why) =
                 proof_dispute_refusal(&broadcast.proof.evidence, confiscated, armed_on_it)
             {

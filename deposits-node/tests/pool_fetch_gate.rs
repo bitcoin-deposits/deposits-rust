@@ -162,3 +162,58 @@ fn every_pool_fetch_is_one_whose_short_read_is_harmless() {
         .collect();
     assert!(stale.is_empty(), "listed but no longer a pool fetch: {stale:#?}");
 }
+
+/// The reads moved off the pool's fetch, by what a stranger's flood under the tag can do to each
+/// (DEP-04, "A read that must be whole is by name"): a relay gives its newest 500 or so at once and
+/// NIP-01 has no cursor inside one second, so 600 events of anyone's dated into one second leave a
+/// tag-wide read unfinished for as long as the relay keeps them. (file, fn, class, what then)
+const MOVED: &[(&str, &str, &str, &str)] = &[
+    ("deposits-nostr/src/lib.rs", "updates_held_by", "by author when `ours`",
+     "our own read by our keys; of everyone's, a short page is an Err and the probe says nothing"),
+    ("deposits-nostr/src/lib.rs", "fetch_subkey_list", "by author (the account), whole",
+     "no answer, never \"no list\": the request waits (cut_read_tests::no_subkey_list_from_a_read_that_did_not_finish)"),
+    ("deposits-nostr/src/lib.rs", "read_custody_lottery_reveals", "each disputant by author, then everyone's best effort",
+     "whole once every armer's reveal is in hand; else an unfinished tag-wide read is no answer: a \
+      non-revealer, or anyone for it, holds the answer off with one second of junk (decision 69)"),
+    ("deposits-nostr/src/lib.rs", "fetch_rotation_txs", "best effort",
+     "a rotation missed is a candidate not tried this pass; it is signed by the vault's keys and checked"),
+    ("deposits-nostr/src/lib.rs", "fetch_ledger_ids_operated_by", "best effort",
+     "a ledger missed is found on its next proof, which republishes its ads"),
+    ("deposits-nostr/src/lib.rs", "history_pages", "tag-wide, by time (author-scoped-reads)",
+     "the wallet's history says \"not in time\" and stays as merge9 left it"),
+    ("deposits-node/src/node/missed.rs", "walk_relay", "best effort",
+     "the mark moves only on a whole pass: a flood stops the mark, no proof is taken for absent"),
+    ("deposits-node/src/node/ledger_queries.rs", "harvest_rung_signatures", "tag-wide, since a cursor (author-scoped-reads)",
+     "a short page moves no cursor and the harvest waits a pass, as merge9"),
+    ("deposits-node/src/node/main_loop.rs", "auto_import_joined_ledgers", "tag-wide, by time (author-scoped-reads)",
+     "the import retries next pass, as merge9"),
+    ("deposits-node/src/node/main_loop.rs", "fetch_ledger_updates_window", "tag-wide, by time (author-scoped-reads)",
+     "the walk steps past a crowded second, `whole` false, logged \"read short\"; every caller \
+      goes on with what it read, as merge9 (cut_read_tests::a_one_second_flood_leaves_the_update_walks_as_merge9_left_them)"),
+    ("deposits-node/src/node/main_loop.rs", "catch_up_joined_ledger", "tag-wide, by time (author-scoped-reads)",
+     "catch-up resumes next pass, as merge9"),
+    ("deposits-node/src/node/main_loop.rs", "catch_up_owned_ledger", "tag-wide, by time (author-scoped-reads)",
+     "catch-up resumes next pass, as merge9"),
+    ("deposits-node/src/node/dispute.rs", "fetch_uncredited_payment_proofs", "best effort (decision 69)",
+     "asked again 3 times, then taken as it came and logged: a flood can hide a depositor's proof from the arm"),
+    ("deposits-node/src/node/dispute.rs", "fetch_fraud_proof_type_for_ledger", "best effort (decision 69)",
+     "asked again, then taken as it came: the shape then rests on the evidence the dispute carries, \
+      read by its members' keys; that read unfinished is no fault (the builder waits)"),
+    ("deposits-node/src/node/lottery_recovery.rs", "revealed_lottery_preimages", "as read_custody_lottery_reveals",
+     "an armer unrevealed and a source unheard: no answer"),
+    ("deposits-node/src/node/acquire_binding.rs", "fetch_evidence_updates", "as fetch_ledger_updates_window",
+     "goes on with what it read, logged, as merge9"),
+];
+
+#[test]
+fn every_moved_read_is_classed_and_still_there() {
+    let root = workspace();
+    for (file, f, class, then) in MOVED {
+        assert!(!class.is_empty() && !then.is_empty());
+        let src = std::fs::read_to_string(root.join(file)).unwrap();
+        assert!(
+            src.contains(&format!("fn {f}(")) || src.contains(&format!("fn {f}<")),
+            "{file}: {f} is gone; class its replacement here"
+        );
+    }
+}

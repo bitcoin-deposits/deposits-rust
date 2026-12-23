@@ -620,8 +620,36 @@ pub async fn fetch_answered(
     (out, finished)
 }
 
-/// [`fetch_answered`], `Err` unless every connected relay finished.
-pub async fn fetch_whole(
+/// [`fetch_answered`] for a read that is best effort by design (what anyone may publish, whose
+/// deciding authors are not known in advance): a page that did not finish (a lagged channel, a
+/// relay cut off) is asked again, at most `tries` times, and then what came is taken and
+/// `finished` false is returned for the caller to log as a short read. Never "nothing there"
+/// from a read that failed: the events that came are kept.
+pub async fn fetch_best_effort(
+    client: &Client,
+    filters: Vec<Filter>,
+    timeout: std::time::Duration,
+    tries: usize,
+) -> (Vec<Event>, bool) {
+    let (mut seen, mut out) = (std::collections::HashSet::new(), Vec::new());
+    for _ in 0..tries.max(1) {
+        let (events, finished) = fetch_answered(client, filters.clone(), timeout).await;
+        for e in events {
+            if seen.insert(e.id) {
+                out.push(e);
+            }
+        }
+        if finished {
+            return (out, true);
+        }
+    }
+    (out, false)
+}
+
+/// [`fetch_answered`], `Err` unless every connected relay sent its EOSE: one page of a walk that
+/// pages on by `until` (it does not tell a page a relay cut at its cap from a short one; the walk's
+/// next page does).
+pub async fn fetch_eose(
     client: &Client,
     filters: Vec<Filter>,
     timeout: std::time::Duration,
@@ -632,6 +660,48 @@ pub async fn fetch_whole(
             "relay read not finished: a relay did not answer whole, or none is connected".into(),
         )),
     }
+}
+
+/// No relay gives fewer than this of what it holds when asked for more ([`read_whole`]).
+pub const RELAY_MIN_CAP: usize = 100;
+
+/// All that every connected relay holds for `filter`, in one page: `Err` unless each sent its
+/// EOSE with fewer than it may cap at, `min(limit, RELAY_MIN_CAP)`. A page that comes back that
+/// full may be cut at the relay's cap and is "more may exist", never finished. `filter` must ask
+/// with a limit: without one, a relay's own cap cuts it silently.
+pub async fn fetch_whole(
+    client: &Client,
+    filter: Filter,
+    timeout: std::time::Duration,
+) -> Result<Vec<Event>, Error> {
+    let Some(limit) = filter.limit else {
+        return Err(Error::Nostr("a whole read asks with a limit".into()));
+    };
+    let full = limit.min(RELAY_MIN_CAP);
+    let mut reads = tokio::task::JoinSet::new();
+    for relay in client.relays().await.into_values() {
+        if relay.is_connected() {
+            let f = filter.clone();
+            reads.spawn(async move { fetch_page(&relay, f, timeout).await });
+        }
+    }
+    if reads.is_empty() {
+        return Err(Error::Nostr("relay read not finished: no relay is connected".into()));
+    }
+    let (mut seen, mut out) = (std::collections::HashSet::new(), Vec::new());
+    while let Some(got) = reads.join_next().await {
+        let events = got
+            .map_err(|e| Error::Nostr(format!("relay read not finished: {e}")))??;
+        if events.len() >= full {
+            return Err(Error::Nostr(format!(
+                "relay read not finished: a page of {} may be cut at the relay's cap, more may exist",
+                events.len()
+            )));
+        }
+        out.extend(events.into_iter().filter(|e| seen.insert(e.id)));
+    }
+    out.sort_by_key(|e| (std::cmp::Reverse(e.created_at), e.id));
+    Ok(out)
 }
 
 /// The events of subscription `id` from `rx` until its EOSE: `Err` if the relay closed it, the
@@ -3671,7 +3741,7 @@ impl NostrTransport {
             .limit(1);
 
         // Whole or not at all: a short read is "no list", every revocation dropped.
-        let events = fetch_whole(&self.client, vec![filter], std::time::Duration::from_secs(5))
+        let events = fetch_whole(&self.client, filter.limit(20), std::time::Duration::from_secs(5))
             .await
             .map_err(|e| Error::Nostr(format!("Failed to fetch subkey list: {}", e)))?;
 
@@ -4274,22 +4344,41 @@ impl NostrTransport {
         &self,
         ledger_id: &str,
     ) -> Result<Vec<CustodyLotteryReveal>, Error> {
+        Ok(self.read_custody_lottery_reveals(ledger_id, &[]).await.0)
+    }
+
+    /// The reveals of `ledger_id`: those published under each of `authors` (the disputants'
+    /// keys), each author's read whole on its own, then the tag-wide read anyone can heap, best
+    /// effort (a page that did not finish is asked again). Second: whether that tag-wide read
+    /// finished. A flood under the tag hides no author's own; what it can hold off is an answer
+    /// that needs a reveal not under a known author (decision 69).
+    pub async fn read_custody_lottery_reveals(
+        &self,
+        ledger_id: &str,
+        authors: &[nostr_sdk::PublicKey],
+    ) -> (Vec<CustodyLotteryReveal>, bool) {
+        let kind = Kind::Custom(KIND_CUSTODY_LOTTERY_REVEAL);
+        let mut events: Vec<Event> = Vec::new();
+        for a in authors {
+            let f = Filter::new().kind(kind).author(*a).custom_tag(TAG_LEDGER_REQ, [ledger_id]);
+            match read_whole(&self.client, &f, ANSWERS_PER_MEMBER, ANSWER_BYTES_PER_MEMBER).await {
+                Ok(read) => events.extend(read.events),
+                Err(e) => tracing::debug!("reveals by {a}: {e}"),
+            }
+        }
         let filters = vec![
             Filter::new()
-                .kind(Kind::Custom(KIND_CUSTODY_LOTTERY_REVEAL))
-                .custom_tag(TAG_LEDGER_ID, [ledger_tag(ledger_id)]),
-            Filter::new()
-                .kind(Kind::Custom(KIND_CUSTODY_LOTTERY_REVEAL))
-                .custom_tag(TAG_LEDGER_REQ, [ledger_id]),
+                .kind(kind)
+                .custom_tag(TAG_LEDGER_ID, [ledger_tag(ledger_id)])
+                .limit(500),
+            Filter::new().kind(kind).custom_tag(TAG_LEDGER_REQ, [ledger_id]).limit(500),
         ];
-
-        // A reveal missed is a winner miscounted: whole or not at all.
-        let events = fetch_whole(&self.client, filters, std::time::Duration::from_secs(10))
-            .await
-            .map_err(|e| Error::Nostr(format!("Failed to fetch reveals: {}", e)))?;
-
+        let (wide, finished) =
+            fetch_best_effort(&self.client, filters, std::time::Duration::from_secs(10), 3).await;
+        events.extend(wide);
+        let mut seen = std::collections::HashSet::new();
         let mut reveals = Vec::new();
-        for event in events.iter() {
+        for event in events.iter().filter(|e| seen.insert(e.id)) {
             if let Ok(mut reveal) = serde_json::from_str::<CustodyLotteryReveal>(&event.content) {
                 if reveal.ledger_id != ledger_id {
                     continue;
@@ -4299,8 +4388,7 @@ impl NostrTransport {
                 reveals.push(reveal);
             }
         }
-
-        Ok(reveals)
+        (reveals, finished)
     }
 
     /// The signed rotations published for `ledger_id` (Kind 9107, DEP-03
@@ -4314,8 +4402,15 @@ impl NostrTransport {
                 .kind(Kind::Custom(KIND_ROTATION_TX))
                 .custom_tag(TAG_LEDGER_REQ, [ledger_id]),
         ];
-        let events = fetch_whole(&self.client, filters, std::time::Duration::from_secs(10))
-            .await
+        // Best effort (the gate's row): a rotation missed is a candidate not tried this pass.
+        let filters = filters.into_iter().map(|f| f.limit(500)).collect();
+        let (events, finished) =
+            fetch_best_effort(&self.client, filters, std::time::Duration::from_secs(10), 3).await;
+        if !finished {
+            tracing::warn!("rotations of {}: read short", &ledger_id[..16.min(ledger_id.len())]);
+        }
+        let events: Result<Vec<Event>, Error> = Ok(events);
+        let events = events
             .map_err(|e| Error::Nostr(format!("Failed to fetch rotations: {}", e)))?;
         Ok(events
             .iter()
@@ -5026,8 +5121,18 @@ impl NostrTransport {
                 [operator_pubkey_hex],
             );
         // A ledger left out is one a fraud proof is not acted on for.
-        let events = fetch_whole(&self.client, vec![filter], std::time::Duration::from_secs(10))
-            .await
+        let (events, finished) = fetch_best_effort(
+            &self.client,
+            vec![filter.limit(500)],
+            std::time::Duration::from_secs(10),
+            3,
+        )
+        .await;
+        if !finished {
+            tracing::warn!("ledgers operated by {}: read short", &operator_pubkey_hex[..16.min(operator_pubkey_hex.len())]);
+        }
+        let events: Result<Vec<Event>, Error> = Ok(events);
+        let events = events
             .map_err(|e| Error::Nostr(format!("Failed to fetch advertisements: {}", e)))?;
         let mut ids: Vec<String> = Vec::new();
         for event in events.iter() {

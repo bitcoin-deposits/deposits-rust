@@ -425,7 +425,10 @@ impl Node {
                 tracing::warn!("lottery {}: {} took {} ms", pfx, phase, ms);
             }
         };
-        let updates = self.fetch_lottery_updates(ledger_id).await;
+        let updates = self
+            .fetch_lottery_updates(ledger_id)
+            .await
+            .map_err(Error::Protocol)?;
         slow("fetch_lottery_updates", t0);
         // DEP-03 §"The dispute": the arms, manifests and voters of the CURRENT dispute only. A
         // stale DisputeEnter (a yielded dispute of a vault since rotated) is no part of it; read
@@ -531,7 +534,10 @@ impl Node {
         // source can be trusted once it matches.
         slow("landed_lottery_set", t1);
         let t2 = std::time::Instant::now();
-        let revealed = self.revealed_lottery_preimages(ledger_id, &updates).await;
+        let revealed = self
+            .revealed_lottery_preimages(ledger_id, &updates)
+            .await
+            .map_err(Error::Protocol)?;
         slow("revealed_lottery_preimages", t2);
         let preimages = match_revealed_preimages(&participants, &revealed);
 
@@ -561,21 +567,32 @@ impl Node {
     /// The lottery's updates from the relay: `t`-filtered to
     /// [`LOTTERY_OP_TYPES`], the whole chain only when that comes back
     /// incomplete.
+    /// `Err` when a relay did not finish a page of it: no answer, not "none".
     pub(crate) async fn fetch_lottery_updates(
         &self,
         ledger_id: &str,
-    ) -> Vec<deposits_core::SignedLedgerUpdate> {
-        let updates = self.fetch_lottery_updates_raw(ledger_id).await;
-        self.settled_updates(ledger_id, updates).await
+    ) -> Result<Vec<deposits_core::SignedLedgerUpdate>, String> {
+        let updates = self.fetch_lottery_updates_raw(ledger_id).await?;
+        Ok(self.settled_updates(ledger_id, updates).await)
     }
 
     async fn fetch_lottery_updates_raw(
         &self,
         ledger_id: &str,
-    ) -> Vec<deposits_core::SignedLedgerUpdate> {
-        let mut updates = self
-            .fetch_ledger_updates_paginated_filtered(ledger_id, &LOTTERY_OP_TYPES)
+    ) -> Result<Vec<deposits_core::SignedLedgerUpdate>, String> {
+        let cut = || {
+            format!(
+                "cannot tell: a relay did not finish the lottery updates of {}",
+                &ledger_id[..16.min(ledger_id.len())]
+            )
+        };
+        let read = self
+            .fetch_ledger_updates_window(ledger_id, &LOTTERY_OP_TYPES, None)
             .await;
+        if !read.whole {
+            tracing::warn!("{}; read short, taken as it came", cut());
+        }
+        let mut updates = read.updates;
         if !lottery_updates_complete(&updates) {
             tracing::debug!(
                 "Lottery ops for {} incomplete by op-type tag ({} found); fetching the whole chain",
@@ -584,8 +601,11 @@ impl Node {
             );
             // Beside what is held, never in its place: a whole read of a long ledger ends before its
             // oldest updates, the LedgerOpen first of them.
-            let whole = self.fetch_all_ledger_updates_paginated(ledger_id).await;
-            add_updates(&mut updates, whole);
+            let read = self.fetch_ledger_updates_window(ledger_id, &[], None).await;
+            if !read.whole {
+                tracing::warn!("{}; read short, taken as it came", cut());
+            }
+            add_updates(&mut updates, read.updates);
         }
         // The grounds of a DisputeEnter are judged against the operator of the update at
         // its `last_valid_sequence` (`dispute_enter_grounds`), which no op-type tag
@@ -601,7 +621,7 @@ impl Node {
             }
         }
         updates.sort_by_key(|u| u.sequence_number);
-        updates
+        Ok(updates)
     }
 
     /// The [`missing_links`] of `updates`, from the ledger we hold, then from the relays.
@@ -743,8 +763,42 @@ impl Node {
         &self,
         ledger_id: &str,
         updates: &[deposits_core::SignedLedgerUpdate],
-    ) -> Vec<Vec<u8>> {
+    ) -> Result<Vec<Vec<u8>>, String> {
         use nostr_sdk::{Filter, Kind, TagKind};
+        // Who armed, and what each committed to: each is asked for by its own key first (cl
+        // publishes its reveal under its member key; this daemon under its messaging key, which no
+        // record binds), and an answer missing nobody's reveal needs nothing more.
+        let armed: Vec<(bitcoin::secp256k1::PublicKey, [u8; 20])> = updates
+            .iter()
+            .filter_map(|u| match deposits_core::TlvDecode::tlv_decode(&u.message) {
+                Ok(deposits_core::messages::LedgerOperation::DisputeArmed {
+                    commitment_hash, ..
+                }) => Some((u.operator_id, commitment_hash)),
+                _ => None,
+            })
+            .collect();
+        // The disputants: whoever signed a DisputeEnter or DisputeArmed of it (DEP-04, "A read that
+        // must be whole is by name").
+        let authors: Vec<nostr_sdk::PublicKey> = {
+            let mut a: Vec<_> = updates
+                .iter()
+                .filter(|u| {
+                    matches!(
+                        deposits_core::TlvDecode::tlv_decode(&u.message),
+                        Ok(deposits_core::messages::LedgerOperation::DisputeEnter { .. })
+                            | Ok(deposits_core::messages::LedgerOperation::DisputeArmed { .. })
+                    )
+                })
+                .filter_map(|u| {
+                    let k = u.operator_id.x_only_public_key().0.serialize();
+                    nostr_sdk::PublicKey::from_slice(&k).ok()
+                })
+                .collect();
+            a.sort();
+            a.dedup();
+            a
+        };
+        let mut heard = true;
 
         let mut revealed: Vec<Vec<u8>> = Vec::new();
         let mut add = |p: Vec<u8>, revealed: &mut Vec<Vec<u8>>| {
@@ -754,15 +808,12 @@ impl Node {
         };
 
         // Durable Kind 9106 reveals.
-        match self.nostr.fetch_custody_lottery_reveals(ledger_id).await {
-            Ok(reveals) => {
-                for r in reveals {
-                    if let Ok(p) = hex::decode(&r.preimage_hex) {
-                        add(p, &mut revealed);
-                    }
-                }
+        let (reveals, finished) = self.nostr.read_custody_lottery_reveals(ledger_id, &authors).await;
+        heard &= finished;
+        for r in reveals {
+            if let Ok(p) = hex::decode(&r.preimage_hex) {
+                add(p, &mut revealed);
             }
-            Err(e) => tracing::debug!("Kind 9106 reveal fetch failed: {}", e),
         }
 
         // Reveal requests seen live.
@@ -777,12 +828,14 @@ impl Node {
             .kind(Kind::Custom(crate::nostr::KIND_LEDGER_REQUEST))
             .custom_tag(crate::nostr::TAG_LEDGER_REQ, [ledger_id])
             .limit(100);
-        if let Ok(events) = crate::nostr::fetch_whole(
+        let (events, finished) = crate::nostr::fetch_best_effort(
             self.nostr.fetch_client(),
             vec![reveal_filter],
             std::time::Duration::from_secs(5),
+            3,
         )
-        .await
+        .await;
+        heard &= finished;
         {
             for event in events.iter() {
                 let is_lottery_reveal = event.tags.iter().any(|tag| {
@@ -815,7 +868,23 @@ impl Node {
             }
         }
 
-        revealed
+        // Every armer's reveal is in hand: whatever the tag-wide reads did, nothing is missing.
+        // Else one of them did not finish, and an absent reveal from it is no answer, not "not
+        // revealed" (a non-revealer, or anyone for it, can hold this off with one second of junk
+        // under the tag: decision 69).
+        use bitcoin::hashes::{hash160, Hash as _};
+        let missing = armed
+            .iter()
+            .filter(|(_, c)| !revealed.iter().any(|r| hash160::Hash::hash(r).to_byte_array() == *c))
+            .count();
+        if missing > 0 && !heard {
+            return Err(format!(
+                "cannot tell who revealed in {}: {missing} armer(s) unrevealed and a tag-wide read \
+                 did not finish (unheard)",
+                &ledger_id[..16.min(ledger_id.len())]
+            ));
+        }
+        Ok(revealed)
     }
 
     /// The participant set of the confiscation that spent the vault, if one has: the

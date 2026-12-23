@@ -1354,7 +1354,7 @@ impl Node {
             Some(r) => r?,
             None => self
                 .fault_evidence(&request.ledger_id)
-                .await
+                .await?
                 .ok_or(
                     "no kind:9101 fraud broadcast, or fork-branch QuorumExpired / equivocation / \
                      non-conforming-cosignature / non-conforming-update evidence for this ledger",

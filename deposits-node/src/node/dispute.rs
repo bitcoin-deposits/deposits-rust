@@ -3869,6 +3869,9 @@ impl Node {
     /// cleanly. Callers fall back to punitive shape in that case.
     /// DEP-06: the proven-uncredited offer payments against `ledger_id` on the relays whose
     /// evidence verifies against `history` (the operator's), as proof JSON — owed at confiscation.
+    /// Best effort (decision 69 open): whoever paid publishes them, under a tag anyone can heap,
+    /// so a flood can hide a depositor's proof from the arm. A page that did not finish is asked
+    /// again, then what came is taken and the short read logged.
     pub(crate) async fn fetch_uncredited_payment_proofs(
         &self,
         ledger_id: &str,
@@ -3881,17 +3884,21 @@ impl Node {
             .custom_tag(
                 deposits_nostr::TAG_LEDGER_ID,
                 [deposits_nostr::ledger_tag(ledger_id)],
-            )
-            .limit(200);
-        let Ok(events) = crate::nostr::fetch_whole(
+            );
+        let (events, finished) = crate::nostr::fetch_best_effort(
             self.nostr.fetch_client(),
-            vec![filter],
+            vec![filter.limit(200)],
             std::time::Duration::from_secs(5),
+            3,
         )
-        .await
-        else {
-            return Vec::new();
-        };
+        .await;
+        if !finished {
+            tracing::warn!(
+                "uncredited payment proofs of {}: read short, {} events taken as they came",
+                &ledger_id[..16.min(ledger_id.len())],
+                events.len()
+            );
+        }
         let mut out: Vec<Vec<u8>> = Vec::new();
         let mut seen: Vec<(String, u32)> = Vec::new();
         for e in events.iter() {
@@ -3919,7 +3926,7 @@ impl Node {
     pub(crate) async fn fetch_fraud_proof_type_for_ledger(
         &self,
         ledger_id: &str,
-    ) -> Option<deposits_core::fraud::FraudProofType> {
+    ) -> Result<Option<deposits_core::fraud::FraudProofType>, String> {
         use deposits_core::fraud::FraudBroadcast;
         use nostr_sdk::{Filter, Kind};
 
@@ -3929,11 +3936,23 @@ impl Node {
             .custom_tag(
                 deposits_nostr::TAG_LEDGER_ID,
                 [deposits_nostr::ledger_tag(ledger_id)],
-            )
-            .limit(50);
-        let events = crate::nostr::fetch_whole(client, vec![filter], std::time::Duration::from_secs(5))
-            .await
-            .ok()?;
+            );
+        // Best effort (decision 69 open): anyone publishes a 9101 under the tag. A page that did
+        // not finish is asked again, then what came is taken; the short read is logged.
+        let (events, finished) = crate::nostr::fetch_best_effort(
+            client,
+            vec![filter.limit(50)],
+            std::time::Duration::from_secs(5),
+            3,
+        )
+        .await;
+        if !finished {
+            tracing::warn!(
+                "fraud broadcasts of {}: read short, {} taken as they came",
+                &ledger_id[..16.min(ledger_id.len())],
+                events.len()
+            );
+        }
 
         // A relay kind:9101 is only a SIGNAL — anyone can publish a
         // well-formed-looking FraudBroadcast with any proof_type. Independently
@@ -3966,7 +3985,7 @@ impl Node {
         });
         for (_ts, broadcast) in &candidates {
             match self.verify_fraud_broadcast_locally(broadcast).await {
-                Ok(()) => return Some(broadcast.proof.proof_type.clone()),
+                Ok(()) => return Ok(Some(broadcast.proof.proof_type.clone())),
                 Err(e) => tracing::debug!(
                     "Ignoring unverifiable fraud broadcast for {}...: {}",
                     &ledger_id[..16.min(ledger_id.len())],
@@ -3974,7 +3993,7 @@ impl Node {
                 ),
             }
         }
-        None
+        Ok(None)
     }
 
     /// What fault the relays hold evidence of, for the shape of a confiscation under a ruleset whose
@@ -3983,18 +4002,18 @@ impl Node {
     pub(crate) async fn fault_evidence(
         &self,
         ledger_id: &str,
-    ) -> Option<deposits_core::fraud::FraudProofType> {
-        if let Some(fault) = self.fetch_fraud_proof_type_for_ledger(ledger_id).await {
-            return Some(fault);
+    ) -> Result<Option<deposits_core::fraud::FraudProofType>, String> {
+        if let Some(fault) = self.fetch_fraud_proof_type_for_ledger(ledger_id).await? {
+            return Ok(Some(fault));
         }
-        if let Some(fault) = self.fetch_quorum_expired_inline_evidence(ledger_id).await {
-            return Some(fault);
+        if let Some(fault) = self.fetch_quorum_expired_inline_evidence(ledger_id).await? {
+            return Ok(Some(fault));
         }
-        if let Some(fault) = self.fetch_equivocation_inline_evidence(ledger_id).await {
-            return Some(fault);
+        if let Some(fault) = self.fetch_equivocation_inline_evidence(ledger_id).await? {
+            return Ok(Some(fault));
         }
-        if let Some(fault) = (self.fetch_non_conforming_cosig_inline_evidence(ledger_id)).await {
-            return Some(fault);
+        if let Some(fault) = (self.fetch_non_conforming_cosig_inline_evidence(ledger_id)).await? {
+            return Ok(Some(fault));
         }
         self.fetch_non_conforming_update_inline_evidence(ledger_id).await
     }
@@ -4020,7 +4039,7 @@ impl Node {
     pub(crate) async fn fetch_quorum_expired_inline_evidence(
         &self,
         ledger_id: &str,
-    ) -> Option<deposits_core::fraud::FraudProofType> {
+    ) -> Result<Option<deposits_core::fraud::FraudProofType>, String> {
         use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
         use deposits_core::fraud::FraudProofType;
         use deposits_core::messages::LedgerOperation;
@@ -4035,7 +4054,11 @@ impl Node {
         //    Read whole, its members' by name, and the chain from our own
         //    replica: a flood hid both from a read that gave up after four
         //    pages of nothing, and no voter signed (found 2026-12-17).
-        let whole = self.fetch_dispute_whole(ledger_id).await.ok()?;
+        // Whole or no answer: part of the dispute is not "no expiry evidence".
+        let whole = self.fetch_dispute_whole(ledger_id).await.map_err(|e| {
+            format!("cannot tell the fault of {}: {e}", &ledger_id[..16.min(ledger_id.len())])
+        })?;
+        Ok((|| {
         let mut updates: Vec<SignedLedgerUpdate> = self.with_held(ledger_id, whole);
         if updates.is_empty() {
             return None;
@@ -4106,6 +4129,7 @@ impl Node {
             }
         }
         None
+        })())
     }
 
     /// Self-verifying inline evidence for an Equivocation confiscation —
@@ -4122,12 +4146,13 @@ impl Node {
     pub(crate) async fn fetch_equivocation_inline_evidence(
         &self,
         ledger_id: &str,
-    ) -> Option<deposits_core::fraud::FraudProofType> {
+    ) -> Result<Option<deposits_core::fraud::FraudProofType>, String> {
         use deposits_core::fraud::FraudProofType;
         use deposits_core::SignedLedgerUpdate;
 
         let updates: Vec<SignedLedgerUpdate> =
-            self.fetch_evidence_updates(ledger_id).await;
+            self.fetch_evidence_updates(ledger_id).await?;
+        Ok((|| {
         if updates.is_empty() {
             return None;
         }
@@ -4149,6 +4174,7 @@ impl Node {
             seq
         );
         Some(FraudProofType::Equivocation)
+        })())
     }
 
     /// Self-verifying inline evidence for a NonConformingCosignature confiscation
@@ -4164,12 +4190,13 @@ impl Node {
     pub(crate) async fn fetch_non_conforming_cosig_inline_evidence(
         &self,
         ledger_id: &str,
-    ) -> Option<deposits_core::fraud::FraudProofType> {
+    ) -> Result<Option<deposits_core::fraud::FraudProofType>, String> {
         use deposits_core::fraud::FraudProofType;
         use deposits_core::SignedLedgerUpdate;
 
         let mut updates: Vec<SignedLedgerUpdate> =
-            self.fetch_evidence_updates(ledger_id).await;
+            self.fetch_evidence_updates(ledger_id).await?;
+        Ok((|| {
         if updates.is_empty() {
             return None;
         }
@@ -4193,6 +4220,7 @@ impl Node {
             reason
         );
         Some(FraudProofType::NonConformingCosignature)
+        })())
     }
 
     /// Self-verifying inline evidence for a `NonConformingUpdate` confiscation
@@ -4209,12 +4237,13 @@ impl Node {
     pub(crate) async fn fetch_non_conforming_update_inline_evidence(
         &self,
         ledger_id: &str,
-    ) -> Option<deposits_core::fraud::FraudProofType> {
+    ) -> Result<Option<deposits_core::fraud::FraudProofType>, String> {
         use deposits_core::fraud::FraudProofType;
         use deposits_core::SignedLedgerUpdate;
 
         let mut updates: Vec<SignedLedgerUpdate> =
-            self.fetch_evidence_updates(ledger_id).await;
+            self.fetch_evidence_updates(ledger_id).await?;
+        Ok((|| {
         if updates.is_empty() {
             return None;
         }
@@ -4243,6 +4272,7 @@ impl Node {
             reason
         );
         Some(FraudProofType::NonConformingUpdate)
+        })())
     }
 
     /// Auto-initiate confiscation when all participants are armed
@@ -5154,8 +5184,15 @@ impl Node {
                     tracing::info!("Confiscation of {}: {}; waiting", ledger_prefix, e);
                     continue;
                 }
-                None => (self.fault_evidence(&ledger_id).await)
-                    .is_some_and(|fault| fault.is_respectful()),
+                // Builder and voter alike: a fault they cannot tell is no shape, and a fallback
+                // that two honest nodes reach differently is a disagreement made up.
+                None => match self.fault_evidence(&ledger_id).await {
+                    Ok(fault) => fault.is_some_and(|fault| fault.is_respectful()),
+                    Err(e) => {
+                        tracing::info!("Confiscation of {}: {}; waiting", ledger_prefix, e);
+                        continue;
+                    }
+                },
             };
 
             // DEP-06: the state at the dispute's fork point, as the judge replays it; our own
@@ -5619,7 +5656,10 @@ impl Node {
         // window.
         // DEP-03 §When the set is final: a DisputeEnter above the confiscation's block takes no
         // part, in the voters below as in the armer set.
-        let fetched = self.fetch_lottery_updates(ledger_id).await;
+        let fetched = self
+            .fetch_lottery_updates(ledger_id)
+            .await
+            .map_err(Error::Protocol)?;
         let confiscated_at = super::lottery_recovery::confiscation_height(
             &*self.wallet.chain_backend(),
             &fetched,
@@ -6253,6 +6293,7 @@ impl Node {
                     self.fetch_lottery_updates(ledger_id),
                 )
                 .await
+                .ok()?
                 .ok()?;
                 super::vault_watch::current_vault(&updates)?.0
             }
@@ -7431,9 +7472,10 @@ impl Node {
             confiscation_txid: None,
         }
         .discriminant();
-        let (fetched, _) = self
+        let fetched = self
             .fetch_ledger_updates_window(ledger_id, &[discriminant], None)
-            .await;
+            .await
+            .updates;
         if !fetched.is_empty() {
             relay_acquires_cache()
                 .lock()
