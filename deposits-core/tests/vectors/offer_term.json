@@ -1,0 +1,15 @@
+{
+  "_doc": "DEP-10 §Offers: no funding offer is given, cosigned or taken once the offering quorum's term is over or its ledger is in dispute; an offer cosigned by a member of an ended quorum commits nobody.  Inputs: quorum_state (pre-quorum | active), the seated quorum's size, its quorum_expiry (null when none is recorded), the height gone by, and whether the ledger is in dispute (a DisputeEnter not settled by a custody change).  refusal, checked in this order: in_dispute; none before any quorum (an offer nobody cosigns, as before); no_quorum (a custodian that has seated none since its acquire); term_over (height >= quorum_expiry); else null.",
+  "cases": [
+    {"name": "a quorum in its term", "quorum_state": "active", "members": 3, "quorum_expiry": 2000, "height": 1500, "in_dispute": false, "refusal": null},
+    {"name": "the block before its expiry", "quorum_state": "active", "members": 3, "quorum_expiry": 2000, "height": 1999, "in_dispute": false, "refusal": null},
+    {"name": "at its expiry block", "quorum_state": "active", "members": 3, "quorum_expiry": 2000, "height": 2000, "in_dispute": false, "refusal": "term_over"},
+    {"name": "past it", "quorum_state": "active", "members": 3, "quorum_expiry": 2000, "height": 2400, "in_dispute": false, "refusal": "term_over"},
+    {"name": "in dispute, within its term", "quorum_state": "active", "members": 3, "quorum_expiry": 2000, "height": 1500, "in_dispute": true, "refusal": "in_dispute"},
+    {"name": "in dispute, past its term", "quorum_state": "active", "members": 3, "quorum_expiry": 2000, "height": 2400, "in_dispute": true, "refusal": "in_dispute"},
+    {"name": "before any quorum", "quorum_state": "pre-quorum", "members": 0, "quorum_expiry": null, "height": 1500, "in_dispute": false, "refusal": null},
+    {"name": "in dispute before any quorum", "quorum_state": "pre-quorum", "members": 0, "quorum_expiry": null, "height": 1500, "in_dispute": true, "refusal": "in_dispute"},
+    {"name": "a custodian after its acquire, before its QuorumBegin", "quorum_state": "active", "members": 0, "quorum_expiry": 2000, "height": 1500, "in_dispute": false, "refusal": "no_quorum"},
+    {"name": "a quorum with no expiry recorded", "quorum_state": "active", "members": 3, "quorum_expiry": null, "height": 1500, "in_dispute": false, "refusal": null}
+  ]
+}

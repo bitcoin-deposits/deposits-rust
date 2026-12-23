@@ -953,6 +953,8 @@ mod reserve_rules_tests;
 #[cfg(test)]
 mod promise_policy_tests;
 #[cfg(test)]
+mod offer_term_tests;
+#[cfg(test)]
 mod ln_settle_tests;
 #[cfg(test)]
 mod bridge_tests;

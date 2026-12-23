@@ -647,6 +647,38 @@ async fn write_verified_chain_vector() {
     std::fs::write(path, serde_json::to_string_pretty(&v).unwrap() + "\n").unwrap();
 }
 
+/// DEP-10 §Offers: a wallet takes no offer once its quorum's term is over, at the height it goes by
+/// (`offer_term.json`): a cosignature by a member of an ended quorum commits nobody.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_offer_is_taken_once_its_quorums_term_is_over() {
+    use bitcoin::secp256k1::{Message, Secp256k1};
+    use deposits_core::signature_utils as sigs;
+    use deposits_wallet::wallet_cli::offer_vouched;
+    let net = TestNet::new(100).await;
+    let c = funded(&net);
+    let view = LedgerView::of(&id(&c), &c.updates);
+    let expiry = view.verified().unwrap().state.quorum_expiry.expect("a quorum with a term");
+    let sign = |digest: [u8; 32], by: &Keypair| {
+        Secp256k1::new().sign_schnorr_no_aux_rand(&Message::from_digest(digest), by).serialize()
+    };
+    let (lid, address, deadline) = (id(&c), "bcrt1qfund", expiry + 500);
+    let terms = sigs::offer_digest(&lid, &[5; 32], &deposit(US), address, deadline, 1000, 5000);
+    let sig = sign(terms, &kp(OP));
+    let operator = kp(OP).public_key();
+    let digest = sigs::signed_offer_cosign_digest(&terms, &operator, &sig, &[6; 32]);
+    let offer = serde_json::json!({
+        "offer_id": hex::encode([5u8; 32]), "operator_id": operator.to_string(),
+        "deposit_id": hex::encode(deposit(US)), "funding_address": address, "deadline_block": deadline,
+        "min_sats": 1000, "max_sats": 5000, "operator_signature": hex::encode(sig),
+        "cosigner_pubkey": kp(11).public_key().to_string(), "cosigner_ledger_hash": hex::encode([6u8; 32]),
+        "cosign_signature": hex::encode(sign(digest, &kp(11))),
+    });
+    let judge = |tip: u32| offer_vouched(&view, Some(&offer), &deposit(US), 1000, 5000, tip);
+    assert!(judge(expiry - 1).unwrap(), "within its term it is taken");
+    let e = judge(expiry).unwrap_err().to_string();
+    assert!(e.contains("term"), "at its expiry block it is not: {e}");
+}
+
 /// A funding address is shown only for an offer the ledger's operator signed and a seated member
 /// cosigned (DEP-10): whoever answers `make_offer`, the operator's delegate included, cannot put
 /// its own address there, and neither can a member.
