@@ -2823,7 +2823,7 @@ window.doAutoSpread = async function() {
       const pubkey = getCompressedPubkey(secretKey);
       const depositId = computeDepositId(pubkey);
       const opNonce = dep17.freshOpNonce();
-      const opExpiry = 0xffffffff;
+      const opExpiry = dep17.spendExpiry(cachedBlockHeight);
       const witness = dep17.signOpAsWitness(
         dep17.buildInvoiceLockOp({
           deposit_id: depositId, amount_msats: amountMsat, payment_id: paymentHash,
@@ -2921,7 +2921,7 @@ window.doRebalance = async function() {
       const pubkey = getCompressedPubkey(secretKey);
       const depositId = computeDepositId(pubkey);
       const opNonce = dep17.freshOpNonce();
-      const opExpiry = 0xffffffff;
+      const opExpiry = dep17.spendExpiry(cachedBlockHeight);
       const witness = dep17.signOpAsWitness(
         dep17.buildInvoiceLockOp({
           deposit_id: depositId, amount_msats: amountMsat, payment_id: paymentHash,
@@ -3281,7 +3281,7 @@ window.doWalletTransfer = async function() {
   const transferId = new Uint8Array(32);
   crypto.getRandomValues(transferId);
   const opNonce = dep17.freshOpNonce();
-  const opExpiry = 0xffffffff;
+  const opExpiry = dep17.spendExpiry(cachedBlockHeight);
 
   const witness = dep17.signOpAsWitness(
     dep17.buildTransferLockOp({
@@ -3536,7 +3536,7 @@ window.doWalletPayInvoice = async function() {
     const pubkey = getCompressedPubkey(secretKey);
     const depositId = computeDepositId(pubkey);
     const opNonce = dep17.freshOpNonce();
-    const opExpiry = 0xffffffff;
+    const opExpiry = dep17.spendExpiry(cachedBlockHeight);
     const witness = dep17.signOpAsWitness(
       dep17.buildInvoiceLockOp({
         deposit_id: depositId, amount_msats: amountMsat, payment_id: paymentHash,
@@ -3587,7 +3587,7 @@ window.doWalletWithdraw = async function() {
     crypto.getRandomValues(withdrawalId);
     const feeSats = 500;
     const opNonce = dep17.freshOpNonce();
-    const opExpiry = 0xffffffff;
+    const opExpiry = dep17.spendExpiry(cachedBlockHeight);
     const witness = dep17.signOpAsWitness(
       dep17.buildOnchainLockOp({
         deposit_id: depositId,
@@ -4033,7 +4033,7 @@ async function checkForFraud() {
       const transferId = sha256(proofHashBytes); // deterministic
       const completionScript = 'sha256(' + ev.fraud_proof_hash.slice(0,16) + ')';
       const opNonce = dep17.freshOpNonce();
-      const opExpiry = 0xffffffff;
+      const opExpiry = dep17.spendExpiry(cachedBlockHeight);
 
       const witness = dep17.signOpAsWitness(
         dep17.buildTransferLockOp({
@@ -4096,7 +4096,7 @@ window.doWithdraw = async function() {
     crypto.getRandomValues(withdrawalId);
     const feeSats = 500;
     const opNonce = dep17.freshOpNonce();
-    const opExpiry = 0xffffffff;
+    const opExpiry = dep17.spendExpiry(cachedBlockHeight);
 
     const witness = dep17.signOpAsWitness(
       dep17.buildOnchainLockOp({
@@ -4352,7 +4352,7 @@ window.doPayInvoiceSubmit = async function() {
     const depositId = computeDepositId(pubkey);
 
     const opNonce = dep17.freshOpNonce();
-    const opExpiry = 0xffffffff;
+    const opExpiry = dep17.spendExpiry(cachedBlockHeight);
     const witness = dep17.signOpAsWitness(
       dep17.buildInvoiceLockOp({
         deposit_id: depositId, amount_msats: amountMsat, payment_id: paymentHash,
@@ -4504,7 +4504,7 @@ window.doTransferLock = async function() {
     const transferId = new Uint8Array(32);
     crypto.getRandomValues(transferId);
     const opNonce = dep17.freshOpNonce();
-    const opExpiry = 0xffffffff;
+    const opExpiry = dep17.spendExpiry(cachedBlockHeight);
 
     const witness = dep17.signOpAsWitness(
       dep17.buildTransferLockOp({
@@ -4768,7 +4768,7 @@ window.doRoutedTransfer = async function() {
       : 2000; // fallback: 2 sats
 
     const opNonce = dep17.freshOpNonce();
-    const opExpiry = 0xffffffff;
+    const opExpiry = dep17.spendExpiry(cachedBlockHeight);
     const agentDepositId = hexToBytes(agentDepositIdHex);
     const witness = dep17.signOpAsWitness(
       dep17.buildTransferLockOp({
@@ -5079,7 +5079,7 @@ async function bridgePayInvoice(deposit, bolt11, bridge) {
   const transferId = new Uint8Array(32);
   crypto.getRandomValues(transferId);
   const opNonce = dep17.freshOpNonce();
-  const opExpiry = 0xffffffff;
+  const opExpiry = dep17.spendExpiry(cachedBlockHeight);
 
   const witness = dep17.signOpAsWitness(
     dep17.buildTransferLockOp({

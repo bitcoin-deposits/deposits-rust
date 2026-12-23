@@ -261,5 +261,16 @@ export function freshOpNonce() {
   return Date.now();
 }
 
+// How long a spend the wallet signs stays good. One signed with expiry 0xffffffff never expired: whoever kept it
+// (the operator, a relay) could have it carried out at any later time while its nonce was unused (DEP-05
+// §Operation expiry window). The cl and Rust wallets sign the tip plus at most this; so does this one.
+export const SPEND_EXPIRY_BLOCKS = 144;
+
+// The expiry of a spend signed at block TIP. Nothing is signed where the height is not known.
+export function spendExpiry(tip) {
+  if (!Number.isSafeInteger(tip) || tip <= 0) throw new Error('nothing signed: the block height is not known');
+  return tip + SPEND_EXPIRY_BLOCKS;
+}
+
 // Expose low-level pieces for callers that want them.
 export { operationPreimage, operationSighash, taggedHash, padDepositId };
