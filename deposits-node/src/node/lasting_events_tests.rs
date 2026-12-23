@@ -215,7 +215,7 @@ async fn nobody_is_convicted_of_silence_while_a_relay_is_gone_and_a_thief_is_lat
     let (tx, h) = s.confiscate(0).await;
     let theft = resigned(&s, &tx);
     s.net.chain.swap(&tx, &theft);
-    let gone = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    let (_hold, gone) = dead_port();
     let mut config = s.net.config(77);
     config.relays.push(format!("ws://{gone}"));
     let judge = s.net.node_of(config).await;
@@ -232,13 +232,30 @@ async fn nobody_is_convicted_of_silence_while_a_relay_is_gone_and_a_thief_is_lat
     assert_eq!(serde_json::to_value(&held).unwrap()["gone"].as_object().unwrap().len(), 1);
 }
 
+/// A port nobody listens on, and nobody else can take while `.0` is held: bound, not listening, so a
+/// connection to it is refused. Dropping a listener to free a port let another test's relay take it
+/// (a full run, 2026-12-22: the relay "not there at the start" was there).
+fn dead_port() -> (tokio::net::TcpSocket, std::net::SocketAddr) {
+    let s = tokio::net::TcpSocket::new_v4().unwrap();
+    s.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let at = s.local_addr().unwrap();
+    (s, at)
+}
+
+#[test]
+fn a_dead_port_is_refused_and_nobody_else_takes_it() {
+    let (_held, at) = dead_port();
+    assert!(std::net::TcpStream::connect(at).is_err(), "refused");
+    assert!(std::net::TcpListener::bind(at).is_err(), "nobody else can listen on it");
+}
+
 /// Node and relay come up together after a power cut, the relay last: it is tried again, and has what
 /// was sent meanwhile.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_relay_that_was_not_there_at_the_start_is_tried_again() {
     let stored = Arc::new(Mutex::new(Vec::new()));
     let real = spawn_relay_ruled(stored.clone(), |_| Rule::Take).await;
-    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    let (hold, port) = dead_port();
     let url = format!("ws://{port}");
     let t = transport(&url, 0x63).await;
     assert_eq!(t.relays_gone().await.len(), 1);
@@ -246,7 +263,8 @@ async fn a_relay_that_was_not_there_at_the_start_is_tried_again() {
     t.keep_outbox(dir.path()).await;
     send_each(&t, 1).await;
     let to = real.trim_start_matches("ws://").to_string();
-    let front = tokio::net::TcpListener::bind(port).await.unwrap();
+    // the port we have held, not one bound again: another test's relay may have it by now
+    let front = hold.listen(128).unwrap();
     tokio::spawn(async move {
         while let Ok((mut a, _)) = front.accept().await {
             let mut b = tokio::net::TcpStream::connect(&to).await.unwrap();
