@@ -668,7 +668,7 @@ pub async fn add_offer(args: &[String]) -> Result<(), Box<dyn std::error::Error>
     });
 
     let deposit_id = deposits_core::types::compute_deposit_id(&descriptor);
-    super::quorum_still_sits(&transport, ledger_id, &deposit_id).await?;
+    let height = super::quorum_still_sits(&transport, ledger_id, &deposit_id).await?;
     println!("Sending offer request to operator...");
 
     let request_id = transport
@@ -701,6 +701,7 @@ pub async fn add_offer(args: &[String]) -> Result<(), Box<dyn std::error::Error>
                     &deposit_id,
                     MIN_OFFER_SATS,
                     amount_sats,
+                    height,
                 )?;
                 println!("Offer accepted!");
                 if !vouched {

@@ -51,20 +51,104 @@ async fn no_offer_is_given_or_cosigned_once_its_quorums_term_is_over() {
     let all: Vec<&super::test_net::TestNode> = std::iter::once(&q.op).chain(&q.ms).collect();
     let tip = q.net.chain.tip();
     q.net.mine(expiry - tip, &all);
-    let r = q.ask(&asks, "cosign_offer", offer).await;
-    let e = r.error.unwrap_or_default();
-    assert!(
-        !r.success && e.contains("term"),
-        "at its expiry block no member cosigns: {e}"
-    );
-    let depositor = kp(99).secret_key();
-    let asked = serde_json::json!({
+    // A member refuses in silence (another may yet sign): its handler says why.
+    let asked = |action: &str, params: serde_json::Value, by: &bitcoin::secp256k1::Keypair| {
+        crate::nostr::LedgerRequest {
+            action: action.into(),
+            ledger_id: q.id.clone(),
+            params,
+            event_id: "22".repeat(32),
+            sender: hex::encode(by.x_only_public_key().0.serialize()),
+            timestamp: 0,
+            gift_wrap_sender: None,
+            subkey_account: None,
+            subkey_attestation: None,
+            addressee: None,
+        }
+    };
+    for m in &q.ms {
+        let (signed, _, e) = m
+            .node
+            .process_cosign_offer_request(&asked("cosign_offer", offer.clone(), &q.op.kp))
+            .await;
+        let e = e.unwrap_or_default();
+        assert!(
+            !signed && e.contains("term"),
+            "at its expiry block no member cosigns: {e}"
+        );
+    }
+    let wanted = serde_json::json!({
         "descriptor": format!("pk({})", kp(99).public_key()), "max_sats": 2000, "min_sats": 1, "blocks_valid": 144,
     });
-    let r = q.ask(&depositor, "make_offer", asked).await;
-    let e = r.error.unwrap_or_default();
+    let (given, _, e) =
+        q.op.node
+            .process_make_offer_request(&asked("make_offer", wanted, &kp(99)))
+            .await;
+    let e = e.unwrap_or_default();
     assert!(
-        !r.success && e.contains("term"),
+        !given && e.contains("term"),
         "nor does the operator give one: {e}"
+    );
+}
+
+/// Within its term, while a member's dispute of it stands, the operator gives no offer and no member
+/// cosigns one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_offer_is_given_while_its_ledger_is_in_dispute() {
+    use deposits_core::messages::LedgerOperation;
+    let q = Quorum::new().await;
+    let base = q.op.ledger(&q.id);
+    let mut fork = super::test_net::Chain::open(&q.op.kp, "bcrt1qopen", 0, 0);
+    fork.id = base.history[0].ledger_id;
+    fork.updates = base.history.clone();
+    let lvs = fork.updates.last().unwrap().sequence_number;
+    let at = q.net.chain.tip();
+    fork.push(
+        &q.ms[0].kp,
+        LedgerOperation::DisputeEnter {
+            last_valid_sequence: lvs,
+            reason: "operator_unresponsive".into(),
+            anchor_block_hash: None,
+            anchor_block_height: None,
+            fraud_proof_hash: None,
+            fraud_proof: None,
+        },
+        at,
+        &[],
+    );
+    let mut forked = base.clone();
+    forked.history = fork.updates.clone();
+    forked.state.dispute_fork_sequence = lvs;
+    let key = format!(
+        "{}_{lvs}_{}",
+        q.id,
+        &hex::encode(q.ms[0].pk().serialize())[..16]
+    );
+    q.op.node
+        .handler
+        .ledgers
+        .lock()
+        .unwrap()
+        .insert(key, std::sync::Arc::new(std::sync::RwLock::new(forked)));
+    let wanted = serde_json::json!({
+        "descriptor": format!("pk({})", kp(99).public_key()), "max_sats": 2000, "min_sats": 1, "blocks_valid": 144,
+    });
+    let request = crate::nostr::LedgerRequest {
+        action: "make_offer".into(),
+        ledger_id: q.id.clone(),
+        params: wanted,
+        event_id: "23".repeat(32),
+        sender: hex::encode(kp(99).x_only_public_key().0.serialize()),
+        timestamp: 0,
+        gift_wrap_sender: None,
+        subkey_account: None,
+        subkey_attestation: None,
+        addressee: None,
+    };
+    let (given, _, e) = q.op.node.process_make_offer_request(&request).await;
+    let e = e.unwrap_or_default();
+    assert!(
+        !given && e.contains("in dispute"),
+        "the operator gives none: {e}"
     );
 }

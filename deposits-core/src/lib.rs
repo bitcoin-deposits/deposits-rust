@@ -87,6 +87,7 @@ pub mod manifest_scope;
 pub mod rotation_order;
 pub mod rotation_seat;
 pub mod seat_warnings;
+pub mod offer_term;
 pub mod ruleset;
 pub mod tapscript_reserves;
 pub mod standing;

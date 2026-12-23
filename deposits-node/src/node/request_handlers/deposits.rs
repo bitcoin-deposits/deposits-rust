@@ -480,6 +480,10 @@ impl Node {
             }
         };
 
+        if let Some(why) = self.offer_term_refusal(&resolved_ledger_id) {
+            return (false, None, Some(why));
+        }
+
         // Caller submits the full miniscript descriptor; we compute
         // deposit_id from it and pass the descriptor through to the
         // offer. Identity comes from the descriptor, so multi() / or() /

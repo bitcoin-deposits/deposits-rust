@@ -1616,6 +1616,9 @@ impl Node {
                 }
             }
         }
+        if let Some(why) = self.offer_term_refusal(&request.ledger_id) {
+            return (false, None, Some(why));
+        }
 
         // Extract required parameters
         let offer_id_hex = match request.params.get("offer_id").and_then(|v| v.as_str()) {

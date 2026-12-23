@@ -718,7 +718,7 @@ async fn a_funding_address_needs_the_offers_signatures() {
     };
     let (op, member, range) = (kp(OP), kp(11), (1000, 5000));
     let good = offer(&op, &member, range, 400);
-    let judge = |o: &serde_json::Value| offer_vouched(&view, Some(o), &deposit(US), 1000, 5000);
+    let judge = |o: &serde_json::Value| offer_vouched(&view, Some(o), &deposit(US), 1000, 5000, 0);
     assert!(judge(&good).unwrap());
     let refused = |o: serde_json::Value, why: &str| {
         let e = judge(&o).expect_err(why).to_string();
@@ -773,7 +773,7 @@ async fn a_funding_address_needs_the_offers_signatures() {
     );
     // an unverified ledger vouches for nothing
     let unverified = LedgerView::of(&id(&c), &c.updates[1..]);
-    assert!(offer_vouched(&unverified, Some(&good), &deposit(US), 1000, 5000).is_err());
+    assert!(offer_vouched(&unverified, Some(&good), &deposit(US), 1000, 5000, 0).is_err());
 }
 
 /// An operator that lost its ledger and goes on as if it had not (signet F, regtest 0d3cffdf), a
@@ -837,7 +837,7 @@ async fn a_deposed_operator_that_goes_on_is_nobodys_operator() {
     });
     for view in [old, LedgerView::read(&w, &lid, None).await] {
         assert_eq!(view.operator(), Some(winner), "{}", view.standing());
-        let e = offer_vouched(&view, Some(&offer), &deposit(US), 1000, 5000).unwrap_err();
+        let e = offer_vouched(&view, Some(&offer), &deposit(US), 1000, 5000, 0).unwrap_err();
         let e = e.to_string();
         assert!(e.contains("does not name this ledger's operator"), "{e}");
     }

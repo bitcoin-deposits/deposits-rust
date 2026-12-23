@@ -631,12 +631,12 @@ pub async fn clock(
 }
 
 /// Ask for no address or invoice to pay into a ledger whose quorum's term is over: what is paid there is
-/// not credited before a new quorum sits ([`clock::quorum_ended`]).
+/// not credited before a new quorum sits ([`clock::quorum_ended`]). The height it went by, when it sits.
 pub async fn quorum_still_sits(
     transport: &deposits_nostr::NostrTransport,
     ledger_id: &str,
     deposit_id: &[u8; 16],
-) -> Result<(), String> {
+) -> Result<u32, String> {
     let view = ledger_view(transport, ledger_id).await;
     let ledger = view.require("pay into it").map_err(|e| e.to_string())?;
     let end = ledger.state.quorum_expiry;
@@ -644,9 +644,10 @@ pub async fn quorum_still_sits(
         Some(tip) => tip,
         None => operator_tip(transport, ledger_id, deposit_id).await,
     };
-    match clock::quorum_ended(end, view.height().max(told)) {
+    let height = view.height().max(told);
+    match clock::quorum_ended(end, height) {
         Some(why) => Err(format!("nothing to pay is asked for: {why}")),
-        None => Ok(()),
+        None => Ok(height),
     }
 }
 
@@ -971,6 +972,7 @@ pub fn offer_vouched(
     deposit_id: &[u8; 16],
     min_sats: u64,
     max_sats: u64,
+    tip: u32,
 ) -> Result<bool, Box<dyn std::error::Error>> {
     use deposits_core::signature_utils as sigs;
     let ledger = view.require("take a funding address for it")?;
@@ -1027,6 +1029,13 @@ pub fn offer_vouched(
     let now = ledger.history.last().map_or(0, |u| u.block_height);
     if deadline <= now {
         return Err(refuse(&format!("it ended at block {deadline}")));
+    }
+    // DEP-10 §Offers (`offer_term.json`): at the height the wallet goes by, the chain's newest block or
+    // `tip`, whichever is higher. A dispute that has not ended in an acquire is out of the custody
+    // reading: the operator and its members refuse for it, the wallet cannot.
+    let height = now.max(tip);
+    if let Some(why) = deposits_core::offer_term::offer_term_refusal_of(&ledger.state, height, false) {
+        return Err(refuse(&why.sentence(ledger.state.quorum_expiry, height)));
     }
     if ledger.state.quorum_members.is_empty() {
         return Ok(false);
