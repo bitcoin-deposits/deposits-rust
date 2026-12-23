@@ -476,3 +476,129 @@ async fn reveal_author_vector() {
         assert!(e.tags.iter().any(|t| t.as_slice() == want.as_slice()), "tag {want:?}");
     }
 }
+
+/// A co-disputant's thousand newer advertisements do not push another disputant's older one,
+/// naming its delegate, out of the read: each disputant's are read by themselves. Read together in
+/// one bounded request, A's delegate-signed reveal was not found by name, and under a stranger's
+/// crowded second A was judged a non-revealer (the reviewer, RUN on 5f9e6a6: "legacy=0: Ok((false,
+/// true))").
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_co_disputant_cannot_crowd_out_the_ad_naming_a_delegate() {
+    use bitcoin::hashes::{hash160, Hash};
+    let pre_a = [7u8; 32];
+    let pre_m = [8u8; 32];
+    let (c, _) = armed_by(11, hash160::Hash::hash(&pre_a).to_byte_array());
+    let l = hex::encode(c.id);
+    let now = nostr_sdk::Timestamp::now().as_u64();
+    let delegate = Keys::generate();
+    let content = serde_json::json!({
+        "member_pubkey": hex::encode(kp(11).public_key().serialize()),
+        "ledger_id": l, "preimage_hex": hex::encode(pre_a), "signature": "00".repeat(64),
+    });
+    let real = EventBuilder::new(Kind::Custom(REVEAL), content.to_string())
+        .tag(Tag::parse(["l", &l]).unwrap())
+        .tag(Tag::parse(["d", &l[..16]]).unwrap())
+        .custom_created_at((now - 10).into())
+        .sign_with_keys(&delegate)
+        .unwrap();
+    let op = |k: u8| Keys::new(nostr_sdk::SecretKey::from_slice(&kp(k).secret_key().secret_bytes()).unwrap());
+    let (op_a, op_m) = (op(11), op(13));
+    let ad_of = |k: &Keys, d: String, at: u64, delegate: Option<String>| {
+        EventBuilder::new(
+            Kind::Custom(crate::nostr::KIND_LEDGER_ADVERTISE),
+            serde_json::json!({"ledger_id": d, "delegate_pubkey": delegate}).to_string(),
+        )
+        .tag(Tag::parse(["d", &d]).unwrap())
+        .custom_created_at(at.into())
+        .sign_with_keys(k)
+        .unwrap()
+    };
+    let mut held = reveal_flood(&l, now - 10);
+    held.push(real.clone());
+    held.push(ad_of(&op_a, "ef".repeat(32), now - 5000, Some("02".to_string() + &delegate.public_key().to_hex())));
+    held.push(reveal_by(13, &l, &pre_m));
+    for i in 0..1000u64 {
+        held.push(ad_of(&op_m, format!("{i:064x}"), now - 1000 + i, None));
+    }
+    let m = node_beside(held, |_| false).await;
+    let r = m.node.nostr.read_custody_lottery_reveals(&l, &[op_a.public_key(), op_m.public_key()]).await;
+    assert!(
+        r.reveals.iter().any(|x| x.preimage_hex == hex::encode(pre_a) && x.author == delegate.public_key().to_hex()),
+        "A's reveal, by the delegate its own ad names"
+    );
+    assert!(!r.unheard.contains(&op_a.public_key()), "A's read by name finished");
+}
+
+fn tagged(tag: &str, keys: &Keys, at: u64, i: u64) -> Event {
+    EventBuilder::new(Kind::Custom(9100), format!("{i}"))
+        .tag(Tag::parse(["d", tag]).unwrap())
+        .custom_created_at(nostr_sdk::Timestamp::from(at))
+        .sign_with_keys(keys)
+        .unwrap()
+}
+
+fn of_tag(tag: &str) -> nostr_sdk::Filter {
+    nostr_sdk::Filter::new()
+        .kind(Kind::Custom(9100))
+        .custom_tag(nostr_sdk::SingleLetterTag::lowercase(nostr_sdk::Alphabet::D), [tag.to_string()])
+}
+
+async fn reader(url: &str) -> crate::nostr::NostrTransport {
+    let t = crate::nostr::NostrTransport::new(
+        bitcoin::secp256k1::SecretKey::new(&mut rand::thread_rng()),
+        vec![url.to_string()],
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    t
+}
+
+/// A relay's cap is known only from what it gave this filter in this read: not from what it gave
+/// once before (its cap dropped from 500 to 50 or 59: "events=50 finished=true has-target=false",
+/// the reviewer's RUN on 5f9e6a6), nor from what it gives another filter.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_relay_cap_that_changes_or_differs_per_filter_is_not_trusted() {
+    let now = nostr_sdk::Timestamp::now().as_u64();
+    let keys = Keys::generate();
+    let mut held: Vec<Event> = (0..700).map(|i| tagged("aaaa", &keys, now - 10_000 + i, i)).collect();
+    held.extend((0..60).map(|i| tagged("bbbb", &keys, now - 5, i)));
+    let target = tagged("bbbb", &keys, now - 50, 9999);
+    held.push(target.clone());
+    held.extend((0..40).map(|i| tagged("cccc", &keys, now - 3000 - i, i)));
+    let url = super::test_net::spawn_small_relay(held, u64::MAX, 500).await;
+    let t = reader(&url).await;
+    let r = crate::nostr::read_whole(t.fetch_client(), &of_tag("aaaa"), 5_000, 64 << 20).await.unwrap();
+    assert!(r.finished && r.events.len() == 700);
+    for c in [50usize, 59] {
+        super::test_net::cap(&url, c);
+        let r = crate::nostr::read_whole(t.fetch_client(), &of_tag("bbbb"), 5_000, 64 << 20).await.unwrap();
+        assert!(!r.finished, "cap dropped to {c}: the crowded second is not whole");
+        assert!(r.events.iter().any(|e| e.id == target.id), "cap {c}: what is below it");
+    }
+    // 50 for the crowded tag, 500 for the others
+    super::test_net::cap_by(&url, |f| {
+        Some(if serde_json::to_string(f).unwrap().contains("bbbb") { 50 } else { 500 })
+    });
+    let r = crate::nostr::read_whole(t.fetch_client(), &of_tag("aaaa"), 5_000, 64 << 20).await.unwrap();
+    assert!(r.finished && r.events.len() == 700);
+    let r = crate::nostr::read_whole(t.fetch_client(), &of_tag("bbbb"), 5_000, 64 << 20).await.unwrap();
+    assert!(!r.finished && r.events.iter().any(|e| e.id == target.id), "per filter");
+    let r = crate::nostr::read_whole(t.fetch_client(), &of_tag("cccc"), 5_000, 64 << 20).await.unwrap();
+    assert!(r.finished && r.events.len() == 40, "one a second, under a cap of 500: whole");
+}
+
+/// A relay that gives one event at a time cannot be read whole, and says so within a few dozen
+/// requests, not after one per event (16 s for 65 on 5f9e6a6).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_relay_giving_one_at_a_time_is_cannot_tell_quickly() {
+    let now = nostr_sdk::Timestamp::now().as_u64();
+    let keys = Keys::generate();
+    let held: Vec<Event> = (0..400).map(|i| tagged("dddd", &keys, now - 1000 - i, i)).collect();
+    let url = super::test_net::spawn_small_relay(held, u64::MAX, 1).await;
+    let t = reader(&url).await;
+    let from = std::time::Instant::now();
+    let r = crate::nostr::read_whole(t.fetch_client(), &of_tag("dddd"), 5_000, 64 << 20).await.unwrap();
+    assert!(!r.finished);
+    assert!(from.elapsed() < std::time::Duration::from_secs(10), "{:?}", from.elapsed());
+}

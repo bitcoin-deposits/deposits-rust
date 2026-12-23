@@ -461,6 +461,9 @@ pub fn custody_lottery_reveal_builder(
         .tag(Tag::custom(TagKind::custom("member"), [member_pubkey_hex]))
 }
 
+/// The advertisements (Kind 39100) of one disputant read for the delegate keys they name.
+pub const ADS_PER_DISPUTANT: usize = 64;
+
 /// What [`NostrTransport::read_custody_lottery_reveals`] read.
 #[derive(Debug, Default)]
 pub struct RevealRead {
@@ -472,24 +475,6 @@ pub struct RevealRead {
     pub unheard: Vec<nostr_sdk::PublicKey>,
     /// Whether everyone's read under the tag finished.
     pub everyone_whole: bool,
-}
-
-/// The most each relay (by URL) has given in one answer: a relay that gave that many gives at least
-/// that many, so a shorter answer from it is all it holds (DEP-04, "A read that must be whole").
-fn relay_caps() -> &'static std::sync::Mutex<std::collections::HashMap<String, usize>> {
-    static CAPS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, usize>>> =
-        std::sync::OnceLock::new();
-    CAPS.get_or_init(Default::default)
-}
-
-fn relay_gave(url: &str) -> usize {
-    relay_caps().lock().unwrap().get(url).copied().unwrap_or(0)
-}
-
-fn relay_learns(url: &str, n: usize) {
-    let mut caps = relay_caps().lock().unwrap();
-    let c = caps.entry(url.to_string()).or_insert(0);
-    *c = (*c).max(n);
 }
 
 /// What [`read_whole`] read. `finished`: there is no more; else the bounds given were reached.
@@ -523,19 +508,42 @@ pub async fn read_whole(
         }
         asked = true;
         let url = relay.url().to_string();
-        // What this relay is known to give in one answer: the most it has ever given (NIP-11's
-        // `max_limit` is not read: this build of nostr-relay-pool has no `nip11`). A page shorter
-        // than that is all there is; one that is not may be cut at a cap not known yet.
-        let gives = |n: usize| n < relay_gave(&url);
-        // The oldest seconds already asked for alone.
-        let mut confirmed = std::collections::HashSet::new();
+        // No relay is assumed to give any number at once, nor the same number to every filter or
+        // every time: what this relay gave this filter in this read is all that is known of its cap.
+        let mut gave = 0usize;
+        // Requests to this relay in this read, and the most it may take: one too small to read
+        // whole says so soon, not after thousands of pages.
+        let (mut reqs, most_reqs) = (0usize, 16 + 3 * max_events.div_ceil(32));
+        // The oldest seconds already asked for alone, and the sizes already probed for.
+        let (mut confirmed, mut probed) =
+            (std::collections::HashSet::new(), std::collections::HashSet::new());
         let (mut here, mut bytes) = (std::collections::HashSet::new(), 0);
         let mut until: Option<Timestamp> = None;
         let (mut page, mut starved) = (8usize, 0);
         // A page of this many was cut: never asked for again.
         let mut too_many = usize::MAX;
+        macro_rules! take {
+            ($events:expr) => {
+                for e in $events {
+                    if here.insert(e.id) {
+                        bytes += e.content.len();
+                        if seen.insert(e.id) {
+                            out.events.push(e);
+                        }
+                    }
+                }
+            };
+        }
         loop {
             if here.len() >= max_events || bytes >= max_bytes {
+                out.finished = false;
+                break;
+            }
+            if reqs >= most_reqs || (reqs >= 16 && gave <= 1) {
+                tracing::warn!(
+                    "relay {url} gives too few at once to be read whole ({gave} at most, {reqs} \
+                     requests): cannot tell"
+                );
                 out.finished = false;
                 break;
             }
@@ -545,6 +553,7 @@ pub async fn read_whole(
                 f = f.until(t);
             }
             let asked_at = std::time::Instant::now();
+            reqs += 1;
             let Ok(got) = fetch_page(&relay, f, PAGE_TIME).await else {
                 // What we gave up on is still on its way, and the next page waits behind it.
                 starved += usize::from(limit <= 1);
@@ -558,66 +567,59 @@ pub async fn read_whole(
             let Some(oldest) = got.iter().map(|e| e.created_at).min() else {
                 break;
             };
-            let (n, mut fresh) = (got.len(), false);
-            let known_short = gives(n);
-            relay_learns(&url, n);
+            let n = got.len();
+            gave = gave.max(n);
             let took = asked_at.elapsed().as_secs_f64();
             // As many as should come in half the time a page has, at the size of these.
             let fit = ((n as f64 * PAGE_TIME.as_secs_f64() / 2.0 / took.max(0.001)) as usize).max(1);
             let more = (n * 4).min(fit * 3 / 2).min(too_many - 1);
-            for e in got {
-                if here.insert(e.id) {
-                    fresh = true;
-                    bytes += e.content.len();
-                    if seen.insert(e.id) {
-                        out.events.push(e);
+            let before = here.len();
+            take!(got);
+            let fresh = here.len() > before;
+            if n < limit {
+                // Fewer than asked: all there is, or cut at a cap not known. Its oldest second,
+                // asked for alone: fewer than this relay has given this filter in one answer is all
+                // of that second. As many is either; then the filter's newest one more, from any
+                // second: if that comes, the relay gives more than the second held. Else that second
+                // may hold more than we can see. Then what is older is read on, to an empty page.
+                if confirmed.insert(oldest) {
+                    reqs += 1;
+                    let one = base.clone().limit(limit).since(oldest).until(oldest);
+                    let Ok(second) = fetch_page(&relay, one, PAGE_TIME).await else {
+                        return Err(cut("a page was cut"));
+                    };
+                    let c = second.len();
+                    take!(second);
+                    if c >= gave && probed.insert(c) {
+                        reqs += 1;
+                        let Ok(wider) = fetch_page(&relay, base.clone().limit(c + 1), PAGE_TIME).await
+                        else {
+                            return Err(cut("a page was cut"));
+                        };
+                        gave = gave.max(wider.len());
+                        take!(wider);
                     }
-                }
-            }
-            if fresh {
-                until = Some(oldest);
-                page = (limit * 4).min(512).min(fit).max(limit).min(too_many - 1);
-            } else if n < limit && known_short {
-                break;
-            } else if n < limit && confirmed.insert(oldest) {
-                // Short of what was asked, from a relay whose cap is not known to be above it: it may
-                // have been cut there. Its oldest second, asked for alone: fewer than `n` (and this
-                // relay gives `n`) is all of that second; else that second is crowded. Then what is
-                // older is read on.
-                let one = base.clone().limit(limit).since(oldest).until(oldest);
-                let Ok(second) = fetch_page(&relay, one, PAGE_TIME).await else {
-                    return Err(cut("a page was cut"));
-                };
-                relay_learns(&url, second.len());
-                if second.len() >= n {
-                    out.finished = false;
-                }
-                for e in second {
-                    if here.insert(e.id) {
-                        bytes += e.content.len();
-                        if seen.insert(e.id) {
-                            out.events.push(e);
-                        }
+                    if c >= gave {
+                        out.finished = false;
                     }
                 }
                 if oldest.as_u64() == 0 {
                     break;
                 }
                 until = Some(oldest - 1u64);
-                page = page.min(fit).max(1);
-            } else if n < limit {
-                // That second was asked for alone already, and nothing older came: all there is.
-                break;
+            } else if fresh {
+                until = Some(oldest);
+                page = (limit * 4).min(512).min(fit).max(limit).min(too_many - 1);
             } else if limit < page {
                 out.finished = false; // our own bound
                 break;
-            } else if n == limit && more > n {
+            } else if more > n {
                 // One second fills the page: anyone can date as many events into it as they like,
                 // and what else is in it must not be passed over.
                 page = more;
             } else {
-                // The relay gives no more of it (500 or so at most, whatever is asked), or more
-                // would not come in time: what is older is read, and the gap is said.
+                // The relay gives no more of it, or more would not come in time: what is older is
+                // read, and the gap is said.
                 out.finished = false;
                 if oldest.as_u64() == 0 {
                     break;
@@ -4477,14 +4479,15 @@ impl NostrTransport {
         let kind = Kind::Custom(KIND_CUSTODY_LOTTERY_REVEAL);
         let mut out = RevealRead::default();
         let mut delegates: Vec<(nostr_sdk::PublicKey, nostr_sdk::PublicKey)> = Vec::new();
-        let mut ads_read = true;
-        if !authors.is_empty() {
-            let ads = Filter::new()
-                .kind(Kind::Custom(KIND_LEDGER_ADVERTISE))
-                .authors(authors.iter().copied());
-            match read_whole(&self.client, &ads, 64 * authors.len(), 16 << 20).await {
+        // Each disputant's advertisements by themselves, each with its own bound: read together, a
+        // co-disputant's thousand newer ads pushed another's older one, naming its delegate, past
+        // the bound (the reviewer, 5f9e6a6). One's own heap buries only one's own.
+        let mut ads_failed: Vec<nostr_sdk::PublicKey> = Vec::new();
+        for a in authors {
+            let ads = Filter::new().kind(Kind::Custom(KIND_LEDGER_ADVERTISE)).author(*a);
+            match read_whole(&self.client, &ads, ADS_PER_DISPUTANT, 16 << 20).await {
                 Ok(read) => {
-                    for e in read.events {
+                    for e in read.events.into_iter().filter(|e| e.pubkey == *a) {
                         // Only its `delegate_pubkey` (33-byte hex), whatever else the ad holds.
                         let ad = serde_json::from_str::<serde_json::Value>(&e.content).ok();
                         let d = (ad.as_ref().and_then(|a| a.get("delegate_pubkey")))
@@ -4492,14 +4495,15 @@ impl NostrTransport {
                             .and_then(|d| hex::decode(d).ok())
                             .filter(|b| b.len() == 33)
                             .and_then(|b| nostr_sdk::PublicKey::from_slice(&b[1..]).ok());
-                        if let Some(d) = d.filter(|d| !delegates.contains(&(e.pubkey, *d))) {
-                            delegates.push((e.pubkey, d));
+                        if let Some(d) = d.filter(|d| !delegates.contains(&(*a, *d))) {
+                            delegates.push((*a, d));
                         }
                     }
+                    // more than its bound: its own loss
                 }
                 Err(e) => {
-                    ads_read = false;
-                    tracing::warn!("disputants' advertisements unread: {e}");
+                    ads_failed.push(*a);
+                    tracing::warn!("advertisements of disputant {a} unread: {e}");
                 }
             }
         }
@@ -4508,7 +4512,7 @@ impl NostrTransport {
             names.extend(delegates.iter().filter(|(o, _)| o == a).map(|(_, d)| *d));
             let (reveals, cut) = self.read_custody_lottery_reveals_by(ledger_id, &names).await;
             // An unread advertisement may name a delegate this read missed.
-            if cut || !ads_read {
+            if cut || ads_failed.contains(a) {
                 out.unheard.push(*a);
             }
             out.reveals.extend(reveals);
@@ -4887,6 +4891,16 @@ impl NostrTransport {
         {
             if let Some(signer) = self.signer.lock().ok().and_then(|g| g.clone()) {
                 return sign_with(&*signer, builder);
+            }
+        }
+        // No signer: only if our own key is the operator's (a wallet, a tool, a test transport).
+        // A daemon whose operator is another key and signs under its messaging key publishes,
+        // say, a reveal nobody finds by the operator's name (finding 110): an error, not that.
+        if let Some(op) = *self.operator_pubkey.lock().unwrap() {
+            if op != self.keys.public_key() {
+                return Err(Error::Nostr(
+                    "no operator signer: refusing to sign as the operator with another key".into(),
+                ));
             }
         }
         builder
