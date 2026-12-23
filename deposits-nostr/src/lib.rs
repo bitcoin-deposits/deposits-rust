@@ -2999,6 +2999,38 @@ impl NostrTransport {
             .await
     }
 
+    /// The signed event [`Self::send_ledger_request`] would send, not sent: to send again as it is
+    /// (a resend of one request is one event, with one id), by [`Self::send_signed_ledger_request`].
+    pub fn signed_ledger_request(
+        &self,
+        ledger_id: &str,
+        action: &str,
+        params: serde_json::Value,
+    ) -> Result<Event, Error> {
+        let content = serde_json::to_string(&params)
+            .map_err(|e| Error::Serialization(format!("Failed to serialize params: {}", e)))?;
+        EventBuilder::new(Kind::Custom(KIND_LEDGER_REQUEST), &content)
+            .tag(Tag::custom(
+                TagKind::SingleLetter(TAG_LEDGER_REQ),
+                [ledger_id],
+            ))
+            .tag(Tag::custom(TagKind::custom("action"), [action]))
+            .sign_with_keys(&self.keys)
+            .map_err(|e| Error::Nostr(format!("Failed to sign event: {}", e)))
+    }
+
+    /// Send `event`, a ledger request on `ledger_id` signed by [`Self::signed_ledger_request`],
+    /// listening for its answer first; returns its event id.
+    pub async fn send_signed_ledger_request(&self, ledger_id: &str, event: Event) -> Result<String, Error> {
+        let event_id = event.id.to_hex();
+        self.await_from(&event_id, ledger_id);
+        self.subscribe_to_response(&event_id).await?;
+        self.send_event_with_timeout(event)
+            .await
+            .map_err(|e| Error::Nostr(format!("Failed to send request: {}", e)))?;
+        Ok(event_id)
+    }
+
     /// Like `send_ledger_request` but with a DEP-04 subkey delegation
     /// attached to the outgoing event. When `subkey_credential` is
     /// `Some((account_xonly_hex, attestation_sig_hex))` we add `["v",

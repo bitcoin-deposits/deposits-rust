@@ -147,18 +147,24 @@ fn receive_witness_vector_sequences() {
     let mut wrong = Vec::new();
     for c in seqs {
         let dir = tempfile::tempdir().unwrap();
-        let mut nonces = super::receive_nonces::ReceiveNonces::open(Some(dir.path())).unwrap();
+        let open = || {
+            super::receive_nonces::ReceiveNonces::open(Some(dir.path()))
+                .unwrap()
+                .compacting_always()
+        };
+        // two operator instances on the one data dir (`instance`)
+        let mut nonces = [open(), open()];
         let ledger = c["ledger_id"].as_str().unwrap();
         let deposit = c["deposit_id"].as_str().unwrap();
         for (i, st) in c["steps"].as_array().unwrap().iter().enumerate() {
             if st["restart_before"].as_bool().unwrap() {
-                nonces = super::receive_nonces::ReceiveNonces::open(Some(dir.path())).unwrap();
+                nonces = [open(), open()];
             }
             let height = st["height"].as_u64().unwrap() as u32;
             let w = &st["receive_witness"];
             let refused = deposits_core::receive_witness_vector::refusal(c, &st["request"], w, height);
             let ok = refused.is_none()
-                && nonces
+                && nonces[st["instance"].as_u64().unwrap() as usize]
                     .spend(
                         ledger,
                         deposit,
@@ -186,4 +192,52 @@ async fn deposit_open_keeps_what_the_owner_asked() {
             asks
         );
     }
+}
+
+/// One signed request delivered twice (a relay's redelivery, or a resend past the operator's
+/// memory of the event ids it has handled) makes one invoice: the second delivery finds the
+/// witness's nonce spent. And an unchanged resend through the relay is one event: the same
+/// event id, handled once, its answer fetched again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_request_delivered_twice_makes_one_invoice() {
+    let (lnd, _one) = super::ln_settle_tests::fake_lnd().await;
+    let l = ledger_with(true).await;
+    let asked = ReceiveRequest::Invoice { amount_msats: 1000 };
+    let p = with(
+        serde_json::json!({"deposit_id": hex::encode(dep(BOB)), "amount_msats": 1000}),
+        witness(&l, BOB, asked, 40),
+    );
+    let mut req = super::acquisition_tests::request("make_invoice", &l.id, p.clone());
+    req.event_id = "ab".repeat(32);
+    let before = lnd.lock().unwrap().invoices_added.len();
+    let (ok, _, e) = l.op.node.process_make_invoice_request(&req).await;
+    assert!(ok, "the first delivery: {e:?}");
+    let (ok, _, e) = l.op.node.process_make_invoice_request(&req).await;
+    assert!(!ok, "the second delivery is refused");
+    assert!(e.as_deref().unwrap_or("").contains("used already"), "{e:?}");
+    assert_eq!(lnd.lock().unwrap().invoices_added.len() - before, 1, "one invoice");
+    // through the relay: the same signed event, twice
+    let t = crate::nostr::NostrTransport::new(kp(0x31).secret_key(), vec![l.net.relay.clone()])
+        .await
+        .unwrap();
+    let p2 = with(
+        serde_json::json!({"deposit_id": hex::encode(dep(BOB)), "amount_msats": 1000}),
+        witness(&l, BOB, asked, 41),
+    );
+    let ev = t.signed_ledger_request(&l.id, "make_invoice", p2).unwrap();
+    let before = lnd.lock().unwrap().invoices_added.len();
+    for _ in 0..2 {
+        t.send_signed_ledger_request(&l.id, ev.clone()).await.unwrap();
+    }
+    let id = ev.id.to_hex();
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(25);
+    let mut answer = None;
+    while answer.is_none() && std::time::Instant::now() < end {
+        let _ = t.process_events_with_timeout(20).await;
+        answer = t.fetch_response(&id).await.ok().flatten();
+    }
+    let answer = answer.expect("an answer");
+    assert!(answer.success, "{:?}", answer.error);
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    assert_eq!(lnd.lock().unwrap().invoices_added.len() - before, 1, "one invoice for one event");
 }

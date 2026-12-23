@@ -142,10 +142,15 @@ impl Dep16Authorizer {
     }
 }
 
+/// DEP-08: a receive witness needs this many blocks to go before its expiry, and an operator keeps
+/// its spent nonce this many blocks past it, so a reorganisation of up to twice this depth (DEP-02's
+/// 6) takes no witness twice.
+pub const RECEIVE_REORG_MARGIN: u32 = 6;
+
 /// DEP-08 §Receive authorization: why the `receive_witness` a request carries (`None`: it carries none)
 /// does not let the deposit of `descriptor` and `deposit_id` receive what `scope` names at `tip`, or
 /// `None` when it does. Refused when it is missing, has not the shape of a [`ReceiveWitness`], has
-/// expired (`expiry < tip`), expires past `tip + window` (the quorum's `max_op_expiry_blocks`: an
+/// expires too soon (`expiry < tip + RECEIVE_REORG_MARGIN`), expires past `tip + window` (the quorum's `max_op_expiry_blocks`: an
 /// operator keeps a spent nonce until its expiry, and none for ever), or does not satisfy the
 /// descriptor reading `readings`. Whether its nonce was spent already is the operator's to say. The
 /// one judgement every request handler makes, pinned by the shared vector `receive_witness.json`
@@ -170,10 +175,10 @@ pub fn receive_refusal(
             ))
         }
     };
-    if witness.expiry < tip {
+    if u64::from(witness.expiry) < u64::from(tip) + u64::from(RECEIVE_REORG_MARGIN) {
         return Some(format!(
-            "the receive_witness expired (expiry {} < tip {})",
-            witness.expiry, tip
+            "the receive_witness expires too soon (expiry {} < tip {} + {})",
+            witness.expiry, tip, RECEIVE_REORG_MARGIN
         ));
     }
     if u64::from(witness.expiry) > u64::from(tip) + u64::from(window) {

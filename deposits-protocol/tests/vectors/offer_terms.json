@@ -1,0 +1,177 @@
+{
+"description": "DEP-10 \u00a7Offers: the terms of a make_offer. max_sats, min_sats and blocks_valid are JSON integers with 1 <= min_sats < max_sats <= floor((2^64-1)/1000) and 1 <= blocks_valid <= 2^32-1; a request missing one, or with one out of range, is refused, never cut or defaulted. (The lifetime of 1008 blocks is the operator's policy, judged after.) Written by hand in cl-deposits; judged by cf:offer-terms-refusal and deposits-core offer_terms_refusal.",
+"cases": [
+{
+"name": "ordinary",
+"max_sats": 2000,
+"min_sats": 1000,
+"blocks_valid": 144,
+"accepted": true
+},
+{
+"name": "blocks_valid 1",
+"max_sats": 2000,
+"min_sats": 1000,
+"blocks_valid": 1,
+"accepted": true
+},
+{
+"name": "blocks_valid 0",
+"max_sats": 2000,
+"min_sats": 1000,
+"blocks_valid": 0,
+"accepted": false
+},
+{
+"name": "blocks_valid 2^32-1",
+"max_sats": 2000,
+"min_sats": 1000,
+"blocks_valid": 4294967295,
+"accepted": true
+},
+{
+"name": "blocks_valid 2^32",
+"max_sats": 2000,
+"min_sats": 1000,
+"blocks_valid": 4294967296,
+"accepted": false
+},
+{
+"name": "blocks_valid 2^32+1",
+"max_sats": 2000,
+"min_sats": 1000,
+"blocks_valid": 4294967297,
+"accepted": false
+},
+{
+"name": "blocks_valid 2^32+144, which a 32-bit cut makes 144",
+"max_sats": 2000,
+"min_sats": 1000,
+"blocks_valid": 4294967440,
+"accepted": false
+},
+{
+"name": "blocks_valid 2^64",
+"max_sats": 2000,
+"min_sats": 1000,
+"blocks_valid": 18446744073709551616,
+"accepted": false
+},
+{
+"name": "blocks_valid negative",
+"max_sats": 2000,
+"min_sats": 1000,
+"blocks_valid": -1,
+"accepted": false
+},
+{
+"name": "blocks_valid fractional",
+"max_sats": 2000,
+"min_sats": 1000,
+"blocks_valid": 144.5,
+"accepted": false
+},
+{
+"name": "blocks_valid a string",
+"max_sats": 2000,
+"min_sats": 1000,
+"blocks_valid": "144",
+"accepted": false
+},
+{
+"name": "no blocks_valid",
+"max_sats": 2000,
+"min_sats": 1000,
+"accepted": false
+},
+{
+"name": "no min_sats",
+"max_sats": 2000,
+"blocks_valid": 144,
+"accepted": false
+},
+{
+"name": "no max_sats",
+"min_sats": 1000,
+"blocks_valid": 144,
+"accepted": false
+},
+{
+"name": "min_sats 0",
+"max_sats": 2000,
+"min_sats": 0,
+"blocks_valid": 144,
+"accepted": false
+},
+{
+"name": "min_sats 1",
+"max_sats": 2000,
+"min_sats": 1,
+"blocks_valid": 144,
+"accepted": true
+},
+{
+"name": "min_sats equal to max_sats",
+"max_sats": 2000,
+"min_sats": 2000,
+"blocks_valid": 144,
+"accepted": false
+},
+{
+"name": "min_sats above max_sats",
+"max_sats": 2000,
+"min_sats": 2001,
+"blocks_valid": 144,
+"accepted": false
+},
+{
+"name": "max_sats the largest whose msats fit 64 bits",
+"max_sats": 18446744073709551,
+"min_sats": 1,
+"blocks_valid": 144,
+"accepted": true
+},
+{
+"name": "max_sats one more",
+"max_sats": 18446744073709552,
+"min_sats": 1,
+"blocks_valid": 144,
+"accepted": false
+},
+{
+"name": "max_sats 2^64",
+"max_sats": 18446744073709551616,
+"min_sats": 1,
+"blocks_valid": 144,
+"accepted": false
+},
+{
+"name": "max_sats negative",
+"max_sats": -5,
+"min_sats": 1,
+"blocks_valid": 144,
+"accepted": false
+},
+{
+"name": "max_sats fractional",
+"max_sats": 2000.5,
+"min_sats": 1,
+"blocks_valid": 144,
+"accepted": false
+},
+{
+"name": "min_sats fractional",
+"max_sats": 2000,
+"min_sats": 1.5,
+"blocks_valid": 144,
+"accepted": false
+},
+{
+"name": "min_sats 2^32+1",
+"max_sats": 8589934592,
+"min_sats": 4294967297,
+"blocks_valid": 144,
+"accepted": true
+}
+]
+}

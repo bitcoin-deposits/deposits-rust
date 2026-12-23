@@ -24,7 +24,9 @@ pub mod operations;
 pub mod validity;
 
 pub use arity::MAX_EVALUATION_STEPS;
-pub use authorizer::{receive_refusal, Dep16Authorizer, ReceiveWitness, MAX_WITNESS_TRIALS};
+pub use authorizer::{
+    receive_refusal, Dep16Authorizer, ReceiveWitness, MAX_WITNESS_TRIALS, RECEIVE_REORG_MARGIN,
+};
 
 /// The calculus's surface, re-exported. Callers can spell
 /// `deposits_core::dep16::Descriptor` instead of

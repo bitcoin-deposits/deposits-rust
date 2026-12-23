@@ -525,40 +525,16 @@ impl Node {
             return (false, None, Some(format!("offer refused: {why}")));
         }
 
-        // Extract required parameters
-        let max_sats = match request.params.get("max_sats").and_then(|v| v.as_u64()) {
-            Some(v) => v,
-            None => return (false, None, Some("Missing max_sats parameter".to_string())),
-        };
-        // In millisats it would wrap, in a release build, and pass the limit on one deposit, which is
-        // not looked at again when the payment is credited.
-        let Some(max_msats) = max_sats.checked_mul(1000) else {
-            return (false, None, Some("max_sats is too large".to_string()));
-        };
-
-        let min_sats = match request.params.get("min_sats").and_then(|v| v.as_u64()) {
-            Some(v) => v,
-            None => return (false, None, Some("Missing min_sats parameter".to_string())),
-        };
-
-        let blocks_valid = match request.params.get("blocks_valid").and_then(|v| v.as_u64()) {
-            Some(v) => v as u32,
-            None => {
-                return (
-                    false,
-                    None,
-                    Some("Missing blocks_valid parameter".to_string()),
-                )
-            }
-        };
-
-        if min_sats >= max_sats {
-            return (
-                false,
-                None,
-                Some("min_sats must be less than max_sats".to_string()),
-            );
+        // The terms, in range or refused: never cut to fit (DEP-10 §Offers, `offer_terms.json`).
+        if let Some(why) = deposits_core::operation_validation::offer_terms_refusal(&request.params) {
+            return (false, None, Some(why));
         }
+        let term = |k: &str| request.params[k].as_u64().unwrap_or_default();
+        let max_sats = term("max_sats");
+        // in range: max_sats * 1000 fits
+        let max_msats = max_sats * 1000;
+        let min_sats = term("min_sats");
+        let blocks_valid = term("blocks_valid") as u32;
 
         // Fetch the advertisement to get fee minimums
         let advertisement = match self
@@ -659,12 +635,7 @@ impl Node {
             deposits_core::dep16::operations::ReceiveRequest::Offer {
                 max_sats,
                 min_sats,
-                // what was asked, not its 32-bit cut: what the wallet signed
-                blocks_valid: request
-                    .params
-                    .get("blocks_valid")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(u64::from(blocks_valid)),
+                blocks_valid: u64::from(blocks_valid),
                 descriptor: &descriptor,
             },
             request,

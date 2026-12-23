@@ -47,7 +47,7 @@ async fn an_amount_that_wraps_is_refused() {
             .process_make_offer_request(&request("make_offer", &id, offer))
             .await;
         assert!(!ok);
-        assert_eq!(e.unwrap(), "max_sats is too large");
+        assert!(e.as_deref().unwrap().starts_with("max_sats must be an integer"), "{e:?}");
 
         let invoice = serde_json::json!({ "descriptor": descriptor, "amount_sats": sats });
         let (ok, _, e) = op
