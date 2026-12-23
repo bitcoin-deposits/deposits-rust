@@ -1262,10 +1262,10 @@ impl crate::node::Node {
         };
         let now = std::sync::Arc::new((updates, manifests));
         let mut judged = self
-            .judge_with(lid, &now, tx, height, first.is_none())
+            .judge_with(lid, &now, tx, height, first.is_none(), asker)
             .await;
         if let (Some(first), Judged::Unknown(_)) = (&first, judged) {
-            judged = self.judge_with(lid, first, tx, height, true).await;
+            judged = self.judge_with(lid, first, tx, height, true, asker).await;
         }
         let mut open = open_questions().lock().unwrap();
         match judged {
@@ -1414,18 +1414,37 @@ impl crate::node::Node {
         }
     }
 
-    /// Whether `tx` spends the vault of `ledger_id` that we are seated on: our own replica's latest
-    /// `QuorumBegin` names us among its members and `tx` takes its outpoint. What a relay serves of
-    /// a ledger counts for nothing here, so nobody seats us on a vault of theirs to jump the line.
+    /// Whether `tx` spends a vault of `ledger_id` that we are seated on: the `QuorumBegin` of our
+    /// own replica whose vault `tx` takes names us among its members. Not the latest one's
+    /// members: a vault stolen before a rotation confirms is the old quorum's, whoever the new one
+    /// seats. What a relay serves of a ledger counts for nothing here, so nobody seats us on a
+    /// vault of theirs to jump the line.
     pub(crate) fn seated_on_spent_vault(&self, ledger_id: &str, tx: &Transaction) -> bool {
         let Some(ledger) = self.handler.ledgers.lock().unwrap().get(ledger_id).cloned() else {
             return false;
         };
         let l = ledger.read().unwrap();
-        let seated = l.state.quorum_members.iter().any(|m| m.pubkey == self.node_id);
-        seated
-            && super::vault_watch::current_vault(&l.history)
-                .is_some_and(|(v, _)| tx.input.iter().any(|i| i.previous_output == v))
+        let custody = deposits_core::custody::Custody::of(&l.history);
+        let spent = |v: OutPoint| tx.input.iter().any(|i| i.previous_output == v);
+        (l.history.iter())
+            .filter(|u| custody.as_ref().is_none_or(|c| c.on_chain(u)))
+            .filter_map(|u| LedgerOperation::tlv_decode(&u.message).ok())
+            .any(|op| match op {
+                LedgerOperation::QuorumBegin {
+                    new_outpoint_txid,
+                    new_outpoint_vout,
+                    rotation_rungs,
+                    quorum_members,
+                    ..
+                } => {
+                    let vaults = std::iter::once(new_outpoint_txid).chain(rotation_rungs.iter().copied());
+                    let ours = quorum_members.iter().any(|m| m.pubkey == self.node_id);
+                    ours && vaults
+                        .map(|t| OutPoint::new(bitcoin::Txid::from_byte_array(t), new_outpoint_vout))
+                        .any(spent)
+                }
+                _ => false,
+            })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1436,6 +1455,7 @@ impl crate::node::Node {
         tx: &Transaction,
         height: Option<u32>,
         try_outcomes: bool,
+        asker: Asker,
     ) -> Judged {
         let (updates, manifests) = published;
         let (chain, network) = (self.wallet.chain_backend(), self.wallet.network());
@@ -1452,6 +1472,7 @@ impl crate::node::Node {
         let id_log = ledger_id.to_string();
         let place = Place {
             ledger: lid,
+            own: asker != Asker::Proof,
             seated: self.seated_on_spent_vault(&ledger_id, &tx),
         };
         let evidence = {
@@ -1601,14 +1622,24 @@ pub(super) enum Waits {
 }
 
 /// A spend and what it is judged by.
-type Evidence = (bitcoin::Txid, [u8; 32]);
+pub(super) type Evidence = (bitcoin::Txid, [u8; 32]);
 
-/// Who a spend's outcomes are tried for: the ledger whose vault it spent, and whether we are seated on
-/// that vault (our own replica's latest `QuorumBegin` names us and the spend takes its outpoint).
+/// Who a spend's outcomes are tried for: the ledger whose vault it spent; whether the question is
+/// our own (the vault watch's, on what our replica and the relay hold) or a stranger's (a proof
+/// received, built on what its sender chose); and whether we are seated on the vault it spent (a
+/// member of the `QuorumBegin` whose vault it is, by our own replica).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Place {
     pub ledger: [u8; 32],
+    pub own: bool,
     pub seated: bool,
+}
+
+impl Place {
+    /// Only our own question of a vault we are seated on goes first.
+    fn first(&self) -> bool {
+        self.own && self.seated
+    }
 }
 
 /// At most this many spends wait for strangers' vaults, all ledgers together.
@@ -1622,6 +1653,8 @@ struct Job {
     evidence: Evidence,
     place: Place,
     outcomes: Outcomes,
+    /// It took an older question's place: it is tried before another takes its own.
+    replaced: bool,
 }
 
 /// The spends whose outcomes wait to be tried, the one being tried, and what those tried came to.
@@ -1667,26 +1700,33 @@ impl OutcomeQueue {
             return TRYING;
         }
         let outcomes: Outcomes = Box::new(outcomes);
-        // the spend's older question gives way to this one, where it waits
-        if let Some(i) = s.waiting.iter().position(|j| j.evidence.0 == evidence.0) {
+        // The spend's older question of the same asker gives way to this one where it waits, once:
+        // one that has given way is tried before it gives way again. Ours never gives way to a
+        // stranger's, nor does a stranger's inherit our place.
+        let same = |j: &Job| j.evidence.0 == evidence.0 && j.place.own == place.own;
+        if let Some(i) = s.waiting.iter().position(same) {
+            if s.waiting[i].replaced {
+                return TRYING;
+            }
             let old = s.waiting.remove(i).expect("found");
-            let place = Place {
-                seated: place.seated || old.place.seated,
-                ..place
-            };
             s.enqueue(Job {
                 evidence,
-                place,
+                place: Place {
+                    seated: place.seated || old.place.seated,
+                    ..place
+                },
                 outcomes,
+                replaced: true,
             });
-        } else if place.seated {
+        } else if place.first() {
             s.enqueue(Job {
                 evidence,
                 place,
                 outcomes,
+                replaced: false,
             });
         } else {
-            let strangers = s.waiting.iter().filter(|j| !j.place.seated);
+            let strangers = s.waiting.iter().filter(|j| !j.place.first());
             let (all, of_ledger) = strangers.fold((0, 0), |(a, l), j| {
                 (a + 1, l + usize::from(j.place.ledger == place.ledger))
             });
@@ -1697,6 +1737,7 @@ impl OutcomeQueue {
                 evidence,
                 place,
                 outcomes,
+                replaced: false,
             });
         }
         if !s.working {
@@ -1742,6 +1783,13 @@ impl OutcomeQueue {
         !s.working && s.waiting.is_empty() && s.running.is_none()
     }
 
+    /// What waits, in the order it will be tried: each question's evidence and place.
+    #[cfg(test)]
+    pub(crate) fn waiting_questions(&self) -> Vec<(Evidence, Place)> {
+        let s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        s.waiting.iter().map(|j| (j.evidence, j.place)).collect()
+    }
+
     /// The spends waiting, in the order they will be tried.
     #[cfg(test)]
     pub(crate) fn waiting(&self) -> Vec<bitcoin::Txid> {
@@ -1754,8 +1802,8 @@ impl QueueState {
     /// Into the line: a spend of a vault we are seated on after the others of ours, before every
     /// stranger's.
     fn enqueue(&mut self, job: Job) {
-        let at = if job.place.seated {
-            self.waiting.iter().take_while(|j| j.place.seated).count()
+        let at = if job.place.first() {
+            self.waiting.iter().take_while(|j| j.place.first()).count()
         } else {
             self.waiting.len()
         };

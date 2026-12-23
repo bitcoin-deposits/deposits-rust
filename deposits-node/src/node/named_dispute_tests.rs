@@ -1175,7 +1175,7 @@ async fn a_challenge_brings_an_old_manifest_back_by_digest() {
             let h = Some(r.height);
             let v = judge
                 .node
-                .judge_with(enter.ledger_id, &published, &tx, h, true)
+                .judge_with(enter.ledger_id, &published, &tx, h, true, super::confiscation_rebuild::Asker::Watch)
                 .await;
             excused.push(v == super::confiscation_rebuild::Judged::Yes);
         }
