@@ -68,6 +68,60 @@ impl super::Node {
     }
 
     /// [`crate::handler::DepositsHandler::key_on`].
+    /// Which form of our key the P2WPKH script `spk` pays, if either. A ledger that names us in
+    /// the form our key does not have pays us there: the change of a respectful confiscation goes
+    /// to hash160 of the operator's 33 bytes as written (DEP-03 §Confiscation).
+    pub(crate) fn own_p2wpkh_form(&self, spk: &bitcoin::Script) -> Option<PublicKey> {
+        let mut other = self.node_id.serialize();
+        other[0] ^= 1;
+        [Some(self.node_id), PublicKey::from_slice(&other).ok()]
+            .into_iter()
+            .flatten()
+            .find(|k| {
+                spk == bitcoin::ScriptBuf::new_p2wpkh(&bitcoin::CompressedPublicKey(*k).wpubkey_hash())
+                    .as_script()
+            })
+    }
+
+    /// The witness that spends input `index` of `tx`, a P2WPKH output of our key in either form
+    /// (`prevout`), or why we cannot: the output is not ours.
+    pub(crate) fn own_p2wpkh_witness(
+        &self,
+        tx: &bitcoin::Transaction,
+        index: usize,
+        prevout: &bitcoin::TxOut,
+    ) -> Result<bitcoin::Witness, String> {
+        use bitcoin::sighash::{EcdsaSighashType, SighashCache};
+        use deposits_signer_api::{SigPurpose, SignContext};
+        let Some(key) = self.own_p2wpkh_form(&prevout.script_pubkey) else {
+            return Err("not a P2WPKH output of our key".to_string());
+        };
+        let h = SighashCache::new(tx)
+            .p2wpkh_signature_hash(index, &prevout.script_pubkey, prevout.value, EcdsaSighashType::All)
+            .map_err(|e| format!("sighash: {e}"))?;
+        let mut h: [u8; 32] = *h.as_ref();
+        if key != self.node_id {
+            // The other form's secret is ours negated, and the signer holds ours. A signature
+            // (r, s) by d over -z is one by -d over z: s = k^-1(-z + r d), so
+            // s^-1 (z G + r (-d) G) = -k G, whose x is r.
+            h = bitcoin::secp256k1::SecretKey::from_slice(&h)
+                .map_err(|e| format!("sighash: {e}"))?
+                .negate()
+                .secret_bytes();
+        }
+        let sig = self
+            .handler
+            .signer
+            .ecdsa_sign_sighash(&SignContext::no_ledger(SigPurpose::OnchainSighash), &h)
+            .map_err(|e| format!("sighash sign: {e}"))?;
+        let mut der = sig.serialize_der().to_vec();
+        der.push(EcdsaSighashType::All as u8);
+        let mut w = bitcoin::Witness::new();
+        w.push(&der);
+        w.push(key.serialize());
+        Ok(w)
+    }
+
     pub(crate) fn key_on(&self, ledger_id: &str) -> PublicKey {
         self.handler.key_on(ledger_id)
     }

@@ -1148,9 +1148,9 @@ impl Node {
                     .wallet
                     .splice_prevout(stxid, svout, self.deposit_depth())
                     .map_err(Error::Protocol)?;
-                let ours = bitcoin::CompressedPublicKey(wallet_key);
                 // DEP-20 §8.3: a migration output sits at the vault's own script.
-                if prevout.script_pubkey != bitcoin::ScriptBuf::new_p2wpkh(&ours.wpubkey_hash())
+                // Our key in either form: a ledger that named us in the other one paid us there.
+                if self.own_p2wpkh_form(&prevout.script_pubkey).is_none()
                     && prevout.script_pubkey != prev_script_pubkey
                 {
                     return Err(Error::Protocol(
@@ -1567,29 +1567,9 @@ impl Node {
             if splice_vault {
                 tx.input[1].witness = witness_for(i, true);
             } else if let Some((_, _, prevout)) = &plan.splice {
-                use bitcoin::sighash::{EcdsaSighashType, SighashCache};
-                let h = SighashCache::new(&tx)
-                    .p2wpkh_signature_hash(
-                        1,
-                        &prevout.script_pubkey,
-                        prevout.value,
-                        EcdsaSighashType::All,
-                    )
-                    .map_err(|e| Error::Protocol(format!("splice sighash: {}", e)))?;
-                let sig = self
-                    .handler
-                    .signer
-                    .ecdsa_sign_sighash(
-                        &SignContext::no_ledger(SigPurpose::OnchainSighash),
-                        h.as_ref(),
-                    )
-                    .map_err(|e| Error::Protocol(format!("splice sighash sign: {}", e)))?;
-                let mut der = sig.serialize_der().to_vec();
-                der.push(EcdsaSighashType::All as u8);
-                let mut w = Witness::new();
-                w.push(&der);
-                w.push(wallet_key.serialize());
-                tx.input[1].witness = w;
+                tx.input[1].witness = self
+                    .own_p2wpkh_witness(&tx, 1, prevout)
+                    .map_err(|e| Error::Protocol(format!("splice: {e}")))?;
             }
             signed.push(tx);
         }

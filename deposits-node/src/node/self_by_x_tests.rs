@@ -630,3 +630,92 @@ async fn a_02_member_seated_as_03_wins_and_acquires_under_its_seat() {
 async fn a_03_member_seated_as_02_wins_and_acquires_under_its_seat() {
     wins(true).await;
 }
+
+/// Whether `witness` spends the P2WPKH `prevout` as input `index` of `tx`: the key it shows is the
+/// one the output commits to, and its ECDSA signature is that key's over the BIP-143 digest.
+fn spends_p2wpkh(tx: &bitcoin::Transaction, index: usize, prevout: &bitcoin::TxOut, witness: &bitcoin::Witness) -> bool {
+    use bitcoin::sighash::{EcdsaSighashType, SighashCache};
+    let (Some(sig), Some(key)) = (witness.nth(0), witness.nth(1)) else { return false };
+    let Ok(key) = bitcoin::CompressedPublicKey::from_slice(key) else { return false };
+    if prevout.script_pubkey != bitcoin::ScriptBuf::new_p2wpkh(&key.wpubkey_hash()) {
+        return false;
+    }
+    let Ok(sig) = bitcoin::ecdsa::Signature::from_slice(sig) else { return false };
+    let h = SighashCache::new(tx)
+        .p2wpkh_signature_hash(index, &prevout.script_pubkey, prevout.value, EcdsaSighashType::All)
+        .unwrap();
+    let msg = bitcoin::secp256k1::Message::from_digest(*h.as_ref());
+    let mut s = sig.signature;
+    s.normalize_s();
+    bitcoin::secp256k1::Secp256k1::verification_only().verify_ecdsa(&msg, &s, &key.0).is_ok()
+}
+
+/// DEP-03 §Confiscation: a respectful confiscation pays its change to P2WPKH(hash160(the
+/// operator's 33 bytes as the ledger writes them)) (`build_confiscation_tx`). A custodian the
+/// ledger names in the form its own key does not have (it acquired under its seat) is paid to
+/// the hash of that form: an output that takes that form's 33 bytes in the witness and an ECDSA
+/// signature by the negated secret. The node spends the change under either form.
+async fn the_change_of_a_respectful_confiscation(flipped: bool) {
+    use deposits_core::tapscript_reserves::{build_confiscation_tx, ConfiscationTxParams};
+    let net = TestNet::new(100).await;
+    let node = net.node(11).await;
+    let me = node.pk();
+    let named = if flipped { flip(&me) } else { me };
+    let vault = bitcoin::OutPoint { txid: { use bitcoin::hashes::Hash; bitcoin::Txid::from_byte_array([7; 32]) }, vout: 0 };
+    let confiscation = build_confiscation_tx(&ConfiscationTxParams {
+        vault: (vault, 1_000_000),
+        swept: Vec::new(),
+        lottery_spk: bitcoin::ScriptBuf::new_p2wpkh(&bitcoin::CompressedPublicKey(kp(12).public_key()).wpubkey_hash()),
+        voters: 4,
+        lock_time: 0,
+        respectful: true,
+        obligations_sats: 100_000,
+        residue_sats: 0,
+        splice_outs: Vec::new(),
+        operator: named,
+        anchor: [9; 32],
+        feerate_sat_vb: 2,
+    });
+    let wpkh = bitcoin::CompressedPublicKey(named).wpubkey_hash();
+    let (vout, change) = confiscation
+        .output
+        .iter()
+        .enumerate()
+        .find(|(_, o)| o.script_pubkey == bitcoin::ScriptBuf::new_p2wpkh(&wpkh))
+        .map(|(i, o)| (i as u32, o.clone()))
+        .expect("a respectful confiscation pays change to the operator as the ledger names it");
+    assert!(change.value.to_sat() > 800_000);
+    // spent to anywhere
+    let spend = bitcoin::Transaction {
+        version: bitcoin::transaction::Version::TWO,
+        lock_time: bitcoin::absolute::LockTime::ZERO,
+        input: vec![bitcoin::TxIn {
+            previous_output: bitcoin::OutPoint { txid: confiscation.compute_txid(), vout },
+            ..Default::default()
+        }],
+        output: vec![bitcoin::TxOut {
+            value: change.value - bitcoin::Amount::from_sat(500),
+            script_pubkey: change.script_pubkey.clone(),
+        }],
+    };
+    let witness = node.node.own_p2wpkh_witness(&spend, 0, &change);
+    eprintln!("flipped {flipped}: {:?}", witness.as_ref().map(|w| w.len()));
+    let witness = witness.expect("the node signs for its change");
+    assert!(spends_p2wpkh(&spend, 0, &change, &witness), "and the witness spends it");
+    // nobody else's
+    let other = bitcoin::TxOut {
+        value: change.value,
+        script_pubkey: bitcoin::ScriptBuf::new_p2wpkh(&bitcoin::CompressedPublicKey(kp(12).public_key()).wpubkey_hash()),
+    };
+    assert!(node.node.own_p2wpkh_witness(&spend, 0, &other).is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_change_of_a_respectful_confiscation_is_spent_by_the_operator() {
+    the_change_of_a_respectful_confiscation(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_change_of_a_respectful_confiscation_is_spent_by_a_custodian_named_in_its_other_form() {
+    the_change_of_a_respectful_confiscation(true).await;
+}
