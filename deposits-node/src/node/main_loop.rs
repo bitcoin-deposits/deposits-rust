@@ -855,7 +855,9 @@ impl Node {
             }
         }
         // a parity copy is the update it copies: no reader picks the copy
-        (deposits_core::acceptance::one_per_update(all), newest_ts)
+        // a window need not hold the LedgerOpen: what the replica seats names the forms, as a whole read's
+        let seats = self.held_seats(ledger_id);
+        (deposits_core::acceptance::one_per_update_from(all, &seats), newest_ts)
     }
 
     /// Whether a backward reimport walk of `ledger_id` holds, whole, the branch of a winner that
@@ -1205,7 +1207,8 @@ impl Node {
         // a parity copy is the update it copies: of a set, the one the ledger's records name, so an
         // import never takes the copy for the update (review 2026-12-22: a newer copy with a
         // cosigner key flipped left a fault ledger's history without its update)
-        let mut all_fetched = deposits_core::acceptance::one_per_update(all_fetched);
+        let seats = self.held_seats(ledger_id);
+        let mut all_fetched = deposits_core::acceptance::one_per_update_from(all_fetched, &seats);
 
         if dropped_unverified > 0 {
             tracing::warn!(
@@ -1614,6 +1617,17 @@ impl Node {
     /// async (actor processes off its own task) so the in-memory chain
     /// may still trail this return value by a tick; callers using the
     /// count for "did we make progress" decisions accept that lag.
+    /// The keys the replica's own state of `ledger_id` seats (none when it holds none): what names the
+    /// forms of a read that need not hold the ledger's `LedgerOpen` (`one_per_update_from`).
+    pub(crate) fn held_seats(&self, ledger_id: &str) -> Vec<bitcoin::secp256k1::PublicKey> {
+        let arc = {
+            let ledgers = self.handler.ledgers.lock().unwrap();
+            ledgers.get(ledger_id).cloned()
+        };
+        arc.map(|a| deposits_core::acceptance::seated_keys(&a.read().unwrap().state))
+            .unwrap_or_default()
+    }
+
     pub(crate) fn catch_up_ledger_from_event_store(&self, ledger_id: &str) -> usize {
         let ledger_arc = {
             let ledgers = self.handler.ledgers.lock().unwrap();
@@ -1833,7 +1847,12 @@ impl Node {
             tokio::task::yield_now().await;
         }
 
-        Ok(self.handler.adopt_owned_updates(ledger_id, deposits_core::acceptance::one_per_update(all_fetched)))
+        // a catch-up from the replica's tip holds no LedgerOpen: the keys its state seats name the forms
+        let seats = self.held_seats(ledger_id);
+        Ok(self.handler.adopt_owned_updates(
+            ledger_id,
+            deposits_core::acceptance::one_per_update_from(all_fetched, &seats),
+        ))
     }
 
     /// Route requests the background poll found (the subscription missed them) to the same

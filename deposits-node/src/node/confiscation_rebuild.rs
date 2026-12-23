@@ -2146,6 +2146,31 @@ mod tests {
         })
     }
 
+    /// `v` with about half its updates (by `seed` and the update's chain hash, as
+    /// drivers/recorded-copies.lisp's twin mode and cl-deposits' `twinned-by`) replaced by the copy
+    /// with the operator key's parity byte flipped, where that copy verifies.
+    fn twinned(v: Vec<SignedLedgerUpdate>, seed: u64) -> Vec<SignedLedgerUpdate> {
+        use bitcoin::hashes::Hash;
+        v.into_iter()
+            .map(|u| {
+                let mut pre = u.chain_hash().to_vec();
+                pre.push(seed as u8);
+                if bitcoin::hashes::sha256::Hash::hash(&pre).to_byte_array()[0] & 1 == 0 {
+                    return u;
+                }
+                let mut b = u.operator_id.serialize();
+                b[0] ^= 1;
+                let mut c = u.clone();
+                c.operator_id = bitcoin::secp256k1::PublicKey::from_slice(&b).unwrap();
+                if c.verify_authentic().is_ok() && c.chain_hash() == u.chain_hash() {
+                    c
+                } else {
+                    u
+                }
+            })
+            .collect()
+    }
+
     /// `v` in another order: the xorshift Fisher-Yates of the recorded harness (SHUFFLE=).
     fn shuffle<T>(v: &mut [T], seed: u64) {
         let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
@@ -2320,13 +2345,20 @@ mod tests {
                 assert!(sibling.iter().all(|u| u.verify_authentic().is_ok()));
                 // before the updates, after them, and three orders more (review 2026-12-22: a
                 // judge gives the same verdict in any order)
-                for order in 0..5u64 {
+                // and three with about half the updates in their parity copy's place (review
+                // 2026-12-23: which copy a relay holds changes no verdict), through one_per_update
+                // as judge_updates hands them to every judge
+                for order in 0..8u64 {
                     let mut with = updates.clone();
                     let at = if order == 0 { 0 } else { with.len() };
                     with.splice(at..at, sibling.iter().cloned());
-                    if order > 1 {
+                    if (2..5).contains(&order) {
                         shuffle(&mut with, order);
                     }
+                    if order >= 5 {
+                        with = twinned(with, order - 4);
+                    }
+                    let with = deposits_core::acceptance::one_per_update(with);
                     let p = rebuild_matching(
                         &chain,
                         &lid,
