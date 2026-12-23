@@ -886,18 +886,9 @@ impl Node {
             }
         }
         match self.nostr.delete_ledger_advertisement(&ledger_id).await {
-            Ok(event_id) => (
-                true,
-                Some(
-                    serde_json::json!({
-                        "ledger_id": ledger_id,
-                        "advertised": false,
-                        "deletion_event": event_id,
-                    })
-                    .to_string(),
-                ),
-                None,
-            ),
+            // "advertised" is false only when every relay took the deletion and none serves the
+            // advert: a relay that refused it is named, with its reason
+            Ok(retraction) => (true, Some(retraction.reply(&ledger_id).to_string()), None),
             Err(e) => refuse(format!("retract advertisement: {}", e)),
         }
     }

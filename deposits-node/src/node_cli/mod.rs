@@ -1253,12 +1253,18 @@ pub async fn republish_ledger_advertisements(node: &Node) -> usize {
                 "Retracting advertisement for non-active ledger {}",
                 &ledger_id[..16.min(ledger_id.len())]
             );
-            if let Err(e) = node.nostr.delete_ledger_advertisement(&ledger_id).await {
-                tracing::warn!(
+            match node.nostr.delete_ledger_advertisement(&ledger_id).await {
+                Err(e) => tracing::warn!(
                     "Failed to retract advertisement for {}: {}",
                     &ledger_id[..16.min(ledger_id.len())],
                     e
-                );
+                ),
+                Ok(r) if r.advertised() => tracing::warn!(
+                    "The advertisement for {} is still served: {}",
+                    &ledger_id[..16.min(ledger_id.len())],
+                    r.reply(&ledger_id)
+                ),
+                Ok(_) => {}
             }
             continue;
         }

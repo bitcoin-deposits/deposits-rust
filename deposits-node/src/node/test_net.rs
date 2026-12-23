@@ -677,6 +677,15 @@ async fn spawn_relay_full(
                                     }
                                     // Requests are ephemeral; answers are kept, for an asker
                                     // that subscribes after they were sent (as the CLI polls).
+                                    if e.kind.as_u16() == 5 {
+                                        // NIP-09: its author's events it names by "e" are gone
+                                        let named: Vec<String> = (e.tags.iter())
+                                            .filter(|t| t.as_slice().first().map(String::as_str) == Some("e"))
+                                            .filter_map(|t| t.as_slice().get(1).cloned())
+                                            .collect();
+                                        (stored.lock().unwrap())
+                                            .retain(|s| s.pubkey != e.pubkey || !named.contains(&s.id.to_hex()));
+                                    }
                                     if e.kind.as_u16() != 20101 {
                                         stored.lock().unwrap().push((*e).clone());
                                     } else if let Some(s) = stalled().lock().unwrap().get_mut(&name) {

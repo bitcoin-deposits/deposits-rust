@@ -1005,6 +1005,8 @@ mod lasting_events;
 mod manifests;
 mod relays_gone;
 #[cfg(test)]
+mod advert_retract_tests;
+#[cfg(test)]
 mod manifests_tests;
 mod missed;
 #[cfg(test)]

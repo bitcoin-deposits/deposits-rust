@@ -1254,6 +1254,42 @@ impl AdvertisedCapabilities {
     }
 }
 
+/// What became of an advertisement's retraction ([`NostrTransport::delete_ledger_advertisement`]).
+#[derive(Debug, Clone)]
+pub struct Retraction {
+    /// The deletion event's id.
+    pub deletion_event: String,
+    /// Each relay it was sent to, and that relay's refusal or silence.
+    pub relays: Vec<(String, Result<(), String>)>,
+    /// Whether a relay still serves the advertisement afterwards; `None`: not read.
+    pub served: Option<bool>,
+}
+
+impl Retraction {
+    /// Whether the ledger must still be taken for advertised: a relay refused the deletion or did
+    /// not answer, one still serves the advert, or what they serve was not read.
+    pub fn advertised(&self) -> bool {
+        self.relays.is_empty() || self.relays.iter().any(|(_, r)| r.is_err()) || self.served != Some(false)
+    }
+
+    /// The admin reply: `advertised` as above, and each relay's word.
+    pub fn reply(&self, ledger_id: &str) -> serde_json::Value {
+        let relays: Vec<serde_json::Value> = (self.relays.iter())
+            .map(|(url, r)| match r {
+                Ok(()) => serde_json::json!({"relay": url, "taken": true}),
+                Err(why) => serde_json::json!({"relay": url, "taken": false, "why": why}),
+            })
+            .collect();
+        serde_json::json!({
+            "ledger_id": ledger_id,
+            "advertised": self.advertised(),
+            "deletion_event": self.deletion_event,
+            "relays": relays,
+            "still_served": self.served,
+        })
+    }
+}
+
 /// A ledger advertisement (operator terms and limits)
 /// Published as a NIP-33 parameterized replaceable event.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -4489,7 +4525,7 @@ impl NostrTransport {
     /// required to. Also clears the local ad cache. The returned log includes
     /// the count of matched `e` ids — `0` means no live ad authored by our key
     /// was found on the relay (already gone, or signed by a different key).
-    pub async fn delete_ledger_advertisement(&self, ledger_id: &str) -> Result<String, Error> {
+    pub async fn delete_ledger_advertisement(&self, ledger_id: &str) -> Result<Retraction, Error> {
         let author = self.operator_author_pubkey()?;
         let coordinate = format!(
             "{}:{}:{}",
@@ -4513,7 +4549,7 @@ impl NostrTransport {
             .custom_tag(TAG_LEDGER_ID, [ledger_id]);
         if let Ok(events) = self
             .client
-            .fetch_events(vec![filter], Some(std::time::Duration::from_secs(5)))
+            .fetch_events(vec![filter.clone()], Some(std::time::Duration::from_secs(5)))
             .await
         {
             for ev in events.iter().filter(|e| e.pubkey == author) {
@@ -4542,10 +4578,25 @@ impl NostrTransport {
 
         let event = self.sign_as_operator(builder).await?;
         let event_id = event.id.to_hex();
-        self.send_event_with_timeout(event.clone())
-            .await
-            .map_err(|e| Error::Nostr(format!("Failed to send ad retraction: {}", e)))?;
+        // Each relay's own word: one that refuses the deletion still serves the advert, and whoever
+        // asked must not be told it is gone (a relay that takes no deletion of anything else, as
+        // cl-deposits' devnet relay, 2026-12-23).
+        let mut relays = Vec::new();
+        for (url, relay) in self.client.relays().await {
+            let took = tokio::time::timeout(Self::SEND_TIMEOUT, relay.send_event(event.clone())).await;
+            relays.push((
+                url.to_string(),
+                match took {
+                    Ok(Ok(_)) => Ok(()),
+                    Ok(Err(e)) => Err(e.to_string()),
+                    Err(_) => Err("no answer".to_string()),
+                },
+            ));
+        }
         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        // and what they serve now: a relay may take a deletion and keep the event (NIP-09 asks, no more)
+        let served = self.client.fetch_events(vec![filter], Some(std::time::Duration::from_secs(5))).await;
+        let served = served.map(|evs| evs.iter().any(|e| e.pubkey == author));
         if let Some(ref tx) = self.mirror_tx {
             let _ = tx.send(event);
         }
@@ -4555,7 +4606,11 @@ impl NostrTransport {
             &event_id[..16],
             matched
         );
-        Ok(event_id)
+        Ok(Retraction {
+            deletion_event: event_id,
+            relays,
+            served: served.ok(),
+        })
     }
 
     /// Publish a price oracle event (BTC/USD rate).
