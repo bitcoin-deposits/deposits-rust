@@ -415,30 +415,16 @@ impl Node {
             stack: vec![signature.serialize().to_vec()],
         };
 
-        // Check if destination deposit requires a receive signature
-        {
-            let ledgers = self.handler.ledgers.lock().unwrap();
-            if let Some(ledger_arc) = ledgers.get(ledger_id) {
-                let ledger = ledger_arc.read().unwrap();
-                if let Some(dest_deposit) = ledger.state.deposits.get(&destination_deposit_id) {
-                    if dest_deposit.receive_requires_sig {
-                        // The destination's descriptor must authorize this transfer-release
-                        // via a dep-16 receive witness; `transfer_id` is bound into the op
-                        // preimage so the signature is replay-proof across transfers.
-                        let tip = self.wallet.get_block_height().unwrap_or(0);
-                        if let Some(why) = deposits_core::dep16::receive_refusal(
-                            &dest_deposit.descriptor,
-                            &destination_deposit_id,
-                            Some(&transfer_id),
-                            request.params.get("receive_witness"),
-                            tip,
-                            &deposits_core::types::Readings::of_deposit(dest_deposit, tip),
-                        ) {
-                            return (false, None, Some(why));
-                        }
-                    }
-                }
-            }
+        // A destination that asked for it takes this transfer only with a receive witness for it.
+        if let Err(why) = self.check_receive(
+            ledger_id,
+            &destination_deposit_id,
+            deposits_core::dep16::operations::ReceiveRequest::Transfer {
+                transfer_id: &transfer_id,
+            },
+            request,
+        ) {
+            return (false, None, Some(why));
         }
 
         // Append operation (applies state changes: deducts balance, adds to locked)

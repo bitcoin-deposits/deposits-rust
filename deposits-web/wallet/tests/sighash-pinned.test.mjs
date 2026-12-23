@@ -47,35 +47,40 @@ test('InvoiceLock sighash matches rust pin', () => {
   );
 });
 
-test('receive_op sighash (no transfer_id) matches rust pin', () => {
+test('receive_op sighash (an invoice) matches rust pin', () => {
   const op = buildReceiveOp({
     deposit_id: CANONICAL_DID,
     nonce: 42,
     expiry: 0xFFFFFFFF,
+    ledger_id: new Uint8Array(32).fill(0x4C),
+    network: 'signet',
+    request: { kind: 'invoice', amount_msats: 1000 },
   });
   const sighash = operationSighash(operationPreimage(op));
   // Rust pin: deposits-core/tests/dep16_authorizer_test.rs
   //          ::dep17_receive_op_sighash_pinned (no_tx branch)
   assert.equal(
     toHex(sighash),
-    'ea8dbd030cbe8b4734dbf277cac107c2db62e47883e02e58c58e4ed1e3b1072e',
+    '69c59c7899da350a9a647091d78072b716b767abaac2cd6978f18b7c8da96002',
     'receive_op (no transfer_id) sighash drifted from rust — update both sides together'
   );
 });
 
-test('receive_op sighash (with transfer_id) matches rust pin', () => {
+test('receive_op sighash (a transfer) matches rust pin', () => {
   const op = buildReceiveOp({
     deposit_id: CANONICAL_DID,
     nonce: 42,
     expiry: 0xFFFFFFFF,
-    transfer_id: new Uint8Array(32).fill(0xAB),
+    ledger_id: new Uint8Array(32).fill(0x4C),
+    network: 'signet',
+    request: { kind: 'transfer', transfer_id: new Uint8Array(32).fill(0xAB) },
   });
   const sighash = operationSighash(operationPreimage(op));
   // Rust pin: deposits-core/tests/dep16_authorizer_test.rs
   //          ::dep17_receive_op_sighash_pinned (with_tx branch)
   assert.equal(
     toHex(sighash),
-    '9f050992d374b517e322e5e0f62030e73ae71c7c43b20f771ffaa49feaec672a',
+    'bccda4a100c2560d50ca628cd333b8e25230caee54560b0eb03ad5d549b810ca',
     'receive_op (with transfer_id) sighash drifted from rust — update both sides together'
   );
 });

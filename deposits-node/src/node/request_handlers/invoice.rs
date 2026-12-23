@@ -66,36 +66,6 @@ impl Node {
             },
         };
 
-        // If the deposit exists with receive_requires_sig, require the
-        // caller to attach a `receive_witness` that satisfies the descriptor.
-        {
-            let tip = self.wallet.get_block_height().unwrap_or(0);
-            // What its descriptor reads: the deposit as it stands, at our tip.
-            let needs_witness = {
-                let ledgers = self.handler.ledgers.lock().unwrap();
-                ledgers.get(&request.ledger_id).and_then(|ledger_arc| {
-                    let ledger = ledger_arc.read().unwrap();
-                    ledger
-                        .state
-                        .deposits
-                        .get(&deposit_id)
-                        .filter(|d| d.receive_requires_sig)
-                        .map(|d| deposits_core::types::Readings::of_deposit(d, tip))
-                })
-            };
-            if let Some(readings) = needs_witness {
-                if let Err(msg) = super::deposits::verify_receive_witness(
-                    &descriptor,
-                    &deposit_id,
-                    request,
-                    tip,
-                    &readings,
-                ) {
-                    return (false, None, Some(msg));
-                }
-            }
-        }
-
         // Amount: prefer `amount_msats` (sub-sat capable — LN/BOLT11/LDK are all
         // msat-native, and our backend already takes amount_msat), falling back
         // to whole-sat `amount_sats` for older callers.
@@ -121,6 +91,18 @@ impl Node {
         }
         // Whole-sat view, kept for response fields / back-compat (rounds down).
         let amount_sats = amount_msat / 1000;
+
+        // A deposit that asked for it takes an invoice only with a receive witness for this amount.
+        if let Err(msg) = self.check_receive(
+            &request.ledger_id,
+            &deposit_id,
+            deposits_core::dep16::operations::ReceiveRequest::Invoice {
+                amount_msats: amount_msat,
+            },
+            request,
+        ) {
+            return (false, None, Some(msg));
+        }
 
         let description = request
             .params

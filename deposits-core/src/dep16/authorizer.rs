@@ -84,8 +84,8 @@ impl Authorizer for Dep16Authorizer {
 /// descriptors (`pk_threshold`, `pk_any`) collect one entry per signer.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct ReceiveWitness {
-    /// Per-deposit monotonic nonce. Bound into the operation preimage; future per-deposit
-    /// replay protection (phase 3) will reject `nonce <= last_seen`.
+    /// Bound into the operation preimage. An operator takes a nonce once per deposit and
+    /// ledger, and remembers it until `expiry` (DEP-08 §Receive Authorization).
     pub nonce: u64,
     /// Absolute block height after which this signature is no longer accepted.
     pub expiry: u32,
@@ -108,13 +108,13 @@ impl Dep16Authorizer {
         &self,
         descriptor: &str,
         deposit_id: &deposits_protocol::types::DepositId,
-        transfer_id: Option<&[u8]>,
+        scope: &super::operations::ReceiveScope,
         receive_witness: &ReceiveWitness,
     ) -> bool {
         self.authorize_receive_reading(
             descriptor,
             deposit_id,
-            transfer_id,
+            scope,
             receive_witness,
             &Readings::Unknown,
         )
@@ -125,7 +125,7 @@ impl Dep16Authorizer {
         &self,
         descriptor: &str,
         deposit_id: &deposits_protocol::types::DepositId,
-        transfer_id: Option<&[u8]>,
+        scope: &super::operations::ReceiveScope,
         receive_witness: &ReceiveWitness,
         readings: &Readings,
     ) -> bool {
@@ -134,7 +134,7 @@ impl Dep16Authorizer {
                 &self.verifier,
                 descriptor,
                 deposit_id,
-                transfer_id,
+                scope,
                 receive_witness,
                 readings,
             )
@@ -143,17 +143,20 @@ impl Dep16Authorizer {
 }
 
 /// DEP-08 §Receive authorization: why the `receive_witness` a request carries (`None`: it carries none)
-/// does not let the deposit of `descriptor` and `deposit_id` receive at `tip`, or `None` when it does: an
-/// offer or an invoice with `transfer_id = None`, that incoming transfer with `Some`. Refused when it is
-/// missing, has not the shape of a [`ReceiveWitness`], has expired (`expiry < tip`), or does not satisfy the
-/// descriptor reading `readings`. The one judgement every request handler makes, pinned by the shared
-/// vector `receive_witness.json` (cl-deposits `cf:receive-refusal` passes the same file).
+/// does not let the deposit of `descriptor` and `deposit_id` receive what `scope` names at `tip`, or
+/// `None` when it does. Refused when it is missing, has not the shape of a [`ReceiveWitness`], has
+/// expired (`expiry < tip`), expires past `tip + window` (the quorum's `max_op_expiry_blocks`: an
+/// operator keeps a spent nonce until its expiry, and none for ever), or does not satisfy the
+/// descriptor reading `readings`. Whether its nonce was spent already is the operator's to say. The
+/// one judgement every request handler makes, pinned by the shared vector `receive_witness.json`
+/// (cl-deposits `cf:receive-refusal` passes the same file).
 pub fn receive_refusal(
     descriptor: &str,
     deposit_id: &deposits_protocol::types::DepositId,
-    transfer_id: Option<&[u8]>,
+    scope: &super::operations::ReceiveScope,
     receive_witness: Option<&serde_json::Value>,
     tip: u32,
+    window: u32,
     readings: &Readings,
 ) -> Option<String> {
     let Some(value) = receive_witness else {
@@ -173,10 +176,16 @@ pub fn receive_refusal(
             witness.expiry, tip
         ));
     }
+    if u64::from(witness.expiry) > u64::from(tip) + u64::from(window) {
+        return Some(format!(
+            "the receive_witness expiry {} is past tip {} + max_op_expiry_blocks {}",
+            witness.expiry, tip, window
+        ));
+    }
     if Dep16Authorizer::new().authorize_receive_reading(
         descriptor,
         deposit_id,
-        transfer_id,
+        scope,
         &witness,
         readings,
     ) {
@@ -225,7 +234,7 @@ fn authorize_receive_inner(
     verifier: &EcdsaVerifier,
     descriptor: &str,
     deposit_id: &deposits_protocol::types::DepositId,
-    transfer_id: Option<&[u8]>,
+    scope: &super::operations::ReceiveScope,
     receive_witness: &ReceiveWitness,
     readings: &Readings,
 ) -> Option<Authority> {
@@ -234,7 +243,7 @@ fn authorize_receive_inner(
         deposit_id,
         receive_witness.nonce,
         receive_witness.expiry,
-        transfer_id,
+        scope,
     );
     let mut witness = Dep16Witness::<PublicKey>::empty();
     for (key_hex, sig_hex) in &receive_witness.signatures {

@@ -52,31 +52,71 @@ pub(super) fn parse_descriptor_param(
     Ok((descriptor, id))
 }
 
-/// Verify a [`deposits_core::dep16::ReceiveWitness`]-shaped JSON value against a deposit's
-/// descriptor. Routes through `Dep16Authorizer::authorize_receive` — the wallet signed the
-/// dep-17 preimage of `receive_op(deposit_id, nonce, expiry, transfer_id=None)`, the node
-/// reconstructs that preimage and verifies. Used by `make_offer` and `make_invoice` whenever
-/// the deposit (or proposed deposit) has `receive_requires_sig`.
-///
-/// `chain_tip` is the operator's current height; once phase 3 per-deposit nonce/expiry lands
-/// it'll feed the expiry/nonce gating.
-pub(super) fn verify_receive_witness(
-    descriptor: &str,
-    deposit_id: &deposits_core::types::DepositId,
-    request: &crate::nostr::LedgerRequest,
-    chain_tip: u32,
-    readings: &deposits_core::types::Readings,
-) -> Result<(), String> {
-    match deposits_core::dep16::receive_refusal(
-        descriptor,
-        deposit_id,
-        None,
-        request.params.get("receive_witness"),
-        chain_tip,
-        readings,
-    ) {
-        None => Ok(()),
-        Some(why) => Err(why),
+impl Node {
+    /// DEP-08 §Receive Authorization: a deposit that asked for it takes no offer, invoice or
+    /// incoming transfer without a `receive_witness` of its descriptor for this ledger, this
+    /// network and `asked`, judged at our tip, its expiry within the quorum's window, and its
+    /// nonce not spent: one witness, one request. The nonce is spent here, on disk, before the
+    /// request is acted on. `Ok` at once for a deposit that did not ask, or that is not open.
+    pub(crate) fn check_receive(
+        &self,
+        ledger_id: &str,
+        deposit_id: &deposits_core::types::DepositId,
+        asked: deposits_core::dep16::operations::ReceiveRequest,
+        request: &crate::nostr::LedgerRequest,
+    ) -> Result<(), String> {
+        let tip = self.wallet.get_block_height().unwrap_or(0);
+        let found = {
+            let ledgers = self.handler.ledgers.lock().unwrap();
+            ledgers.get(ledger_id).and_then(|arc| {
+                let ledger = arc.read().unwrap();
+                ledger
+                    .state
+                    .deposits
+                    .get(deposit_id)
+                    .filter(|d| d.receive_requires_sig)
+                    .map(|d| {
+                        (
+                            d.descriptor.clone(),
+                            deposits_core::types::Readings::of_deposit(d, tip),
+                            ledger
+                                .state
+                                .max_op_expiry_blocks
+                                .unwrap_or(deposits_core::types::DEFAULT_MAX_OP_EXPIRY_BLOCKS),
+                        )
+                    })
+            })
+        };
+        let Some((descriptor, readings, window)) = found else {
+            return Ok(());
+        };
+        let ledger_bytes: [u8; 32] = hex::decode(ledger_id)
+            .ok()
+            .and_then(|v| v.try_into().ok())
+            .ok_or_else(|| "the ledger id is not 32 bytes of hex".to_string())?;
+        let scope = deposits_core::dep16::operations::ReceiveScope {
+            ledger_id: ledger_bytes,
+            network: deposits_core::dep16::operations::network_name(self.wallet.network()),
+            request: asked,
+        };
+        let witness = request.params.get("receive_witness");
+        if let Some(why) = deposits_core::dep16::receive_refusal(
+            &descriptor,
+            deposit_id,
+            &scope,
+            witness,
+            tip,
+            window,
+            &readings,
+        ) {
+            return Err(why);
+        }
+        // receive_refusal read its shape: a nonce of 64 bits, an expiry of 32
+        let w = witness.expect("a witness was judged");
+        let nonce = w.get("nonce").and_then(|v| v.as_u64()).unwrap_or_default();
+        let expiry = w.get("expiry").and_then(|v| v.as_u64()).unwrap_or_default() as u32;
+        self.receive_nonces
+            .spend(ledger_id, &hex::encode(deposit_id), nonce, expiry, tip)
     }
 }
 
@@ -612,31 +652,24 @@ impl Node {
             return (false, None, Some(format!("Fee validation failed: {}", e)));
         }
 
-        // If the deposit already exists with `receive_requires_sig`,
-        // require a `receive_witness` that satisfies the descriptor.
-        // The witness covers the deposit_id padded to 32 bytes.
-        {
-            let tip = self.wallet.get_block_height().unwrap_or(0);
-            // What its descriptor reads: the deposit as it stands, at our tip.
-            let needs_witness = {
-                let ledgers = self.handler.ledgers.lock().unwrap();
-                ledgers.get(&resolved_ledger_id).and_then(|ledger_arc| {
-                    let ledger = ledger_arc.read().unwrap();
-                    ledger
-                        .state
-                        .deposits
-                        .get(&deposit_id)
-                        .filter(|d| d.receive_requires_sig)
-                        .map(|d| deposits_core::types::Readings::of_deposit(d, tip))
-                })
-            };
-            if let Some(readings) = needs_witness {
-                if let Err(msg) =
-                    verify_receive_witness(&descriptor, &deposit_id, request, tip, &readings)
-                {
-                    return (false, None, Some(msg));
-                }
-            }
+        // A deposit that asked for it takes an offer only with a receive witness for these terms.
+        if let Err(msg) = self.check_receive(
+            &resolved_ledger_id,
+            &deposit_id,
+            deposits_core::dep16::operations::ReceiveRequest::Offer {
+                max_sats,
+                min_sats,
+                // what was asked, not its 32-bit cut: what the wallet signed
+                blocks_valid: request
+                    .params
+                    .get("blocks_valid")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(u64::from(blocks_valid)),
+                descriptor: &descriptor,
+            },
+            request,
+        ) {
+            return (false, None, Some(msg));
         }
 
         // What we may promise (DEP-10 §Obligation Limits, and this operator's policy on it):

@@ -4,23 +4,41 @@
 use super::acquisition_tests::kp;
 use super::pending_ids_tests::{dep, desc, ledger_with, lock, params, ALICE, BOB, MALLORY};
 
-/// What a wallet sends: `key`'s signature of the receive of Bob's deposit (of `transfer`, when given).
-fn witness(key: u8, transfer: Option<[u8; 32]>) -> serde_json::Value {
-    let sighash = deposits_core::dep16::operations::receive_op_sighash(
-        &dep(BOB),
-        1,
-        100_000,
-        transfer.as_ref().map(|t| &t[..]),
-    );
+use deposits_core::dep16::operations::{network_name, receive_op_sighash, ReceiveRequest, ReceiveScope};
+
+/// The tip the operator judges at, and the expiry a wallet signs there.
+fn tip_of(l: &super::pending_ids_tests::L) -> u32 {
+    l.op.node.wallet.get_block_height().unwrap_or(0)
+}
+
+/// What a wallet sends: `key`'s signature of the receive by Bob's deposit of `asked` on `l`'s
+/// ledger, under `nonce`, good until `expiry`.
+fn witness_for(
+    l: &super::pending_ids_tests::L,
+    key: u8,
+    asked: ReceiveRequest,
+    nonce: u64,
+    expiry: u32,
+) -> serde_json::Value {
+    let scope = ReceiveScope {
+        ledger_id: hex::decode(&l.id).unwrap().try_into().unwrap(),
+        network: network_name(l.op.node.wallet.network()),
+        request: asked,
+    };
+    let sighash = receive_op_sighash(&dep(BOB), nonce, expiry, &scope);
     let secp = bitcoin::secp256k1::Secp256k1::new();
     let sig = secp.sign_ecdsa(
         &bitcoin::secp256k1::Message::from_digest(sighash),
         &kp(key).secret_key(),
     );
     serde_json::json!({
-        "nonce": 1, "expiry": 100_000,
+        "nonce": nonce, "expiry": expiry,
         "signatures": { kp(key).public_key().to_string(): hex::encode(sig.serialize_compact()) },
     })
+}
+
+fn witness(l: &super::pending_ids_tests::L, key: u8, asked: ReceiveRequest, nonce: u64) -> serde_json::Value {
+    witness_for(l, key, asked, nonce, tip_of(l) + 144)
 }
 
 fn with(mut p: serde_json::Value, w: serde_json::Value) -> serde_json::Value {
@@ -42,59 +60,71 @@ async fn a_flagged_deposit_is_credited_on_request_only_with_its_owners_witness()
     let l = ledger_with(true).await;
     // an incoming transfer
     let id = [0xd1; 32];
+    let t = |id: &'static [u8; 32]| ReceiveRequest::Transfer { transfer_id: id };
+    let inv = ReceiveRequest::Invoice { amount_msats: 1000 };
     let p = params(&lock(1, ALICE, BOB, 1_000_000, id));
-    assert!(
-        on_the_witness(l.ask("transfer_lock", p.clone()).await),
-        "none"
-    );
-    assert!(
-        on_the_witness(
-            l.ask("transfer_lock", with(p.clone(), witness(MALLORY, Some(id))))
-                .await
-        ),
-        "a stranger's"
-    );
-    assert!(
-        on_the_witness(
-            l.ask("transfer_lock", with(p.clone(), witness(BOB, None)))
-                .await
-        ),
-        "one for no transfer"
-    );
-    assert!(
-        on_the_witness(
-            l.ask(
-                "transfer_lock",
-                with(p.clone(), witness(BOB, Some([0xd2; 32])))
-            )
-            .await
-        ),
-        "another transfer's"
-    );
+    assert!(on_the_witness(l.ask("transfer_lock", p.clone()).await), "none");
+    for (w, what) in [
+        (witness(&l, MALLORY, t(&[0xd1; 32]), 1), "a stranger's"),
+        (witness(&l, BOB, inv, 1), "an invoice's"),
+        (witness(&l, BOB, t(&[0xd2; 32]), 1), "another transfer's"),
+        (witness_for(&l, BOB, t(&[0xd1; 32]), 1, tip_of(&l) + 1009), "one past the window"),
+    ] {
+        assert!(on_the_witness(l.ask("transfer_lock", with(p.clone(), w)).await), "{what}");
+    }
     assert_eq!(l.locked(ALICE), 0, "nothing was locked");
-    l.ask("transfer_lock", with(p, witness(BOB, Some(id))))
+    l.ask("transfer_lock", with(p, witness(&l, BOB, t(&[0xd1; 32]), 1)))
         .await
         .unwrap();
     assert!(l.locked(ALICE) > 0, "with the owner's it is locked");
+    // another lock, with the witness already taken: its nonce is spent, whatever it signs
+    let p2 = params(&lock(2, ALICE, BOB, 1_000_000, [0xd3; 32]));
+    let r = l.ask("transfer_lock", with(p2, witness(&l, BOB, t(&[0xd3; 32]), 1))).await;
+    assert!(
+        matches!(&r, Err(e) if e.contains("used already")),
+        "a spent nonce: {r:?}"
+    );
     // an invoice and an offer: refused on the witness, and with it not on the witness (the harness has
-    // no Lightning node or Esplora to make either)
-    let inv = serde_json::json!({"deposit_id": hex::encode(dep(BOB)), "amount_msats": 1000});
-    let off = serde_json::json!({"descriptor": desc(BOB), "max_sats": 2000, "min_sats": 1, "blocks_valid": 144});
-    for (action, p) in [("make_invoice", inv), ("make_offer", off)] {
-        assert!(
-            on_the_witness(l.ask(action, p.clone()).await),
-            "{action}: none"
-        );
-        assert!(
-            on_the_witness(l.ask(action, with(p.clone(), witness(MALLORY, None))).await),
-            "{action}: a stranger's"
-        );
-        assert!(
-            on_the_witness(l.ask(action, with(p.clone(), witness(BOB, Some(id)))).await),
-            "{action}: a transfer's"
-        );
-        let r = l.ask(action, with(p, witness(BOB, None))).await;
+    // no Esplora to make an offer); then the same witness again is refused
+    let off = ReceiveRequest::Offer {
+        max_sats: 2000,
+        min_sats: 1,
+        blocks_valid: 144,
+        descriptor: Box::leak(desc(BOB).into_boxed_str()),
+    };
+    let other_off = ReceiveRequest::Offer {
+        max_sats: 3000,
+        min_sats: 1,
+        blocks_valid: 144,
+        descriptor: Box::leak(desc(BOB).into_boxed_str()),
+    };
+    let inv_p = serde_json::json!({"deposit_id": hex::encode(dep(BOB)), "amount_msats": 1000});
+    let off_p = serde_json::json!({"descriptor": desc(BOB), "max_sats": 2000, "min_sats": 1, "blocks_valid": 144});
+    for (n, action, p, asked, other) in [
+        (10, "make_invoice", inv_p, inv, ReceiveRequest::Invoice { amount_msats: 999 }),
+        (20, "make_offer", off_p, off, other_off),
+    ] {
+        assert!(on_the_witness(l.ask(action, p.clone()).await), "{action}: none");
+        for (w, what) in [
+            (witness(&l, MALLORY, asked, n), "a stranger's"),
+            (witness(&l, BOB, t(&[0xd1; 32]), n), "a transfer's"),
+            (witness(&l, BOB, other, n), "one for another request"),
+            (witness_for(&l, BOB, asked, n, tip_of(&l) + 1009), "one past the window"),
+            (witness_for(&l, BOB, asked, n, u32::MAX), "one that never expires"),
+        ] {
+            assert!(on_the_witness(l.ask(action, with(p.clone(), w)).await), "{action}: {what}");
+        }
+        let ok = witness(&l, BOB, asked, n);
+        let r = l.ask(action, with(p.clone(), ok.clone())).await;
         assert!(!on_the_witness(r.clone()), "{action}: the owner's: {r:?}");
+        // another request for the same thing (the same request twice is one event, answered once)
+        let mut again = with(p, ok);
+        again["description"] = serde_json::json!("again");
+        let r = l.ask(action, again).await;
+        assert!(
+            matches!(&r, Err(e) if e.contains("used already")),
+            "{action}: the same witness again: {r:?}"
+        );
     }
     // Alice's deposit did not ask: an invoice to it is not refused on a witness
     let r = l
@@ -104,6 +134,45 @@ async fn a_flagged_deposit_is_credited_on_request_only_with_its_owners_witness()
         )
         .await;
     assert!(!on_the_witness(r.clone()), "{r:?}");
+}
+
+/// The vector's sequences: one operator's memory of spent nonces, which a restart reads back from
+/// disk (cl-deposits inspect/receive-witness-test.lisp runs the same).
+#[test]
+fn receive_witness_vector_sequences() {
+    let text = include_str!("../../../deposits-protocol/tests/vectors/receive_witness.json");
+    let v: serde_json::Value = serde_json::from_str(text).unwrap();
+    let seqs = v["sequences"].as_array().unwrap();
+    assert!(seqs.len() >= 10);
+    let mut wrong = Vec::new();
+    for c in seqs {
+        let dir = tempfile::tempdir().unwrap();
+        let mut nonces = super::receive_nonces::ReceiveNonces::open(Some(dir.path())).unwrap();
+        let ledger = c["ledger_id"].as_str().unwrap();
+        let deposit = c["deposit_id"].as_str().unwrap();
+        for (i, st) in c["steps"].as_array().unwrap().iter().enumerate() {
+            if st["restart_before"].as_bool().unwrap() {
+                nonces = super::receive_nonces::ReceiveNonces::open(Some(dir.path())).unwrap();
+            }
+            let height = st["height"].as_u64().unwrap() as u32;
+            let w = &st["receive_witness"];
+            let refused = deposits_core::receive_witness_vector::refusal(c, &st["request"], w, height);
+            let ok = refused.is_none()
+                && nonces
+                    .spend(
+                        ledger,
+                        deposit,
+                        w["nonce"].as_u64().unwrap(),
+                        w["expiry"].as_u64().unwrap() as u32,
+                        height,
+                    )
+                    .is_ok();
+            if ok != st["accepted"].as_bool().unwrap() {
+                wrong.push(format!("{}, step {}: {:?}", c["name"].as_str().unwrap(), i + 1, refused));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
