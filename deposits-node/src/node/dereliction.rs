@@ -109,8 +109,9 @@ pub(crate) fn plan_dereliction_proofs(
     let mut seen_members: HashSet<PublicKey> = HashSet::new();
 
     for m in members {
+        // by x (DEP-02): an act under the other parity form of a member's key is that member's
         if deposits_core::acceptance::same_party(&m.pubkey, our_key)
-            || acted.contains(&m.pubkey)
+            || acted.iter().any(|a| deposits_core::acceptance::same_party(a, &m.pubkey))
             || !seated.contains(&m.pubkey)
             || !seen_members.insert(m.pubkey)
         {
@@ -251,10 +252,13 @@ impl crate::Node {
             let shown = acting(&updates);
             let silent: Vec<[u8; 32]> = members
                 .iter()
-                .filter(|m| !self.is_me(&m.pubkey) && !shown.contains(&m.pubkey))
+                .filter(|m| {
+                    !self.is_me(&m.pubkey)
+                        && !shown.iter().any(|a| deposits_core::acceptance::same_party(a, &m.pubkey))
+                })
                 .map(|m| m.pubkey.x_only_public_key().0.serialize())
                 .collect();
-            match self.nostr.fetch_dispute_acts(&faulted_ledger_id, &silent).await {
+            match self.dispute_acts(&faulted_ledger_id, &silent).await {
                 Ok(acts) => {
                     let seen: HashSet<[u8; 32]> = updates.iter().map(|u| u.chain_hash()).collect();
                     updates.extend(acts.into_iter().filter(|u| !seen.contains(&u.chain_hash())));
@@ -408,6 +412,18 @@ mod tests {
     /// c, which disputed in time, on none.
     #[test]
     fn accuses_on_every_ledger_the_member_operates() {
+        accuses_d_and_not_c(false);
+    }
+
+    /// Review 2026-12-23: c's dispute held only as its parity copy (the header key's first byte
+    /// flipped; the copy verifies) is c's dispute. A relay that kept the copy in place of the
+    /// update had an honest node plan c as derelict, and its own proof verified.
+    #[test]
+    fn a_member_whose_act_is_held_only_as_its_copy_is_not_accused() {
+        accuses_d_and_not_c(true);
+    }
+
+    fn accuses_d_and_not_c(copies: bool) {
         use deposits_core::fraud::{BlockOracle, FraudEvidence};
         let v: serde_json::Value = serde_json::from_str(include_str!(
             "../../../deposits-core/tests/vectors/dereliction.json"
@@ -456,6 +472,25 @@ mod tests {
             .collect();
         let d: PublicKey = proof.accused.parse().unwrap();
         let c: PublicKey = rproof.accused.parse().unwrap();
+        let mut flipped = 0;
+        let all: Vec<SignedLedgerUpdate> = all
+            .into_iter()
+            .map(|mut u| {
+                let act = matches!(
+                    LedgerOperation::tlv_decode(&u.message),
+                    Ok(LedgerOperation::DisputeEnter { .. } | LedgerOperation::DisputeArmed { .. })
+                );
+                if copies && act && u.operator_id == c {
+                    let mut k = u.operator_id.serialize();
+                    k[0] ^= 1;
+                    u.operator_id = PublicKey::from_slice(&k).unwrap();
+                    assert!(u.verify_authentic().is_ok(), "the copy verifies");
+                    flipped += 1;
+                }
+                u
+            })
+            .collect();
+        assert_eq!(flipped > 0, copies, "c acted, and its acts are the copies");
         let d_hist: Vec<SignedLedgerUpdate> = valid["member_ledger"]
             .as_array()
             .unwrap()

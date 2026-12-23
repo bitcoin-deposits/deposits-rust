@@ -104,6 +104,8 @@ tikv-jemallocator = "0.6"
 
 [features]
 default = []
+# Tests only: every verifier call again with parity copies (deposits-protocol src/twins.rs).
+twins = ["deposits-core/twins"]
 # WARNING: This feature enables commands that can create invalid/malicious ledger updates.
 # Only use for testing recovery mechanisms. Never enable in production builds.
 dangerous-testing = []

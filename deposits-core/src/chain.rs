@@ -538,6 +538,25 @@ pub fn verified_ledger(
     updates: &[crate::SignedLedgerUpdate],
     ledger_id: &str,
 ) -> Result<crate::ledger::Ledger, String> {
+    #[cfg(feature = "twins")]
+    let outermost = deposits_protocol::twins::enter();
+    let plain = verified_ledger_plain(updates, ledger_id);
+    #[cfg(feature = "twins")]
+    if outermost.is_some() {
+        deposits_protocol::twins::again("verified_ledger", None, true, &plain.as_ref().map(|l| format!("accepts {} {}", l.history.len(), l.history.last().map(|u| hex::encode(u.chain_hash())).unwrap_or_default())).unwrap_or_else(|_| "refuses".into()), &|p, m| {
+            let _ = &p;
+            let got = verified_ledger_plain(&deposits_protocol::twins::updates(updates, m), ledger_id);
+            got.as_ref().map(|l| format!("accepts {} {}", l.history.len(), l.history.last().map(|u| hex::encode(u.chain_hash())).unwrap_or_default())).unwrap_or_else(|_| "refuses".into())
+        });
+    }
+    plain
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verified_ledger_plain(
+    updates: &[crate::SignedLedgerUpdate],
+    ledger_id: &str,
+) -> Result<crate::ledger::Ledger, String> {
     let authentic: Vec<crate::SignedLedgerUpdate> = updates
         .iter()
         .filter(|u| u.verify_authentic().is_ok())

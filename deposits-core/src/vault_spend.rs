@@ -123,6 +123,60 @@ pub fn rotation_answer<'a>(
     txid: &[u8; 32],
     tier_index: usize,
 ) -> Option<&'a SignedLedgerUpdate> {
+    #[cfg(feature = "twins")]
+    let outermost = deposits_protocol::twins::enter();
+    let plain = rotation_answer_plain(updates, spent_history, governing_seq, anchor, txid, tier_index);
+    #[cfg(feature = "twins")]
+    if outermost.is_some() {
+        let v = |a: Option<&SignedLedgerUpdate>| {
+            a.map(|u| hex::encode(u.content_hash)).unwrap_or_else(|| "refuses".into())
+        };
+        deposits_protocol::twins::again("rotation_answer", None, true, &v(plain), &|_, m| {
+            let (us, hist) = (
+                deposits_protocol::twins::updates(updates, m),
+                deposits_protocol::twins::updates(spent_history, m),
+            );
+            v(rotation_answer_plain(&us, &hist, governing_seq, anchor, txid, tier_index))
+        });
+    }
+    plain
+}
+
+/// `history` with every header key in its party's one form (`acceptance::key_forms`), borrowed
+/// when it already is: what the relay funnels hand a judge, for a verifier handed a set nobody
+/// restored. Custody is read from header keys, so a spent ledger held as parity copies named no
+/// custodian's vault (review 2026-12-23, condition 92).
+fn in_form(history: &[SignedLedgerUpdate]) -> std::borrow::Cow<'_, [SignedLedgerUpdate]> {
+    let forms = crate::acceptance::key_forms(history);
+    let form = |k: &bitcoin::secp256k1::PublicKey| {
+        let x = k.x_only_public_key().0;
+        forms.get(&x).copied().unwrap_or_else(|| x.public_key(bitcoin::secp256k1::Parity::Even))
+    };
+    let is = |u: &SignedLedgerUpdate| {
+        form(&u.operator_id) == u.operator_id
+            && u.cosignatures.iter().all(|c| form(&c.cosigner_pubkey) == c.cosigner_pubkey)
+    };
+    if history.iter().all(is) {
+        std::borrow::Cow::Borrowed(history)
+    } else {
+        std::borrow::Cow::Owned(
+            history
+                .iter()
+                .map(|u| crate::acceptance::restored_update(u.clone(), &forms))
+                .collect(),
+        )
+    }
+}
+
+fn rotation_answer_plain<'a>(
+    updates: &'a [SignedLedgerUpdate],
+    spent_history: &[SignedLedgerUpdate],
+    governing_seq: u64,
+    anchor: &[u8; 32],
+    txid: &[u8; 32],
+    tier_index: usize,
+) -> Option<&'a SignedLedgerUpdate> {
+    let spent_history = &in_form(spent_history)[..];
     let (builder, config, operator) = governing_reserves(spent_history, governing_seq).ok()?;
     let tier = config.tiers.get(tier_index)?;
     let (keys, needed) = answer_cosign_need(&builder, tier, &operator)?;
@@ -132,7 +186,8 @@ pub fn rotation_answer<'a>(
         };
         matches!(op, LedgerOperation::QuorumBegin { .. })
             && u.previous_hash == *anchor
-            && u.operator_id == operator
+            // by x: a parity copy of the answer is the answer (DEP-02 "Keys are compared by x")
+            && deposits_protocol::fraud::same_x(&u.operator_id, &operator)
             && quorum_begin_rungs(&op).contains(txid)
             && u.verify_operator_signature().is_ok()
             && (tier_cosignatures(u, &keys) >= needed
@@ -604,6 +659,28 @@ pub const NO_VERDICT: &str = deposits_protocol::fraud::NO_VERDICT;
 /// answer found is no verdict (an error starting [`NO_VERDICT`]): a lapse asserts that no answer
 /// exists, which only a judge that reads where answers go can say.
 pub fn verify_unauthorized_vault_spend_read(
+    proof: &FraudProof,
+    spent_history: &[SignedLedgerUpdate],
+    chain: &dyn BlockOracle,
+    answered: &dyn Fn(&[u8; 32], &[u8; 32], usize) -> bool,
+    answers_readable: bool,
+) -> Result<(), String> {
+    #[cfg(feature = "twins")]
+    let outermost = deposits_protocol::twins::enter();
+    let plain = verify_unauthorized_vault_spend_read_plain(proof, spent_history, chain, answered, answers_readable);
+    #[cfg(feature = "twins")]
+    if outermost.is_some() {
+        deposits_protocol::twins::again("verify_unauthorized_vault_spend_read", Some(proof), true, &deposits_protocol::twins::verdict(&plain), &|p, m| {
+            let _ = (&p, &m);
+            let got = verify_unauthorized_vault_spend_read_plain(p.unwrap_or(proof), &deposits_protocol::twins::updates(spent_history, m), chain, answered, answers_readable);
+            deposits_protocol::twins::verdict(&got)
+        });
+    }
+    plain
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_unauthorized_vault_spend_read_plain(
     proof: &FraudProof,
     spent_history: &[SignedLedgerUpdate],
     chain: &dyn BlockOracle,
