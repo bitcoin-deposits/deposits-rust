@@ -23,7 +23,11 @@ const QUICK: Duration = Duration::from_secs(2);
 /// How long one call reads. The chain of 32,000 events takes some 160 requests.
 const BUDGET: Duration = Duration::from_secs(30);
 /// Ledgers whose chain is kept between calls, the last judged, and how many updates of them together.
-const KEPT: usize = 4;
+/// With a chain go its reading's places (a stranger's copies paged once): a judge serving many
+/// flooded ledgers in rotation loses neither while it judges no more than this many (a flood adds no
+/// updates to a chain, only copies of them). Four were kept, and six flooded ledgers in rotation each
+/// began from the newest again on every reading, and none came whole (2026-12-23).
+const KEPT: usize = 64;
 const KEPT_UPDATES: usize = 400_000;
 /// How long a gap in a fork is not asked for again once the relays have given what they have there.
 const GAP_READ: Duration = Duration::from_secs(600);
@@ -546,7 +550,7 @@ impl Node {
         (read.updates, true)
     }
 
-    fn keep_judge_chain(
+    pub(super) fn keep_judge_chain(
         &self,
         ledger_id: &str,
         relay: &[SignedLedgerUpdate],

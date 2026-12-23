@@ -979,6 +979,21 @@ async fn flooded_read_within(
     most: usize,
     budget: Option<std::time::Duration>,
 ) -> (bool, usize, usize, Vec<u64>) {
+    flooded_read_rotating(n, one_second, page, live, most, budget, 0).await
+}
+
+/// [`flooded_read_within`], the judge reading `rotate` other ledgers between its readings of this one
+/// (each kept as it is read: what a judge serving many ledgers keeps of them).
+#[allow(clippy::too_many_arguments)]
+async fn flooded_read_rotating(
+    n: usize,
+    one_second: bool,
+    page: usize,
+    live: bool,
+    most: usize,
+    budget: Option<std::time::Duration>,
+    rotate: usize,
+) -> (bool, usize, usize, Vec<u64>) {
     use nostr_sdk::JsonUtil;
     let v: serde_json::Value =
         serde_json::from_str(include_str!("../../tests/vectors/judge_read_publishers.json")).unwrap();
@@ -1052,6 +1067,11 @@ async fn flooded_read_within(
         calls += 1;
         if whole || calls == most {
             break (us, whole);
+        }
+        for r in 0..rotate {
+            let other = format!("{:064x}", r + 1);
+            let some = vec![us[0].clone()];
+            judge.node.keep_judge_chain(&other, &some, Default::default());
         }
     };
     if let Some(f) = feeding {
@@ -1165,4 +1185,16 @@ async fn a_relay_paging_at_ten_is_said_to_be_one() {
     assert!(!whole);
     let small = super::missed::small_pages().lock().unwrap().clone();
     assert!(small.values().any(|n| *n == 10), "{small:?}");
+}
+
+/// Six flooded ledgers judged in rotation: between two readings of this one the judge reads five
+/// others, each kept as it is read. Where only four ledgers' chains were kept, this one's (and its
+/// places) fell out every time, each reading began from the newest again, and none came whole.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn six_flooded_ledgers_in_rotation_keep_their_places() {
+    let (whole, calls, requests, seqs) =
+        flooded_read_rotating(20_000, false, 500, false, 40, Some(std::time::Duration::from_secs(2)), 5).await;
+    eprintln!("ROTATE whole {whole} calls {calls} requests {requests}");
+    assert!(whole, "read through in {calls} readings, {requests} requests");
+    assert_eq!(seqs, (13..=24).collect::<Vec<u64>>());
 }
