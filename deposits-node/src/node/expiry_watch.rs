@@ -95,7 +95,9 @@ static UNCONFIRMED_ROTATIONS: std::sync::OnceLock<std::sync::Mutex<FirstSeen>> =
 const RELAY_TIP_FETCH_LIMIT: usize = 50;
 
 /// The highest sequence among `updates` that belong to `ledger_id` and were
-/// signed by its `operator` (members' fork branches share the ledger's tag).
+/// signed by its `operator` (members' fork branches share the ledger's tag). By party (DEP-02): a
+/// relay may hold only a parity copy of the operator's update, and an honest operator that rotated
+/// must not be taken for a lapsed one over it.
 pub(crate) fn operator_tip_seq(
     updates: &[SignedLedgerUpdate],
     ledger_id: &[u8; 32],
@@ -103,7 +105,8 @@ pub(crate) fn operator_tip_seq(
 ) -> Option<u64> {
     updates
         .iter()
-        .filter(|u| u.ledger_id == *ledger_id && u.operator_id == *operator)
+        .filter(|u| u.ledger_id == *ledger_id)
+        .filter(|u| deposits_core::acceptance::same_party(&u.operator_id, operator))
         .map(|u| u.sequence_number)
         .max()
 }
@@ -462,7 +465,7 @@ impl Node {
                     if !all {
                         tracing::warn!("{}: more at seq {} than we read", &id[..16], seq + 1);
                     }
-                    Ok(updates.iter().any(|u| u.operator_id == operator))
+                    Ok(updates.iter().any(|u| deposits_core::acceptance::same_party(&u.operator_id, &operator)))
                 })
             }
         };
@@ -1015,6 +1018,11 @@ mod tests {
         assert_eq!(operator_tip_seq(&updates, &c, &operator), Some(101_369));
         assert_eq!(operator_tip_seq(&updates, &c, &pk(3)), None);
         assert_eq!(operator_tip_seq(&[], &c, &operator), None);
+        // a relay that holds the operator's updates only as parity copies (DEP-02) says the same
+        let mut other = operator.serialize();
+        other[0] ^= 1;
+        let other = bitcoin::secp256k1::PublicKey::from_slice(&other).unwrap();
+        assert_eq!(operator_tip_seq(&updates, &c, &other), Some(101_369));
     }
 
     #[test]

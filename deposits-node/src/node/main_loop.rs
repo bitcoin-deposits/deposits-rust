@@ -187,7 +187,7 @@ pub(crate) fn reimport_reached_tip(
     local_next_seq > 0
         && fetched
             .iter()
-            .any(|u| u.sequence_number == local_next_seq && u.operator_id == *operator)
+            .any(|u| u.sequence_number == local_next_seq && deposits_core::acceptance::same_party(&u.operator_id, operator))
 }
 
 /// The `DisputeAcquire`s a backward reimport walk holds with the whole branch they stand on: each
@@ -1181,7 +1181,7 @@ impl Node {
             if let (Some(height), Some(down_to)) = (ends_at_our_tip, resumed_at.or(page_min_ts)) {
                 let behind = local_operator.is_some_and(|op| {
                     (walk.updates().iter())
-                        .any(|u| u.operator_id == op && u.sequence_number > local_tip_seq)
+                        .any(|u| deposits_core::acceptance::same_party(&u.operator_id, &op) && u.sequence_number > local_tip_seq)
                 });
                 match self.walk_passed_our_tip(ledger_id, height, down_to, behind).await {
                     Some(true) => break,
@@ -3714,6 +3714,11 @@ mod pagination_tests {
         assert!(reimport_reached_tip(&fetched, 67_860, &operator));
         // No local ledger: walk the whole chain.
         assert!(!reimport_reached_tip(&fetched, 0, &operator));
+        // nor does it matter which form of the operator's key the relay's copy names (DEP-02)
+        let mut other = operator.serialize();
+        other[0] ^= 1;
+        let other = bitcoin::secp256k1::PublicKey::from_slice(&other).unwrap();
+        assert!(reimport_reached_tip(&fetched, 67_860, &other));
     }
 
     /// A view is dropped for a rebuild from genesis only when the fetch can
