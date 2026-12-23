@@ -1210,6 +1210,10 @@ fn read_fault(updates: &[SignedLedgerUpdate], ledger_id: &str) -> Result<FaultRe
         .filter(|u| hex::encode(u.ledger_id) == ledger_id && u.verify_authentic().is_ok())
         .cloned()
         .collect();
+    // One update per update, under the key the ledger's records name: the chain its opener signed
+    // is found by the opener's key, and on a relay that holds the updates only as parity copies
+    // there was none ("does not start with the LedgerOpen that derives its id").
+    let of_it = deposits_core::acceptance::one_per_update(of_it);
     let (opener, reserves, genesis) =
         ledger_open_of(&of_it, ledger_id).ok_or("No LedgerOpen that derives this ledger's id")?;
     let history = verified_ledger(&of_it, ledger_id)?.history;

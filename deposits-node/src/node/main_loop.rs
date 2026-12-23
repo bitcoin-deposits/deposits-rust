@@ -608,6 +608,12 @@ impl Node {
                     && a.operator_signature == b.operator_signature
             });
 
+            // What a relay sent: a parity copy is the update it copies, under the key the ledger's
+            // records name (`one_per_update`). Read as it came, a relay that holds a ledger's
+            // updates only as copies gave no chain signed by the opener's 33 bytes: "No valid chain
+            // found", and the ledger was marked tried and never imported.
+            let updates = deposits_core::acceptance::one_per_update(updates);
+
             // Find LedgerOpen to get metadata
             let ledger_open = ledger_open_of(&updates, ledger_id);
 

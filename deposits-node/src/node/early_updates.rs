@@ -76,7 +76,8 @@ impl Node {
             .cloned()?;
         let l = ledger.read().unwrap();
         Some(
-            update.operator_id == l.state.parent_pubkey
+            // the operator is a party, not 33 bytes: its update may come as a parity copy
+            deposits_core::acceptance::same_party(&update.operator_id, &l.state.parent_pubkey)
                 && l.state.dispute_state == DisputeState::Normal
                 && l.classify_incoming_update(update) == IncomingUpdate::Gap,
         )

@@ -313,7 +313,10 @@ impl LedgerView {
         let (index, end) = index_of(&log, 0).unwrap_or_default();
         self.log = end;
         let lines = read_at(&log, &index).unwrap_or_default();
-        self.reader.take(decode_authentic_all(&lines));
+        // in the ledger's forms, as every part above: read as it came, a log whose updates a relay
+        // gave only as parity copies was "verified through seq 0" on this path
+        let all = self.in_form(decode_authentic_all(&lines));
+        self.reader.take(all);
         drop(lines);
         self.keep_if(false);
     }
