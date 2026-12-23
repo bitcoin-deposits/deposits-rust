@@ -862,3 +862,101 @@ async fn a_member_judges_its_replica_without_verifying_it_again() {
     assert!(times_verified(&key_of(&altered)) >= 1);
     assert!(!is_remembered(&key_of(&altered)), "and what was changed is refused");
 }
+
+/// One signer's update at a sequence says nothing of another's there: two disputants' updates at one
+/// sequence, one published under its signer's own key, the other under someone else's. A window asked
+/// for both signers took the sequence as read once the first came, and never read the other (regtest
+/// 1445c7f2, where neither publishes under its own key: vector_judge_read_publishers).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_window_reads_each_signer_whoever_published() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use deposits_core::TlvEncode;
+    let (s, _tx, _h) = confiscated(0).await;
+    let now = Timestamp::now().as_u64();
+    let like = s.chain.updates[s.low as usize].message.clone();
+    let op = <LedgerOperation as deposits_core::TlvDecode>::tlv_decode(&like).unwrap();
+    let (x, y) = (super::acquisition_tests::kp(210), super::acquisition_tests::kp(211));
+    let at = s.tip + 1;
+    let signed = |by: &bitcoin::secp256k1::Keypair| {
+        let mut c = s.chain.clone();
+        c.updates.truncate(1);
+        c.updates[0].sequence_number = at - 1;
+        c.push(by, op.clone(), 300, &[]);
+        c.updates.last().unwrap().clone()
+    };
+    let (ux, uy) = (signed(&x), signed(&y));
+    let event = |u: &deposits_core::SignedLedgerUpdate, keys: &Keys| {
+        EventBuilder::new(Kind::Custom(9100), STANDARD.encode(u.tlv_encode()))
+            .tag(Tag::parse(["d", &s.id[..16]]).unwrap())
+            .tag(Tag::parse(["n", &u.sequence_number.to_string()]).unwrap())
+            .tag(Tag::parse(["t", &u.message[2].to_string()]).unwrap())
+            .custom_created_at(Timestamp::from(now + 60))
+            .sign_with_keys(keys)
+            .unwrap()
+    };
+    let own = Keys::new(nostr_sdk::SecretKey::from_slice(&x.secret_bytes()).unwrap());
+    give(&s.net.relay, vec![event(&ux, &own), event(&uy, &Keys::generate())]);
+    let judge = s.net.node(77).await;
+    let who: std::collections::HashSet<_> = [x.public_key(), y.public_key()].into_iter().collect();
+    let need: HashMap<_, _> = [(at, who.clone())].into_iter().collect();
+    let (got, all) = judge.node.read_window_of(&s.id, &[at], &who, false, Some(&need), || false).await;
+    let by = |k: &bitcoin::secp256k1::Keypair| got.iter().any(|u| u.operator_id == k.public_key() && u.sequence_number == at);
+    assert!(all);
+    assert!(by(&x), "the one published under its signer's key");
+    assert!(by(&y), "and the one published under another's");
+}
+
+/// Vector judge_read_publishers.json (regtest 1445c7f2): one signer's update at a sequence says nothing
+/// of another's there. A disputant's QuorumAddMembers at 14..22, published only under another key, beside
+/// the other disputant's, whose copies filled the pages of the read by number, were never read; its arm
+/// at 23 reached no entry, and five recorded spends had no verdict. Read again while not whole, at most
+/// so many calls, it has them all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn vector_judge_read_publishers() {
+    let v: serde_json::Value =
+        serde_json::from_str(include_str!("../../tests/vectors/judge_read_publishers.json")).unwrap();
+    let events: Vec<nostr_sdk::Event> = (v["events"].as_array().unwrap().iter())
+        .map(|e| {
+            use nostr_sdk::JsonUtil;
+            nostr_sdk::Event::from_json(e.to_string()).unwrap()
+        })
+        .collect();
+    let expect = &v["expect"];
+    let author = bitcoin::secp256k1::PublicKey::from_slice(
+        &hex::decode(expect["author"].as_str().unwrap()).unwrap(),
+    )
+    .unwrap();
+    let id = (events.iter())
+        .filter(|e| e.kind.as_u16() == 9100)
+        .find_map(|e| {
+            use base64::{engine::general_purpose::STANDARD, Engine};
+            let b = STANDARD.decode(&e.content).ok()?;
+            let u = <deposits_core::SignedLedgerUpdate as deposits_core::TlvDecode>::tlv_decode(&b).ok()?;
+            Some(hex::encode(u.ledger_id))
+        })
+        .unwrap();
+    assert!(id.starts_with(v["ledger_prefix"].as_str().unwrap()));
+    let net = super::test_net::TestNet::new(100).await;
+    give(&net.relay, events);
+    cap(&net.relay, v["relay_cap"].as_u64().unwrap() as usize);
+    let judge = net.node(77).await;
+    let mut read = None;
+    for _ in 0..expect["calls_at_most"].as_u64().unwrap() {
+        let (us, whole) = judge.node.relay_for_judge(&id).await;
+        if whole {
+            read = Some(us);
+            break;
+        }
+    }
+    let us = read.expect("read whole");
+    let mut seqs: Vec<u64> = (us.iter())
+        .filter(|u| u.operator_id == author)
+        .map(|u| u.sequence_number)
+        .collect();
+    seqs.sort();
+    seqs.dedup();
+    let want: Vec<u64> = (expect["author_sequences"].as_array().unwrap().iter())
+        .map(|s| s.as_u64().unwrap())
+        .collect();
+    assert_eq!(seqs, want, "the author's updates, all of them");
+}

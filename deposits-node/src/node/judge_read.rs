@@ -375,7 +375,14 @@ impl Node {
                 let (from, to) = (some[0], some[some.len() - 1]);
                 let here = |s: &Vec<u64>| s[0] <= to && s[s.len() - 1] >= from;
                 let who = (open.iter()).filter(|(s, ..)| here(s)).map(|o| o.1).collect();
-                let (got, all_read) = self.read_window(ledger_id, some, &who, false, late).await;
+                let mut need: HashMap<u64, HashSet<bitcoin::secp256k1::PublicKey>> = HashMap::new();
+                for (s, k, _) in open.iter().filter(|(s, ..)| here(s)) {
+                    for n in s.iter().filter(|n| **n >= from && **n <= to) {
+                        need.entry(*n).or_default().insert(*k);
+                    }
+                }
+                let (got, all_read) =
+                    self.read_window_of(ledger_id, some, &who, false, Some(&need), late).await;
                 for u in got {
                     if seen.insert(u.chain_hash()) {
                         all.push(u.clone());
@@ -410,8 +417,8 @@ impl Node {
     }
 
     /// The updates of `ledger_id` at the sequences `some`, and whether that is all the relays have there:
-    /// what `who` published, whom no stranger can crowd out, then for what that leaves what anyone did
-    /// (a ledger's operator need not publish under its own key). Where strangers crowd those, for fewer
+    /// what `who` published, whom no stranger can crowd out, then what anyone did at all of them (a
+    /// ledger's operator need not publish under its own key, nor a disputant). Where strangers crowd those, for fewer
     /// sequences at once: they hide only the ones they fill.
     pub(super) async fn read_window(
         &self,
@@ -419,6 +426,22 @@ impl Node {
         some: &[u64],
         who: &HashSet<bitcoin::secp256k1::PublicKey>,
         quick: bool,
+        late: impl Fn() -> bool,
+    ) -> (Vec<SignedLedgerUpdate>, bool) {
+        self.read_window_of(ledger_id, some, who, quick, None, late).await
+    }
+
+    /// [`Self::read_window`] where `each` names, for a sequence, the signers that each have an update
+    /// there (the signers of forks' gaps over it: two disputants' branches stand at the same
+    /// sequences): such a sequence is read of anyone until every one of them has one there; any
+    /// other, until one of `who` has.
+    pub(super) async fn read_window_of(
+        &self,
+        ledger_id: &str,
+        some: &[u64],
+        who: &HashSet<bitcoin::secp256k1::PublicKey>,
+        quick: bool,
+        each: Option<&HashMap<u64, HashSet<bitcoin::secp256k1::PublicKey>>>,
         late: impl Fn() -> bool,
     ) -> (Vec<SignedLedgerUpdate>, bool) {
         let at = |f: nostr_sdk::Filter, seqs: &[u64]| {
@@ -434,13 +457,26 @@ impl Node {
                 return (read.updates, false);
             }
         }
+        // Then what anyone did where none of `who` has an update yet, or not every one `each` names: one
+        // of them having one at a sequence says nothing of another's there, whoever published either
+        // (regtest 1445c7f2: neither disputant publishes under its own key, and the pages of the read by
+        // number were all copies of one's; the other's QuorumAddMembers at 14..22 were never asked for,
+        // and its arm at 23 reached no entry).
         let mut parts = vec![some.to_vec()];
         while let Some(part) = parts.pop() {
-            let got: HashSet<u64> = (read.updates.iter())
-                .filter(|u| who.contains(&u.operator_id))
-                .map(|u| u.sequence_number)
+            let mut by: HashMap<u64, HashSet<bitcoin::secp256k1::PublicKey>> = HashMap::new();
+            for u in read.updates.iter().filter(|u| who.contains(&u.operator_id)) {
+                by.entry(u.sequence_number).or_default().insert(u.operator_id);
+            }
+            let rest: Vec<u64> = (part.into_iter())
+                .filter(|s| {
+                    let have = by.get(s);
+                    match each.and_then(|e| e.get(s)) {
+                        Some(need) => !need.iter().all(|k| have.is_some_and(|h| h.contains(k))),
+                        None => have.is_none_or(|h| h.is_empty()),
+                    }
+                })
                 .collect();
-            let rest: Vec<u64> = part.into_iter().filter(|s| !got.contains(s)).collect();
             if rest.is_empty() {
                 continue;
             }
