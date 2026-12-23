@@ -886,3 +886,78 @@ async fn a_mark_with_no_ledger_signs_nothing_on_it() {
         }
     }
 }
+
+/// A crash after the mark is written and before the update is kept, and a restart a block later:
+/// the mark is at 3 with the digest signed there, the data dir at 2, no relay holds 3, and a
+/// draft made now is of another block, another digest. What was signed is kept as a draft in
+/// the data dir, written and fsynced before the signature is asked for: the restarted node
+/// completes that very update (signs the same bytes again, keeps, publishes) before anything
+/// else on the ledger. With the draft gone, or not the one the mark names, nothing is signed at
+/// 3 and the refusal says what to restore.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_update_signed_and_never_kept_is_completed_after_a_restart_a_block_later() {
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Draft {
+        Kept,
+        Gone,
+        Another,
+    }
+    for (kept, draft) in [
+        (Kept::Signer, Draft::Kept),
+        (Kept::Marks, Draft::Kept),
+        (Kept::Marks, Draft::Gone),
+        (Kept::Marks, Draft::Another),
+    ] {
+        let (net, op, id, full) = alone(kept == Kept::Signer).await;
+        let name = format!("{id}.json");
+        let left = std::fs::read(op.node.data_dir.join("signing_drafts").join(&name)).ok();
+        super::test_net::lose(&net.relay, is_the_third);
+        let (net2, mut op2) = from_backup(&net, op, &id, &full, 1, kept).await;
+        let drafts = op2.node.data_dir.join("signing_drafts");
+        std::fs::create_dir_all(&drafts).unwrap();
+        match (draft, &left) {
+            (Draft::Kept, Some(d)) => std::fs::write(drafts.join(&name), d).unwrap(),
+            (Draft::Another, Some(d)) => {
+                // a draft of sequence 3 that is not the one signed
+                let text = String::from_utf8(d.clone()).unwrap();
+                let mut u: SignedLedgerUpdate = serde_json::from_str(&text).unwrap();
+                u.block_height += 1;
+                std::fs::write(drafts.join(&name), serde_json::to_string(&u).unwrap()).unwrap()
+            }
+            _ => {}
+        }
+        net2.mine(1, &[&op2]);
+        op2.start_unread().await;
+        let _ = op2.node.catch_up_owned_ledger(&id).await;
+        let at = op2.ledger(&id).state.sequence;
+        // the request it was serving when it died, a block later; then another
+        let same = remove(&net, &op2, &id, 3, 10).await;
+        let next = remove(&net, &op2, &id, 4, 10).await;
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        let now = op2.ledger(&id).history;
+        let judge = net.node(77).await;
+        let mut relay: Vec<u64> =
+            (judge.node.fetch_all_ledger_updates_paginated(&id).await.iter().map(|u| u.sequence_number)).collect();
+        relay.sort();
+        let twice = signed_twice(&id, &full, &now);
+        eprintln!(
+            "A CRASH BEFORE KEEPING, a block later, kept {kept:?}, the draft {draft:?} (written by the first machine: {}): after the read the ledger is at {at}; the same request {same:?}; another {next:?}; the relay holds {relay:?}; signed twice {twice:?}",
+            left.is_some()
+        );
+        assert!(twice.is_empty(), "{twice:?}");
+        match draft {
+            Draft::Kept => {
+                assert_eq!(at, 3, "completed before anything else");
+                assert_eq!(now[3].content_hash, full[3].content_hash, "the very update");
+                assert!(relay.contains(&3), "and published: {relay:?}");
+                assert!(next.0, "{next:?}");
+            }
+            _ => {
+                assert_eq!(at, 2);
+                assert!(!same.0 && !next.0, "{same:?} {next:?}");
+                assert!(same.1.contains("restore") && same.1.contains("signing_drafts"), "{same:?}");
+                assert_eq!(op2.ledger(&id).state.sequence, 2);
+            }
+        }
+    }
+}
