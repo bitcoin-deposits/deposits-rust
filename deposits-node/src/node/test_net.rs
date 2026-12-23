@@ -525,7 +525,55 @@ pub(crate) fn lose(url: &str, gone: impl Fn(&nostr_sdk::Event) -> bool) {
 /// Have the relay at `url` hold `events` too, as if published while nobody listened.
 pub(crate) fn give(url: &str, events: Vec<nostr_sdk::Event>) {
     let store = stores().lock().unwrap().get(url).unwrap().clone();
+    let events = events.into_iter().map(|e| bus_twin(&e).unwrap_or(e));
     store.lock().unwrap().extend(events);
+}
+
+/// `DEPOSITS_TEST_TWIN_BUS=all|odd|even`: every relay of every test holds, in the place of each
+/// update it is sent or given (all of them, or those whose sha256(chain hash) starts with an odd or
+/// an even byte), the update's operator-flipped parity copy under a stranger's name, with the
+/// event's tags and time. A copy is the update it copies (DEP-02), so no test may tell: whatever
+/// fails under the switch reads raw events by 33 bytes, decides by 33 bytes, or does not form a
+/// world. (cl-deposits' `CLD_TEST_TWIN_BUS`.)
+fn twin_bus() -> Option<&'static str> {
+    static MODE: OnceLock<Option<String>> = OnceLock::new();
+    MODE.get_or_init(|| std::env::var("DEPOSITS_TEST_TWIN_BUS").ok().filter(|m| !m.is_empty()))
+        .as_deref()
+}
+
+/// What a relay under [`twin_bus`] holds in the place of `e`, if anything else.
+pub(crate) fn bus_twin(e: &nostr_sdk::Event) -> Option<nostr_sdk::Event> {
+    use base64::Engine as _;
+    use bitcoin::hashes::{sha256, Hash};
+    use deposits_core::tlv::{TlvDecode, TlvEncode};
+    let mode = twin_bus()?;
+    if e.kind.as_u16() != 9100 {
+        return None;
+    }
+    let bytes = base64::engine::general_purpose::STANDARD.decode(&e.content).ok()?;
+    let u = deposits_core::SignedLedgerUpdate::tlv_decode(&bytes).ok()?;
+    let odd = sha256::Hash::hash(&u.chain_hash()).to_byte_array()[0] & 1 == 1;
+    match mode {
+        "all" => {}
+        "odd" if odd => {}
+        "even" if !odd => {}
+        "odd" | "even" => return None,
+        other => panic!("DEPOSITS_TEST_TWIN_BUS={other}: all, odd or even"),
+    }
+    let mut k = u.operator_id.serialize();
+    k[0] ^= 1;
+    let mut c = u.clone();
+    c.operator_id = bitcoin::secp256k1::PublicKey::from_slice(&k).ok()?;
+    let c = deposits_core::SignedLedgerUpdate::tlv_decode(&c.tlv_encode()).ok()?;
+    if c.verify_authentic().is_err() || c == u {
+        return None;
+    }
+    let stranger = nostr_sdk::Keys::parse(&hex::encode([0x5e; 32])).unwrap();
+    nostr_sdk::EventBuilder::new(e.kind, base64::engine::general_purpose::STANDARD.encode(c.tlv_encode()))
+        .tags(e.tags.clone())
+        .custom_created_at(e.created_at)
+        .sign_with_keys(&stranger)
+        .ok()
 }
 
 type Swap = Arc<dyn Fn(&nostr_sdk::Event) -> Option<nostr_sdk::Event> + Send + Sync>;
@@ -654,6 +702,13 @@ async fn spawn_relay_full(
     let rule = Arc::new(rule);
     let (live, _) = tokio::sync::broadcast::channel::<Event>(65536);
     let name = url.clone();
+    if twin_bus().is_some() {
+        for e in stored.lock().unwrap().iter_mut() {
+            if let Some(t) = bus_twin(e) {
+                *e = t;
+            }
+        }
+    }
     stores().lock().unwrap().insert(url.clone(), stored.clone());
     let (answers, asked) = (
         Arc::new(answers),
@@ -688,7 +743,7 @@ async fn spawn_relay_full(
                                     // the sender hears of its own event, whatever is kept in its place ([`swap`])
                                     let sent = e.id;
                                     let other = swapping().lock().unwrap().get(&name).cloned();
-                                    let e = match other.and_then(|s| s(&e)) {
+                                    let e = match other.and_then(|s| s(&e)).or_else(|| bus_twin(&e)) {
                                         Some(o) if !refused => Box::new(o),
                                         _ => e,
                                     };
