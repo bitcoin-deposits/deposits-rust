@@ -387,6 +387,10 @@ pub struct DepositsHandler {
     /// See [`Handler::first_non_conforming`].
     flagged_non_conforming: Mutex<HashMap<String, u64>>,
 
+    /// Where a cosigned non-conforming update the replica finds as it applies one goes, to be
+    /// disputed ([`Self::found_cosigned_fault`]); `None` until the node listens.
+    faults: Mutex<Option<tokio::sync::mpsc::UnboundedSender<CosignedFault>>>,
+
     /// DEP-03 §"Rotation ordering": per ledger we operate, the signed rotation
     /// awaiting its QuorumBegin (carried in that update's cosign request).
     pub pending_rotation_txs: Mutex<HashMap<String, bitcoin::Transaction>>,
@@ -686,6 +690,7 @@ impl DepositsHandler {
             fork_create_locks: Mutex::new(HashMap::new()),
             damaged_ledgers,
             flagged_non_conforming: Mutex::new(flagged_non_conforming),
+            faults: Mutex::new(None),
             pending_rotation_txs: Mutex::new(HashMap::new()),
             pending_migration_manifests: Mutex::new(HashMap::new()),
             pending_rotation_cutoffs: Mutex::new(HashMap::new()),
@@ -2963,6 +2968,81 @@ impl DepositsHandler {
         }
     }
 
+    /// Every cosigned non-conforming update found from now on is sent to `to`.
+    pub(crate) fn report_faults_to(&self, to: tokio::sync::mpsc::UnboundedSender<CosignedFault>) {
+        *self.faults.lock().unwrap() = Some(to);
+    }
+
+    /// `update`, which the signed evidence proves breaks a rule (its header, or a violation
+    /// `proves_non_conformance` names), applied onto a ledger whose operator and under-cosigned
+    /// mark were `before` and whose history (not yet holding `update`) is `history`: the fault is
+    /// noted, and where the quorum cosigned it, the operator's, it goes to be disputed (DEP-06). Every way an update is applied meets here: the
+    /// ledger actor, catch-up and a gap that closes (`apply_updates_to_ledger`). Only reading what
+    /// the replica found here, after the actor was handed the update, missed every fault the actor
+    /// applied first (found 2026-12-22). Takes no ledger lock: the caller holds the write lock.
+    pub(crate) fn found_cosigned_fault(
+        &self,
+        ledger_id: &str,
+        before: (bitcoin::secp256k1::PublicKey, Option<u64>),
+        history: &[SignedLedgerUpdate],
+        update: &SignedLedgerUpdate,
+    ) {
+        self.note_non_conforming(ledger_id, update.sequence_number);
+        // A replica replayed across a hole in its JSONL holds wrong balances; it does not judge
+        // (ref3 disputed C at 67860 so). Nor one past a quorum's own under-cosigned update.
+        if update.cosignatures.is_empty()
+            || update.operator_id != before.0
+            || before.1.is_some()
+            || self.is_damaged(ledger_id)
+        {
+            return;
+        }
+        let fault = CosignedFault {
+            ledger_id: ledger_id.to_string(),
+            update: update.clone(),
+            governing_qb: deposits_core::fraud::governing_quorum_begin_seq(history, update),
+        };
+        if let Some(to) = self.faults.lock().unwrap().as_ref() {
+            let _ = to.send(fault);
+        }
+    }
+
+    /// The faults noted before this start ([`Self::note_non_conforming`]) on ledgers with no
+    /// dispute of ours: each as [`Self::found_cosigned_fault`] would have sent it, where the update
+    /// at its sequence was cosigned. A restart between noting a fault and disputing it left the
+    /// replica past the update and nobody to find it again.
+    pub(crate) fn faults_not_disputed(&self) -> Vec<CosignedFault> {
+        let flagged: Vec<(String, u64)> = (self.flagged_non_conforming.lock().unwrap().iter())
+            .map(|(k, v)| (k.clone(), *v))
+            .collect();
+        let ledgers = self.ledgers.lock().unwrap().clone();
+        let mut out = Vec::new();
+        for (id, seq) in flagged {
+            let fork = format!("{id}_");
+            if ledgers.keys().any(|k| k.starts_with(&fork)) || self.is_damaged(&id) {
+                continue;
+            }
+            let Some(l) = ledgers.get(&id) else { continue };
+            let l = l.read().unwrap();
+            let Some(at) = l.history.iter().position(|u| u.sequence_number == seq) else {
+                continue;
+            };
+            let update = &l.history[at];
+            if update.cosignatures.is_empty() {
+                continue;
+            }
+            out.push(CosignedFault {
+                ledger_id: id.clone(),
+                update: update.clone(),
+                governing_qb: deposits_core::fraud::governing_quorum_begin_seq(
+                    &l.history[..at],
+                    update,
+                ),
+            });
+        }
+        out
+    }
+
     fn flagged_path(data_dir: &std::path::Path, ledger_id: &str) -> PathBuf {
         data_dir.join("ledgers").join(format!("{ledger_id}.rulebreak"))
     }
@@ -4019,6 +4099,14 @@ impl DepositsHandler {
                 tracing::warn!("apply_updates_to_ledger {ledger_id}: refused ({why})");
                 continue;
             }
+            let before = (ledger.state.parent_pubkey, ledger.protocol.under_cosigned);
+            // As the actor judges it (DEP-02 §Block height and hash, then the rules).
+            let mut proven = deposits_core::fraud::header_violation(
+                ledger.history.last(),
+                &update,
+                deposits_core::fraud::signed_header_applies(Some(&ledger.state), &update),
+            )
+            .is_some();
             match ledger.apply_and_check_at(
                 &op,
                 update.block_height,
@@ -4026,6 +4114,9 @@ impl DepositsHandler {
                 update.sequence_number,
             ) {
                 Ok(violations) if !violations.is_empty() => {
+                    proven |= violations
+                        .iter()
+                        .any(deposits_core::fraud::proves_non_conformance);
                     tracing::warn!(
                         "apply_updates_to_ledger {}: conformance violations at seq {}: {:?}",
                         ledger_id,
@@ -4044,6 +4135,10 @@ impl DepositsHandler {
                     break;
                 }
                 _ => {}
+            }
+            if proven {
+                let history = &ledger.history;
+                self.found_cosigned_fault(ledger_id, before, history, &update);
             }
             // As the actor and a replay do.
             if matches!(
@@ -6500,3 +6595,12 @@ mod fsync_bench {
 #[cfg(test)]
 #[path = "recorded_histories.rs"]
 mod recorded_histories;
+
+/// A cosigned update of a ledger's operator that the replica found non-conforming as it applied it,
+/// with the QuorumBegin that governs it (the contagion proofs name it).
+#[derive(Clone, Debug)]
+pub(crate) struct CosignedFault {
+    pub ledger_id: String,
+    pub update: SignedLedgerUpdate,
+    pub governing_qb: Option<u64>,
+}
