@@ -2768,6 +2768,81 @@ mod lottery_updates_cache_tests {
         assert!(c.since() <= now, "since {} is past now {now}", c.since());
     }
 
+    /// The same, RUN on a node in a dispute: an authentic update of the ledger republished dated
+    /// next year, then a second member's arm. The node's next read of the dispute's updates
+    /// (what its armer set, its lottery address and its claim are built from) has that arm.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_republished_update_dated_ahead_hides_no_later_arm() {
+        use crate::node::acquisition_tests::kp;
+        use crate::node::offer_evidence_tests::World;
+        use crate::node::test_net::{give, spawn_small_relay};
+        use deposits_core::messages::LedgerOperation;
+        use nostr_sdk::{EventBuilder, Keys, Kind, Tag};
+        let published = |u: &SignedLedgerUpdate, keys: &Keys, at: u64| {
+            use base64::{engine::general_purpose::STANDARD, Engine};
+            use deposits_core::TlvEncode;
+            let op = deposits_core::TlvDecode::tlv_decode(&u.message).unwrap();
+            let t = LedgerOperation::discriminant(&op).to_string();
+            EventBuilder::new(Kind::Custom(9100), STANDARD.encode(u.tlv_encode()))
+                .tag(Tag::parse(["d", &hex::encode(u.ledger_id)[..16]]).unwrap())
+                .tag(Tag::parse(["n", &u.sequence_number.to_string()]).unwrap())
+                .tag(Tag::parse(["t", &t]).unwrap())
+                .custom_created_at(at.into())
+                .sign_with_keys(keys)
+                .unwrap()
+        };
+        let arm = |round: Option<u32>| LedgerOperation::DisputeArmed {
+            armed_block: 200,
+            commitment_hash: [1; 20],
+            target_reserves: "bcrt1qown".into(),
+            replacement_collateral: None,
+            rearm_round: round,
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let mut w = World::new().await;
+        let mut fork = w.chain.clone();
+        let enter = LedgerOperation::DisputeEnter {
+            last_valid_sequence: w.chain.updates.last().unwrap().sequence_number,
+            reason: "quorum_expired".into(),
+            anchor_block_hash: None,
+            anchor_block_height: None,
+            fraud_proof_hash: None,
+            fraud_proof: None,
+        };
+        fork.push(&kp(11), enter, 190, &[]);
+        fork.push(&kp(11), arm(None), 200, &[]);
+        let keys = Keys::generate();
+        let held: Vec<_> = (0u64..)
+            .zip(&fork.updates)
+            .map(|(i, u)| published(u, &keys, now - 3_000 + i))
+            .collect();
+        let url = spawn_small_relay(held, u64::MAX, 500).await;
+        w.net.relay = url.clone();
+        let m = w.net.node(30).await;
+        m.hold(&w.chain);
+        let id = hex::encode(fork.id);
+        let first = m.node.lottery_updates(&id).await;
+        assert!(first.contains(fork.updates.last().unwrap()), "the first arm is read");
+        // anyone republishes an authentic update of the ledger, dated next year
+        give(&url, vec![published(&fork.updates[1], &Keys::generate(), now + 365 * 86_400)]);
+        let _ = m.node.lottery_updates(&id).await;
+        // a second member arms, now
+        let mut second = fork.clone();
+        second.updates.truncate(fork.updates.len() - 1);
+        second.push(&kp(12), arm(None), 201, &[]);
+        let theirs = second.updates.last().unwrap().clone();
+        give(&url, vec![published(&theirs, &Keys::generate(), now)]);
+        let read = m.node.lottery_updates(&id).await;
+        assert!(
+            read.contains(&theirs),
+            "the second member's arm, published after the dated-ahead copy, is not read: {} updates",
+            read.len()
+        );
+    }
+
     /// A merge extends in place when no caller holds the previous updates, and leaves a
     /// caller's copy untouched when one does.
     #[test]

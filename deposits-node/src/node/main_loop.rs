@@ -549,11 +549,12 @@ impl Node {
                     [crate::nostr::ledger_tag(ledger_id.as_str())],
                 );
 
-            let events = match self
-                .nostr
-                .fetch_client()
-                .fetch_events(vec![filter], None)
-                .await
+            let events = match crate::nostr::fetch_whole(
+                self.nostr.fetch_client(),
+                vec![filter],
+                std::time::Duration::from_secs(60),
+            )
+            .await
             {
                 Ok(events) => events,
                 Err(e) => {
@@ -809,9 +810,12 @@ impl Node {
                 filter = filter.since(Timestamp::from(ts));
             }
 
-            let events = match client
-                .fetch_events(vec![filter], Some(std::time::Duration::from_secs(15)))
-                .await
+            let events = match crate::nostr::fetch_whole(
+                client,
+                vec![filter],
+                std::time::Duration::from_secs(15),
+            )
+            .await
             {
                 Ok(e) => e,
                 Err(_) => break,
@@ -1100,11 +1104,12 @@ impl Node {
                 filter = filter.until(Timestamp::from(ts));
             }
 
-            let events = self
-                .nostr
-                .fetch_client()
-                .fetch_events(vec![filter], Some(std::time::Duration::from_secs(15)))
-                .await
+            let events = crate::nostr::fetch_whole(
+                self.nostr.fetch_client(),
+                vec![filter],
+                std::time::Duration::from_secs(15),
+            )
+            .await
                 .map_err(|e| Error::Protocol(format!("Failed to fetch: {}", e)))?;
 
             if events.is_empty() {
@@ -1781,11 +1786,12 @@ impl Node {
             if let Some(ts) = until_ts {
                 filter = filter.until(Timestamp::from(ts));
             }
-            let events = self
-                .nostr
-                .fetch_client()
-                .fetch_events(vec![filter], Some(std::time::Duration::from_secs(15)))
-                .await
+            let events = crate::nostr::fetch_whole(
+                self.nostr.fetch_client(),
+                vec![filter],
+                std::time::Duration::from_secs(15),
+            )
+            .await
                 .map_err(|e| Error::Protocol(format!("catch_up fetch: {}", e)))?;
             if events.is_empty() {
                 break;

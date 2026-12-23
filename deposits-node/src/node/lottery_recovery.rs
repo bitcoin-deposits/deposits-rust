@@ -777,11 +777,12 @@ impl Node {
             .kind(Kind::Custom(crate::nostr::KIND_LEDGER_REQUEST))
             .custom_tag(crate::nostr::TAG_LEDGER_REQ, [ledger_id])
             .limit(100);
-        if let Ok(events) = self
-            .nostr
-            .fetch_client()
-            .fetch_events(vec![reveal_filter], Some(std::time::Duration::from_secs(5)))
-            .await
+        if let Ok(events) = crate::nostr::fetch_whole(
+            self.nostr.fetch_client(),
+            vec![reveal_filter],
+            std::time::Duration::from_secs(5),
+        )
+        .await
         {
             for event in events.iter() {
                 let is_lottery_reveal = event.tags.iter().any(|tag| {

@@ -121,9 +121,7 @@ pub(crate) async fn walk_relay(
             page_timeout
         };
         let started = std::time::Instant::now();
-        let got = relay
-            .fetch_events(vec![f], time, nostr_sdk::FilterOptions::ExitOnEOSE)
-            .await;
+        let got = crate::nostr::fetch_page(relay, f, time).await;
         let Ok(events) = got else {
             match until {
                 // more of that second than fits in the time

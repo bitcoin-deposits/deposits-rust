@@ -558,9 +558,18 @@ pub async fn read_whole(
 /// channel lags or closes and then says `Ok` with whatever had come, as if the relay had finished:
 /// a reader that fell 2048 notifications behind, on a busy host or beside other reads on the same
 /// relay, took part of a page, or none of it, for all.
-async fn fetch_page(
+pub async fn fetch_page(
     relay: &nostr_sdk::Relay,
     filter: Filter,
+    timeout: std::time::Duration,
+) -> Result<Vec<Event>, Error> {
+    fetch_page_of(relay, vec![filter], timeout).await
+}
+
+/// [`fetch_page`] of several filters in one subscription.
+pub async fn fetch_page_of(
+    relay: &nostr_sdk::Relay,
+    filters: Vec<Filter>,
     timeout: std::time::Duration,
 ) -> Result<Vec<Event>, Error> {
     let mut rx = relay.notifications();
@@ -569,11 +578,60 @@ async fn fetch_page(
     }
     let id = SubscriptionId::generate();
     relay
-        .send_msg(nostr_sdk::ClientMessage::req(id.clone(), vec![filter]))
+        .send_msg(nostr_sdk::ClientMessage::req(id.clone(), filters))
         .map_err(|e| Error::Nostr(format!("relay read not finished: {e}")))?;
     let got = read_page(&mut rx, &id, timeout).await;
     let _ = relay.send_msg(nostr_sdk::ClientMessage::close(id));
     got
+}
+
+/// What every connected relay of `client` holds for `filters`, newest first and each event once,
+/// and whether each of them finished (EOSE, see [`fetch_page`]). Not finished also when none is
+/// connected. The pool's `Client::fetch_events` says `Ok` with what had come on a lagged channel,
+/// a relay that timed out, or none connected: for a read whose emptiness or wholeness means
+/// something, this instead.
+pub async fn fetch_answered(
+    client: &Client,
+    filters: Vec<Filter>,
+    timeout: std::time::Duration,
+) -> (Vec<Event>, bool) {
+    let mut reads = tokio::task::JoinSet::new();
+    for relay in client.relays().await.into_values() {
+        if relay.is_connected() {
+            let filters = filters.clone();
+            reads.spawn(async move { fetch_page_of(&relay, filters, timeout).await });
+        }
+    }
+    let mut finished = !reads.is_empty();
+    let (mut seen, mut out) = (std::collections::HashSet::new(), Vec::new());
+    while let Some(got) = reads.join_next().await {
+        match got {
+            Ok(Ok(events)) => {
+                for e in events {
+                    if seen.insert(e.id) {
+                        out.push(e);
+                    }
+                }
+            }
+            _ => finished = false,
+        }
+    }
+    out.sort_by_key(|e| (std::cmp::Reverse(e.created_at), e.id));
+    (out, finished)
+}
+
+/// [`fetch_answered`], `Err` unless every connected relay finished.
+pub async fn fetch_whole(
+    client: &Client,
+    filters: Vec<Filter>,
+    timeout: std::time::Duration,
+) -> Result<Vec<Event>, Error> {
+    match fetch_answered(client, filters, timeout).await {
+        (events, true) => Ok(events),
+        (_, false) => Err(Error::Nostr(
+            "relay read not finished: a relay did not answer whole, or none is connected".into(),
+        )),
+    }
 }
 
 /// The events of subscription `id` from `rx` until its EOSE: `Err` if the relay closed it, the
@@ -2915,12 +2973,7 @@ impl NostrTransport {
             filter = filter.authors([self.keys.public_key(), self.operator_author_pubkey()?]);
         }
         let relay = self.history_client.relay(url).await.map_err(of_relay)?;
-        let events = relay
-            .fetch_events(
-                vec![filter],
-                std::time::Duration::from_secs(15),
-                nostr_sdk::FilterOptions::ExitOnEOSE,
-            )
+        let events = fetch_page(&relay, filter, std::time::Duration::from_secs(15))
             .await
             .map_err(|e| Error::Nostr(format!("{url}: {e}")))?;
         let carried = events.iter().map(|e| BASE64.decode(&e.content).unwrap_or_default());
@@ -3617,9 +3670,8 @@ impl NostrTransport {
             .author(author)
             .limit(1);
 
-        let events = self
-            .client
-            .fetch_events(vec![filter], Some(std::time::Duration::from_secs(5)))
+        // Whole or not at all: a short read is "no list", every revocation dropped.
+        let events = fetch_whole(&self.client, vec![filter], std::time::Duration::from_secs(5))
             .await
             .map_err(|e| Error::Nostr(format!("Failed to fetch subkey list: {}", e)))?;
 
@@ -4231,9 +4283,8 @@ impl NostrTransport {
                 .custom_tag(TAG_LEDGER_REQ, [ledger_id]),
         ];
 
-        let events = self
-            .client
-            .fetch_events(filters, Some(std::time::Duration::from_secs(10)))
+        // A reveal missed is a winner miscounted: whole or not at all.
+        let events = fetch_whole(&self.client, filters, std::time::Duration::from_secs(10))
             .await
             .map_err(|e| Error::Nostr(format!("Failed to fetch reveals: {}", e)))?;
 
@@ -4263,9 +4314,7 @@ impl NostrTransport {
                 .kind(Kind::Custom(KIND_ROTATION_TX))
                 .custom_tag(TAG_LEDGER_REQ, [ledger_id]),
         ];
-        let events = self
-            .client
-            .fetch_events(filters, Some(std::time::Duration::from_secs(10)))
+        let events = fetch_whole(&self.client, filters, std::time::Duration::from_secs(10))
             .await
             .map_err(|e| Error::Nostr(format!("Failed to fetch rotations: {}", e)))?;
         Ok(events
@@ -4976,9 +5025,8 @@ impl NostrTransport {
                 SingleLetterTag::lowercase(Alphabet::O),
                 [operator_pubkey_hex],
             );
-        let events = self
-            .client
-            .fetch_events(vec![filter], Some(std::time::Duration::from_secs(10)))
+        // A ledger left out is one a fraud proof is not acted on for.
+        let events = fetch_whole(&self.client, vec![filter], std::time::Duration::from_secs(10))
             .await
             .map_err(|e| Error::Nostr(format!("Failed to fetch advertisements: {}", e)))?;
         let mut ids: Vec<String> = Vec::new();
@@ -5504,12 +5552,10 @@ impl NostrTransport {
             }
 
             let asked = std::time::Instant::now();
-            let events = self
-                .history_client
-                .fetch_events(vec![filter], Some(TIMEOUT))
-                .await
-                .map_err(|e| Error::Nostr(format!("Failed to fetch events: {}", e)))?;
-            in_time &= asked.elapsed() < TIMEOUT;
+            // A page that did not end in EOSE is not whole, however fast it came.
+            let (events, answered) =
+                fetch_answered(&self.history_client, vec![filter], TIMEOUT).await;
+            in_time &= answered && asked.elapsed() < TIMEOUT;
 
             if events.is_empty() {
                 break;

@@ -3883,11 +3883,12 @@ impl Node {
                 [deposits_nostr::ledger_tag(ledger_id)],
             )
             .limit(200);
-        let Ok(events) = self
-            .nostr
-            .fetch_client()
-            .fetch_events(vec![filter], Some(std::time::Duration::from_secs(5)))
-            .await
+        let Ok(events) = crate::nostr::fetch_whole(
+            self.nostr.fetch_client(),
+            vec![filter],
+            std::time::Duration::from_secs(5),
+        )
+        .await
         else {
             return Vec::new();
         };
@@ -3930,8 +3931,7 @@ impl Node {
                 [deposits_nostr::ledger_tag(ledger_id)],
             )
             .limit(50);
-        let events = client
-            .fetch_events(vec![filter], Some(std::time::Duration::from_secs(5)))
+        let events = crate::nostr::fetch_whole(client, vec![filter], std::time::Duration::from_secs(5))
             .await
             .ok()?;
 
