@@ -562,6 +562,10 @@ fn verified_ledger_plain(
         .filter(|u| u.verify_authentic().is_ok())
         .cloned()
         .collect();
+    // every key in its party's one form first (`acceptance::one_per_update`): a set that holds only
+    // the parity copy of an update holds that update (review 2026-12-23; as cl-deposits'
+    // `verified-ledger`). Unrestored, a ledger handed as copies read as one with no history.
+    let authentic = crate::acceptance::one_per_update(authentic);
     ledger_of_authentic(&authentic, ledger_id)
 }
 

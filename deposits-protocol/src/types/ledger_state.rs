@@ -740,7 +740,8 @@ pub fn migration_evidence(
         return Err("the QuorumBegin did not consume that notice".into());
     };
     if qu.verify_operator_signature().is_err()
-        || qu.operator_id != nu.operator_id
+        // by x: both are carried, and a parity copy of either is the update it copies
+        || !crate::fraud::same_x(&qu.operator_id, &nu.operator_id)
         || qu.ledger_id != nu.ledger_id
         || qu.sequence_number <= nu.sequence_number
         || consumed_notice != Some(notice_id)

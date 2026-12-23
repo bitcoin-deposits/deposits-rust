@@ -129,7 +129,13 @@ fn genuine_origin(updates: &[SignedLedgerUpdate]) -> Option<PublicKey> {
                 reserves_id,
                 genesis_block,
                 ..
-            }) if operator_id == u.operator_id
+            // its signer by x (DEP-02 "Keys are compared by x"): a parity copy of the LedgerOpen is
+            // the LedgerOpen, and the operator is the key the operation names, which the id derives
+            // from. By 33 bytes a set that held only the copy had no origin (and, in a test process
+            // where SYNTHETIC_ORIGIN was set, the copy's header key for its operator: a respectful
+            // confiscation then paid the change to the hash of the key's other form, and a judge
+            // that rebuilt it excused nothing)
+            }) if crate::acceptance::same_party(&operator_id, &u.operator_id)
                 && crate::types::LedgerState::compute_ledger_id(
                     &operator_id,
                     &reserves_id,

@@ -587,6 +587,11 @@ async fn live_dispute(parity: u8, twin: u8) {
             excused &= s.excused(m, &tx, h).await;
         }
         if (drawn && excused) || std::time::Instant::now() >= by {
+            if !(drawn && excused) {
+                for m in &s.ms {
+                    super::named_dispute_tests::judged(&s, m, &tx, h).await; // says why
+                }
+            }
             assert!(drawn, "every member's arm is in a draw each member reads");
             assert!(excused, "each member excuses the confiscation");
             break;
@@ -909,4 +914,24 @@ async fn every_read_of_a_relay_of_copies_is_the_plain_relays() {
     hold(&url, events);
     assert_eq!(settled(v0).await, v0, "and the odd half of that relay swapped for copies ({n}): the verdicts");
     println!("signed again: {} updates beside the first; verdicts equal, also with {n} copies in place", again.len());
+}
+
+/// A set that holds a ledger's `LedgerOpen` only as its parity copy still has its origin, and the
+/// operator is the key the operation names (whole-lib runs 2026-12-23: with another test's
+/// `SYNTHETIC_ORIGIN` set, the copy's header key was taken, and the confiscation's change went to
+/// the hash of the key's other form).
+#[test]
+fn a_copy_of_the_ledger_open_names_the_operator_the_operation_names() {
+    let op = kp(1);
+    let c = Chain::open(&op, "bcrt1qorigin", 0, 0);
+    let of = |u: &SignedLedgerUpdate| {
+        deposits_core::custody::Custody::of(std::slice::from_ref(u)).map(|c| c.operator())
+    };
+    assert_eq!(of(&c.updates[0]), Some(op.public_key()), "the update itself");
+    let mut copy = c.updates[0].clone();
+    let mut k = copy.operator_id.serialize();
+    k[0] ^= 1;
+    copy.operator_id = PublicKey::from_slice(&k).unwrap();
+    assert!(copy.verify_authentic().is_ok());
+    assert_eq!(of(&copy), Some(op.public_key()), "its parity copy");
 }
