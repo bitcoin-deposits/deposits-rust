@@ -825,6 +825,33 @@ impl LedgerView {
         self.ledger().ok()
     }
 
+    /// Why nothing is paid into the ledger by `what` when `on` (decisions 1 and 2, the user's; see
+    /// [`refuse_flagged_quorum`]): the warnings of the QuorumBegin in force that seat one party twice, the
+    /// custodian's own key, or a seat nobody can show was agreed to. An exit is never refused.
+    pub fn flagged_refusal(&self, what: Paying, on: bool) -> Option<String> {
+        use deposits_core::seat_warnings::{seat_warnings, SeatWarningKind as K};
+        if !on || what == Paying::Exit {
+            return None;
+        }
+        let l = self.verified()?;
+        let in_force = (l.history.iter())
+            .filter(|u| deposits_core::vault_spend::op_is(&u.message, 12))
+            .map(|u| u.sequence_number)
+            .max()?;
+        let flagged: Vec<String> = seat_warnings(&l.history, &self.ledger_id)
+            .into_iter()
+            .filter(|w| w.seq == in_force && matches!(w.kind, K::SeatedTwice | K::CustodianSeated | K::Unconsented))
+            .map(|w| w.line())
+            .collect();
+        (!flagged.is_empty()).then(|| {
+            format!(
+                "nothing is paid into this ledger ({}): {}; an exit out of it is still signed",
+                what.name(),
+                flagged.join("; ")
+            )
+        })
+    }
+
     /// What the quorums the chain it holds seats give cause to think about, as sentences (DEP-04 "What a
     /// wallet warns of in a quorum", [`deposits_core::seat_warnings`]): said, nothing refused.
     pub fn seat_warnings(&self) -> Vec<String> {
@@ -1180,6 +1207,32 @@ fn read_at(path: &Path, places: &[Place]) -> std::io::Result<Vec<Vec<u8>>> {
 fn line_hash(encoded: &[u8]) -> [u8; 32] {
     use bitcoin::hashes::{sha256, Hash};
     sha256::Hash::hash(encoded).to_byte_array()
+}
+
+/// What a request does with the ledger's money, for [`LedgerView::flagged_refusal`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Paying {
+    Deposit,
+    Offer,
+    Invoice,
+    Exit,
+}
+
+impl Paying {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Deposit => "deposit",
+            Self::Offer => "offer",
+            Self::Invoice => "invoice",
+            Self::Exit => "exit",
+        }
+    }
+}
+
+/// Whether to refuse paying into a flagged quorum: `DEPOSITS_REFUSE_FLAGGED_QUORUM=1`. Off otherwise: what
+/// a wallet accepts as a ledger is a ruling (decisions 1 and 2), not the wallet's.
+pub fn refuse_flagged_quorum() -> bool {
+    std::env::var("DEPOSITS_REFUSE_FLAGGED_QUORUM").is_ok_and(|v| v == "1")
 }
 
 #[cfg(test)]

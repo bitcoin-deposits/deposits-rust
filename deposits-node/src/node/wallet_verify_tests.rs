@@ -1778,7 +1778,7 @@ async fn no_stranger_sets_the_height_a_wallet_signs_at() {
         tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
         (operator.publish_ledger_advertisement(&ad(height)).await).unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-        let asked = quorum_still_sits(&w, &id(&c), &deposit(US)).await;
+        let asked = quorum_still_sits(&w, &id(&c), &deposit(US), deposits_wallet::wallet_cli::view::Paying::Invoice).await;
         assert_eq!(asked.is_ok(), sits, "{height}: {asked:?}");
         assert!(sits || asked.unwrap_err().contains("seats a quorum again"));
     }

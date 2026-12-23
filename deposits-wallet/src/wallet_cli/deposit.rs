@@ -134,6 +134,9 @@ pub async fn open_new_deposit(args: &[String]) -> Result<(), Box<dyn std::error:
     // chain: a `QuorumBegin` read off a relay is anyone's.
     let view = super::ledger_view(&transport, &ledger_id).await;
     let quorum_expiry = view.require("open a deposit on it")?.state.quorum_expiry;
+    if let Some(why) = view.flagged_refusal(super::view::Paying::Deposit, super::view::refuse_flagged_quorum()) {
+        return Err(why.into());
+    }
     if let Some(expiry) = quorum_expiry {
         let tip = super::clock(&transport, &ledger_id, &[0; 16]).await?.tip;
         if super::ESPLORA.get().is_none() {
@@ -668,7 +671,7 @@ pub async fn add_offer(args: &[String]) -> Result<(), Box<dyn std::error::Error>
     });
 
     let deposit_id = deposits_core::types::compute_deposit_id(&descriptor);
-    let height = super::quorum_still_sits(&transport, ledger_id, &deposit_id).await?;
+    let height = super::quorum_still_sits(&transport, ledger_id, &deposit_id, super::view::Paying::Offer).await?;
     println!("Sending offer request to operator...");
 
     let request_id = transport

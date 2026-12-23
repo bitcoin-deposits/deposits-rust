@@ -631,14 +631,19 @@ pub async fn clock(
 }
 
 /// Ask for no address or invoice to pay into a ledger whose quorum's term is over: what is paid there is
-/// not credited before a new quorum sits ([`clock::quorum_ended`]). The height it went by, when it sits.
+/// not credited before a new quorum sits ([`clock::quorum_ended`]); nor, behind its switch, into a flagged
+/// quorum ([`view::LedgerView::flagged_refusal`]). The height it went by, when it sits.
 pub async fn quorum_still_sits(
     transport: &deposits_nostr::NostrTransport,
     ledger_id: &str,
     deposit_id: &[u8; 16],
+    what: view::Paying,
 ) -> Result<u32, String> {
     let view = ledger_view(transport, ledger_id).await;
     let ledger = view.require("pay into it").map_err(|e| e.to_string())?;
+    if let Some(why) = view.flagged_refusal(what, view::refuse_flagged_quorum()) {
+        return Err(why);
+    }
     let end = ledger.state.quorum_expiry;
     let told = match explorer_tip().await {
         Some(tip) => tip,
