@@ -419,7 +419,7 @@ pub struct DepositsHandler {
     pub latest_quorum_begins: Mutex<HashMap<String, Option<SignedLedgerUpdate>>>,
     /// [`Self::custody_rows_held`]'s memory: per ledger longer than the in-memory history, every
     /// `QuorumBegin` below the sequence named, read from the disk log once.
-    old_custody_rows: Mutex<HashMap<String, (u64, Vec<SignedLedgerUpdate>)>>,
+    pub(crate) old_custody_rows: Mutex<HashMap<String, (u64, Vec<SignedLedgerUpdate>)>>,
     /// How often [`Self::complete_history`] parsed a log.
     #[cfg(test)]
     pub(crate) whole_reads: std::sync::atomic::AtomicUsize,
@@ -2297,13 +2297,26 @@ impl DepositsHandler {
     }
 
     /// Every `QuorumBegin` of our replica of `ledger_id`, oldest first, also those older than the
-    /// in-memory history.
+    /// in-memory history: those of the ledger's own chain. A log written across a custody change
+    /// holds the deposed operator's later ones too, and one of them can stand at the sequence of
+    /// the custodian's: kept one per sequence, the first written, it was the deposed operator's
+    /// that was read, and the custodian's vault went unwatched (run 2026-12-23,
+    /// `both_quorum_begins_at_one_sequence_are_watched`). cl-deposits sets those updates aside
+    /// when its fork becomes the base (`promote-fork`).
     pub(crate) fn quorum_begins_held(&self, ledger_id: &str) -> Vec<SignedLedgerUpdate> {
         use deposits_core::vault_spend::{op_is, QUORUM_BEGIN};
-        let mut qbs = self.custody_rows_held(ledger_id);
-        qbs.retain(|u| op_is(&u.message, QUORUM_BEGIN));
-        qbs.dedup_by_key(|u| u.sequence_number);
-        qbs
+        let mut rows = self.custody_rows_held(ledger_id);
+        if let Some(custody) = deposits_core::custody::Custody::of(&rows) {
+            // A custodian that has seated no quorum yet is not among them: it wrote the tip.
+            let tip = self.ledgers.lock().unwrap().get(ledger_id).cloned();
+            let tip = tip.and_then(|l| l.read().unwrap().history.last().map(|u| u.operator_id));
+            let unseated = tip.filter(|by| *by != custody.operator());
+            rows.retain(|u| custody.on_chain(u) || unseated == Some(u.operator_id));
+        }
+        rows.retain(|u| op_is(&u.message, QUORUM_BEGIN));
+        // one update held with two sets of cosignatures is one QuorumBegin; two that differ are two
+        rows.dedup_by(|a, b| a.sequence_number == b.sequence_number && a.message == b.message);
+        rows
     }
 
     /// `history` (in memory, capped) with, before it, what decides whose the ledger is and which

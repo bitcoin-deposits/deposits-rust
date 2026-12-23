@@ -1661,7 +1661,7 @@ async fn a_long_ledgers_rotation_is_judged_by_its_custody_rows() {
         m.hold(&c);
         let id = hex::encode(c.id);
         let h = &m.node.handler;
-        crate::handler::DepositsHandler::archive_append_updates_at(&m.node.data_dir, &id, &dead)
+        crate::handler::DepositsHandler::archive_append_updates_at(&m.node.handler.data_dir, &id, &dead)
             .unwrap();
         m.keep_only_the_newest(&id);
         let held = m.ledger(&id).history.clone();
@@ -1682,6 +1682,99 @@ async fn a_long_ledgers_rotation_is_judged_by_its_custody_rows() {
         };
         assert_eq!(of(&rows), of(&c.updates));
     }
+}
+
+/// A replica that followed the deposed operator past the fork point holds, in its log, that
+/// operator's QuorumBegin beside the custodian's, and they can stand at one sequence. Both vaults are
+/// watched: the reader kept one QuorumBegin per sequence, the first written, which is the deposed
+/// operator's, and the custodian's vault, where the money is, went unwatched.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn both_quorum_begins_at_one_sequence_are_watched() {
+    use super::vault_watch::{recent_vaults, watched_vaults};
+    use bitcoin::hashes::Hash as _;
+    let net = TestNet::new(1200).await;
+    let acquired = acquired_chain();
+    let ops = super::test_net::ops(&acquired);
+    let pos = |f: fn(&LedgerOperation) -> bool| ops.iter().position(f).unwrap();
+    let fork = pos(|o| matches!(o, LedgerOperation::DisputeEnter { .. }));
+    let begin = pos(|o| matches!(o, LedgerOperation::QuorumBegin { .. }));
+    let members = members();
+    let winner = members.iter().find(|m| m.public_key() == acquired[fork].operator_id).unwrap();
+    let mut c = funded(&net);
+    c.id = acquired[0].ledger_id;
+    // the deposed operator goes on from the fork point, to a QuorumBegin at the sequence the
+    // custodian's will have
+    c.updates = acquired[..fork].to_vec();
+    for seed in 0..(acquired.len() - fork) as u8 {
+        c.push(&kp(OP), open(50 + seed), 400, &[]);
+    }
+    c.push(&kp(OP), with_vault(&ops[begin], [0xd1; 32]), 400, &[]);
+    let dead = c.updates.split_off(fork);
+    c.updates = acquired.clone();
+    let l = deposits_core::chain::verified_ledger(&acquired, &hex::encode(c.id)).unwrap();
+    let staged =
+        |k: &Keypair| l.state.next_quorum_members.iter().any(|m| m.pubkey == k.public_key());
+    let seats: Vec<Keypair> = (1..=250).map(kp).filter(staged).collect();
+    let seats: Vec<&Keypair> = seats.iter().collect();
+    c.push(winner, with_vault(&ops[begin], [0xc2; 32]), 1150, &seats);
+    let l = deposits_core::chain::verified_ledger(&c.updates, &hex::encode(c.id)).unwrap();
+    let seated = |k: &&Keypair| l.state.quorum_members.iter().any(|m| m.pubkey == k.public_key());
+    let seats: Vec<&Keypair> = seats.into_iter().filter(seated).collect();
+    c.push(winner, open(70), 1150, &seats);
+    assert_eq!(
+        dead.last().unwrap().sequence_number,
+        c.updates[c.updates.len() - 2].sequence_number
+    );
+    let m = net.node(42).await;
+    m.hold(&c);
+    let id = hex::encode(c.id);
+    // the log as a replica that followed the deposed operator first wrote it: its rows before
+    // the custodian's
+    let log = m.node.handler.data_dir.join("ledgers").join(format!("{id}.jsonl"));
+    let ours = std::fs::read(&log).unwrap();
+    std::fs::remove_file(&log).unwrap();
+    crate::handler::DepositsHandler::archive_append_updates_at(&m.node.handler.data_dir, &id, &dead)
+        .unwrap();
+    use std::io::Write as _;
+    std::fs::OpenOptions::new().append(true).open(&log).unwrap().write_all(&ours).unwrap();
+    m.keep_only_the_newest(&id);
+    let held = m.node.handler.quorum_begins_held(&id);
+    let vaults: Vec<[u8; 32]> = recent_vaults(&held).iter().map(|(o, _)| *o.txid.as_byte_array()).collect();
+    let by: Vec<_> = held.iter().map(|u| (u.sequence_number, u.operator_id)).collect();
+    assert!(vaults.contains(&[0xc2; 32]), "the custodian's vault is not watched: {by:?}");
+    let begins = [(id.clone(), held.clone())].into_iter().collect();
+    assert!(watched_vaults(&begins).iter().any(|o| *o.txid.as_byte_array() == [0xc2u8; 32]));
+    // and only the chain's: what its deposed operator went on to sign is not the ledger's (cl sets it
+    // aside at promote-fork), whatever its sequence
+    assert_eq!(by, [(begin as u64, kp(OP).public_key()), (acquired.len() as u64, winner.public_key())]);
+    // a later one of the deposed operator's is not the newest QuorumBegin a dispute is read under
+    let mut later = funded(&net);
+    later.id = c.id;
+    later.updates = acquired[..fork].to_vec();
+    later.updates.extend(dead.iter().cloned());
+    for seed in 0..4 {
+        later.push(&kp(OP), open(90 + seed), 400, &[]);
+    }
+    later.push(&kp(OP), with_vault(&ops[begin], [0xd3; 32]), 400, &[]);
+    let more = later.updates.split_off(fork + dead.len());
+    crate::handler::DepositsHandler::archive_append_updates_at(&m.node.handler.data_dir, &id, &more)
+        .unwrap();
+    m.node.handler.old_custody_rows.lock().unwrap().clear();
+    let held = m.node.handler.quorum_begins_held(&id);
+    assert_eq!(held.iter().map(|u| (u.sequence_number, u.operator_id)).collect::<Vec<_>>(), by);
+}
+
+/// The QuorumBegin `op` with `txid` as its vault's, the only rung.
+fn with_vault(op: &LedgerOperation, txid: [u8; 32]) -> LedgerOperation {
+    let mut op = op.clone();
+    match &mut op {
+        LedgerOperation::QuorumBegin { new_outpoint_txid, rotation_rungs, .. } => {
+            *new_outpoint_txid = txid;
+            rotation_rungs.clear();
+        }
+        _ => panic!("not a QuorumBegin"),
+    }
+    op
 }
 
 /// `c` with deposits opened up to `n` updates, each cosigned.
