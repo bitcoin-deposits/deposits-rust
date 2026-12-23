@@ -1262,21 +1262,24 @@ impl crate::node::Node {
         };
         let now = std::sync::Arc::new((updates, manifests));
         let mut judged = self
-            .judge_with(lid, &now, tx, height, first.is_none())
+            .judge_with(lid, &now, tx, height, first.is_none(), asker)
             .await;
         if let (Some(first), Judged::Unknown(_)) = (&first, judged) {
-            judged = self.judge_with(lid, first, tx, height, true).await;
+            judged = self.judge_with(lid, first, tx, height, true, asker).await;
         }
         let mut open = open_questions().lock().unwrap();
         match judged {
             Judged::Unknown(Waits::Outcomes) => {
-                // the one longest not asked makes way
-                if open.len() >= 64 && !open.contains_key(&(asker, txid)) {
-                    let oldest = open.iter().min_by_key(|(_, q)| q.0).map(|(k, _)| *k);
+                // the stranger's longest not asked makes way; a spend of a vault we are seated on
+                // never does, so nobody else's questions make ours be asked anew on what came since
+                let strangers = || open.iter().filter(|(_, q)| !q.2);
+                if strangers().count() >= 64 && !open.contains_key(&(asker, txid)) {
+                    let oldest = strangers().min_by_key(|(_, q)| q.0).map(|(k, _)| *k);
                     open.remove(&oldest.expect("64 are open"));
                 }
                 let asked_on = first.unwrap_or(now);
-                open.insert((asker, txid), (std::time::Instant::now(), asked_on));
+                let seated = self.seated_on_spent_vault(ledger_id, tx);
+                open.insert((asker, txid), (std::time::Instant::now(), asked_on, seated));
             }
             _ => {
                 open.remove(&(asker, txid));
@@ -1414,6 +1417,39 @@ impl crate::node::Node {
         }
     }
 
+    /// Whether `tx` spends a vault of `ledger_id` that we are seated on: the `QuorumBegin` of our
+    /// own replica whose vault `tx` takes names us among its members. Not the latest one's
+    /// members: a vault stolen before a rotation confirms is the old quorum's, whoever the new one
+    /// seats. What a relay serves of a ledger counts for nothing here, so nobody seats us on a
+    /// vault of theirs to jump the line.
+    pub(crate) fn seated_on_spent_vault(&self, ledger_id: &str, tx: &Transaction) -> bool {
+        let Some(ledger) = self.handler.ledgers.lock().unwrap().get(ledger_id).cloned() else {
+            return false;
+        };
+        let l = ledger.read().unwrap();
+        let custody = deposits_core::custody::Custody::of(&l.history);
+        let spent = |v: OutPoint| tx.input.iter().any(|i| i.previous_output == v);
+        (l.history.iter())
+            .filter(|u| custody.as_ref().is_none_or(|c| c.on_chain(u)))
+            .filter_map(|u| LedgerOperation::tlv_decode(&u.message).ok())
+            .any(|op| match op {
+                LedgerOperation::QuorumBegin {
+                    new_outpoint_txid,
+                    new_outpoint_vout,
+                    rotation_rungs,
+                    quorum_members,
+                    ..
+                } => {
+                    let vaults = std::iter::once(new_outpoint_txid).chain(rotation_rungs.iter().copied());
+                    let ours = quorum_members.iter().any(|m| m.pubkey == self.node_id);
+                    ours && vaults
+                        .map(|t| OutPoint::new(bitcoin::Txid::from_byte_array(t), new_outpoint_vout))
+                        .any(spent)
+                }
+                _ => false,
+            })
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn judge_with(
         &self,
@@ -1422,6 +1458,7 @@ impl crate::node::Node {
         tx: &Transaction,
         height: Option<u32>,
         try_outcomes: bool,
+        asker: Asker,
     ) -> Judged {
         let (updates, manifests) = published;
         let (chain, network) = (self.wallet.chain_backend(), self.wallet.network());
@@ -1436,6 +1473,11 @@ impl crate::node::Node {
         let grounds = Box::pin(self.grounds_verdicts(&updates)).await;
         let manifests = self.named_disputes(&updates, manifests, height).await;
         let id_log = ledger_id.to_string();
+        let place = Place {
+            ledger: lid,
+            own: asker != Asker::Proof,
+            seated: self.seated_on_spent_vault(&ledger_id, &tx),
+        };
         let evidence = {
             // the chain until the spend is six deep, which is as far as a rebuild reads it
             let tip = self.wallet.get_block_height().unwrap_or(0);
@@ -1497,7 +1539,7 @@ impl crate::node::Node {
             if readings.is_empty() && named.is_empty() {
                 return (Judged::No, why);
             }
-            let verdict = judge_outcomes(evidence, try_outcomes, move || {
+            let verdict = outcome_queue().ask(evidence, place, try_outcomes, move || {
                 for r in readings
                     .iter()
                     .map(|g| rebuild_matching(&*chain, &lid, &updates, network, &tx, height, g))
@@ -1556,10 +1598,10 @@ type Published = (Vec<SignedLedgerUpdate>, Vec<Vec<NamedArm>>);
 const GIVEN_UP: std::time::Duration = std::time::Duration::from_secs(600);
 
 /// The questions without a verdict while the outcomes of their grounds are tried: when they were last
-/// asked, and what was published when they first were.
+/// asked, what was published when they first were, and whether we are seated on the vault spent.
 type Questions = std::collections::HashMap<
     (Asker, bitcoin::Txid),
-    (std::time::Instant, std::sync::Arc<Published>),
+    (std::time::Instant, std::sync::Arc<Published>, bool),
 >;
 fn open_questions() -> &'static std::sync::Mutex<Questions> {
     static OPEN: std::sync::OnceLock<std::sync::Mutex<Questions>> = std::sync::OnceLock::new();
@@ -1583,49 +1625,199 @@ pub(super) enum Waits {
 }
 
 /// A spend and what it is judged by.
-type Evidence = (bitcoin::Txid, [u8; 32]);
+pub(super) type Evidence = (bitcoin::Txid, [u8; 32]);
 
-/// What trying every outcome of the unjudged grounds came to; `None` while it is being tried.
-type Tried = std::collections::HashMap<Evidence, Option<Judged>>;
-fn judged() -> &'static std::sync::Mutex<Tried> {
-    static JUDGED: std::sync::OnceLock<std::sync::Mutex<Tried>> = std::sync::OnceLock::new();
-    JUDGED.get_or_init(Default::default)
+/// Who a spend's outcomes are tried for: the ledger whose vault it spent; whether the question is
+/// our own (the vault watch's, on what our replica and the relay hold) or a stranger's (a proof
+/// received, built on what its sender chose); and whether we are seated on the vault it spent (a
+/// member of the `QuorumBegin` whose vault it is, by our own replica).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Place {
+    pub ledger: [u8; 32],
+    pub own: bool,
+    pub seated: bool,
 }
 
-/// The verdict `outcomes` came to for `evidence`, once for all who ask. They are tried on a thread of
-/// their own, one spend at a time, if `start` says to: up to 256 rebuilds belong neither in the vault
-/// watch nor before an answer, and until they are done no verdict is a true one. Where they wait on
-/// the chain, or fail, the next who asks starts them again.
-fn judge_outcomes(
+impl Place {
+    /// Only our own question of a vault we are seated on goes first.
+    fn first(&self) -> bool {
+        self.own && self.seated
+    }
+}
+
+/// At most this many spends wait for strangers' vaults, all ledgers together.
+pub(crate) const STRANGERS_WAITING: usize = 64;
+/// At most this many of them of one ledger.
+pub(crate) const ONE_LEDGERS_WAITING: usize = 4;
+
+type Outcomes = Box<dyn FnOnce() -> Judged + Send + 'static>;
+
+struct Job {
     evidence: Evidence,
-    start: bool,
-    outcomes: impl FnOnce() -> Judged + Send + 'static,
-) -> Judged {
-    const TRYING: Judged = Judged::Unknown(Waits::Outcomes);
-    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let mut known = judged().lock().unwrap();
-    if let Some(v) = known.get(&evidence) {
-        return v.unwrap_or(TRYING);
+    place: Place,
+    outcomes: Outcomes,
+    /// It took an older question's place: it is tried before another takes its own.
+    replaced: bool,
+}
+
+/// The spends whose outcomes wait to be tried, the one being tried, and what those tried came to.
+/// One place for one spend: what a spend is judged by changes with every entry and every block, and a
+/// newer question of it takes the older one's place in the line. A spend of a vault we are seated on
+/// goes before every stranger's and is never refused a place; strangers' wait in order, at most
+/// [`ONE_LEDGERS_WAITING`] of one ledger and [`STRANGERS_WAITING`] in all.
+#[derive(Default)]
+pub(super) struct OutcomeQueue {
+    state: std::sync::Mutex<QueueState>,
+}
+
+#[derive(Default)]
+struct QueueState {
+    tried: std::collections::HashMap<Evidence, Judged>,
+    waiting: std::collections::VecDeque<Job>,
+    running: Option<Evidence>,
+    working: bool,
+}
+
+const TRYING: Judged = Judged::Unknown(Waits::Outcomes);
+
+impl OutcomeQueue {
+    /// The verdict `outcomes` came to for `evidence`, once for all who ask. They are tried on a thread
+    /// of their own, one spend at a time, if `start` says to: up to 256 rebuilds belong neither in the
+    /// vault watch nor before an answer, and until they are done no verdict is a true one. Where they
+    /// wait on the chain, or fail, the next who asks starts them again.
+    pub(super) fn ask(
+        &'static self,
+        evidence: Evidence,
+        place: Place,
+        start: bool,
+        outcomes: impl FnOnce() -> Judged + Send + 'static,
+    ) -> Judged {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(v) = s.tried.get(&evidence) {
+            return *v;
+        }
+        if s.running == Some(evidence) || s.waiting.iter().any(|j| j.evidence == evidence) {
+            return TRYING;
+        }
+        if !start {
+            return TRYING;
+        }
+        let outcomes: Outcomes = Box::new(outcomes);
+        // The spend's older question of the same asker gives way to this one where it waits, once:
+        // one that has given way is tried before it gives way again. Ours never gives way to a
+        // stranger's, nor does a stranger's inherit our place.
+        let same = |j: &Job| j.evidence.0 == evidence.0 && j.place.own == place.own;
+        if let Some(i) = s.waiting.iter().position(same) {
+            if s.waiting[i].replaced {
+                return TRYING;
+            }
+            let old = s.waiting.remove(i).expect("found");
+            s.enqueue(Job {
+                evidence,
+                place: Place {
+                    seated: place.seated || old.place.seated,
+                    ..place
+                },
+                outcomes,
+                replaced: true,
+            });
+        } else if place.first() {
+            s.enqueue(Job {
+                evidence,
+                place,
+                outcomes,
+                replaced: false,
+            });
+        } else {
+            let strangers = s.waiting.iter().filter(|j| !j.place.first());
+            let (all, of_ledger) = strangers.fold((0, 0), |(a, l), j| {
+                (a + 1, l + usize::from(j.place.ledger == place.ledger))
+            });
+            if all >= STRANGERS_WAITING || of_ledger >= ONE_LEDGERS_WAITING {
+                return TRYING;
+            }
+            s.enqueue(Job {
+                evidence,
+                place,
+                outcomes,
+                replaced: false,
+            });
+        }
+        if !s.working {
+            s.working = true;
+            std::thread::spawn(move || self.work());
+        }
+        TRYING
     }
-    if !start || known.values().filter(|v| v.is_none()).count() >= 64 {
-        return TRYING;
+
+    fn work(&'static self) {
+        loop {
+            let job = {
+                let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                match s.waiting.pop_front() {
+                    Some(j) => {
+                        s.running = Some(j.evidence);
+                        j
+                    }
+                    None => {
+                        s.working = false;
+                        return;
+                    }
+                }
+            };
+            let tried = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job.outcomes));
+            let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            s.running = None;
+            if let Ok(v) = tried {
+                if v != TRYING {
+                    if s.tried.len() > 4096 {
+                        s.tried.clear();
+                    }
+                    s.tried.insert(job.evidence, v);
+                }
+            }
+        }
     }
-    if known.len() > 4096 {
-        known.retain(|_, v| v.is_none());
+
+    /// Nothing waits or is being tried.
+    #[cfg(test)]
+    pub(crate) fn idle(&self) -> bool {
+        let s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        !s.working && s.waiting.is_empty() && s.running.is_none()
     }
-    known.insert(evidence, None);
-    std::thread::spawn(move || {
-        let tried = {
-            let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(outcomes))
+
+    /// What waits, in the order it will be tried: each question's evidence and place.
+    #[cfg(test)]
+    pub(crate) fn waiting_questions(&self) -> Vec<(Evidence, Place)> {
+        let s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        s.waiting.iter().map(|j| (j.evidence, j.place)).collect()
+    }
+
+    /// The spends waiting, in the order they will be tried.
+    #[cfg(test)]
+    pub(crate) fn waiting(&self) -> Vec<bitcoin::Txid> {
+        let s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        s.waiting.iter().map(|j| j.evidence.0).collect()
+    }
+}
+
+impl QueueState {
+    /// Into the line: a spend of a vault we are seated on after the others of ours, before every
+    /// stranger's.
+    fn enqueue(&mut self, job: Job) {
+        let at = if job.place.first() {
+            self.waiting.iter().take_while(|j| j.place.first()).count()
+        } else {
+            self.waiting.len()
         };
-        let mut known = judged().lock().unwrap();
-        match tried {
-            Ok(v) if v != TRYING => known.insert(evidence, Some(v)),
-            _ => known.remove(&evidence),
-        };
-    });
-    TRYING
+        self.waiting.insert(at, job);
+    }
+}
+
+/// The node's one line of spends whose outcomes are tried.
+fn outcome_queue() -> &'static OutcomeQueue {
+    static Q: std::sync::OnceLock<OutcomeQueue> = std::sync::OnceLock::new();
+    Q.get_or_init(Default::default)
 }
 
 /// Wait until nothing is being tried.
@@ -1633,7 +1825,7 @@ fn judge_outcomes(
 pub(crate) async fn outcomes_judged() {
     // the recorded spends of a whole network wait for each other's
     for _ in 0..36_000 {
-        if judged().lock().unwrap().values().all(|v| v.is_some()) {
+        if outcome_queue().idle() {
             return;
         }
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;

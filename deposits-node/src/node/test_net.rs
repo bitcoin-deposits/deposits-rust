@@ -628,6 +628,17 @@ pub(crate) async fn spawn_slow_relay(events: Vec<nostr_sdk::Event>, rate: u64) -
     spawn_relay_full(Arc::new(Mutex::new(events)), |_| Rule::Take, rate, |_, _| true).await
 }
 
+/// One that also gives no more than `page` events for a filter.
+pub(crate) async fn spawn_small_relay(
+    events: Vec<nostr_sdk::Event>,
+    rate: u64,
+    page: usize,
+) -> String {
+    let url = spawn_slow_relay(events, rate).await;
+    cap(&url, page);
+    url
+}
+
 async fn spawn_relay_full(
     stored: Arc<Mutex<Vec<nostr_sdk::Event>>>,
     rule: impl Fn(&nostr_sdk::Event) -> Rule + Send + Sync + 'static,
@@ -956,12 +967,17 @@ impl TestNode {
             LedgerRole::Partner
         };
         let id = hex::encode(chain.id);
-        self.node
-            .handler
-            .ledgers
-            .lock()
-            .unwrap()
-            .insert(id.clone(), Arc::new(RwLock::new(l)));
+        {
+            // Held again: into the Arc we hold already. The ledger's actor shares that one, and a new
+            // Arc would leave it committing to the old: a commit that succeeds and is never seen.
+            let mut ledgers = self.node.handler.ledgers.lock().unwrap();
+            match ledgers.get(&id) {
+                Some(arc) => *arc.write().unwrap() = l,
+                None => {
+                    ledgers.insert(id.clone(), Arc::new(RwLock::new(l)));
+                }
+            }
+        }
         self.node.handler.persist_ledger_to_disk(&id).unwrap();
         self.node.ensure_actor_for(&id);
     }
@@ -985,6 +1001,7 @@ impl TestNode {
     /// Start answering: what `Node::run` does with messages, without its periodic work.
     pub async fn start(&mut self) {
         self.node.start().await.unwrap();
+        self.node.dispute_faults();
         let mut rx = self.node.actor_outbox_rx.lock().unwrap().take().unwrap();
         let node = self.node.clone();
         self.pumps.push(tokio::spawn(async move {
