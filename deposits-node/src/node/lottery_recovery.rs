@@ -531,7 +531,10 @@ impl Node {
         // source can be trusted once it matches.
         slow("landed_lottery_set", t1);
         let t2 = std::time::Instant::now();
-        let revealed = self.revealed_lottery_preimages(ledger_id, &updates).await;
+        let revealed = self
+            .revealed_lottery_preimages(ledger_id, &updates)
+            .await
+            .ok_or_else(|| Error::Protocol("the lottery reveals were not all read: no answer yet".to_string()))?;
         slow("revealed_lottery_preimages", t2);
         let preimages = match_revealed_preimages(&participants, &revealed);
 
@@ -756,7 +759,7 @@ impl Node {
         &self,
         ledger_id: &str,
         updates: &[deposits_core::SignedLedgerUpdate],
-    ) -> Vec<Vec<u8>> {
+    ) -> Option<Vec<Vec<u8>>> {
         use nostr_sdk::{Filter, Kind, TagKind};
 
         let mut revealed: Vec<Vec<u8>> = Vec::new();
@@ -775,7 +778,12 @@ impl Node {
                     }
                 }
             }
-            Err(e) => tracing::debug!("Kind 9106 reveal fetch failed: {}", e),
+            // Not read to the end: no answer. An unread reveal would count against its member
+            // (review 2026-12-23).
+            Err(e) => {
+                tracing::warn!("Kind 9106 reveals of {} not all read: {}", &ledger_id[..16.min(ledger_id.len())], e);
+                return None;
+            }
         }
 
         // Reveal requests seen live.
@@ -827,7 +835,7 @@ impl Node {
             }
         }
 
-        revealed
+        Some(revealed)
     }
 
     /// The participant set of the confiscation that spent the vault, if one has: the

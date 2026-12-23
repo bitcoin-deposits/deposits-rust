@@ -2909,6 +2909,57 @@ impl NostrTransport {
         Ok(carried.collect())
     }
 
+    /// Whether one relay gives `update` to the read a judge makes of who acted: by its signer's name
+    /// with its own label, or by one of `parties`' names (x-only) labelled re-sent, each read not
+    /// full ([`ANSWERS_PER_MEMBER`]). A copy under a key heaped with junk is held there and read by
+    /// nobody (review 2026-12-23: a hostile first filler fills, then heaps its own key over the
+    /// fill). `Err`: a read did not finish, and none gave it.
+    pub async fn update_read_by_name(
+        &self,
+        url: &str,
+        update: &deposits_protocol::types::SignedLedgerUpdate,
+        parties: &[[u8; 32]],
+    ) -> Result<bool, Error> {
+        let of_relay = |e: nostr_sdk::client::Error| Error::Nostr(format!("{url}: {e}"));
+        let relay = self.history_client.relay(url).await.map_err(of_relay)?;
+        let ledger_id = hex::encode(update.ledger_id);
+        let op = update_event_tags(update, false)
+            .iter()
+            .find(|t| t.as_slice().first().map(String::as_str) == Some("t"))
+            .and_then(|t| t.as_slice().get(1).cloned())
+            .unwrap_or_default();
+        let enc = update.tlv_encode();
+        let signer = update.operator_id.x_only_public_key().0.serialize();
+        let mut cut = false;
+        let mut askings = vec![(signer, op.clone())];
+        askings.extend(parties.iter().map(|p| (*p, format!("{RESENT}{op}"))));
+        for (who, label) in askings {
+            let Ok(key) = nostr_sdk::PublicKey::from_slice(&who) else { continue };
+            let filter = Filter::new()
+                .kind(Kind::Custom(KIND_LEDGER_UPDATE))
+                .author(key)
+                .custom_tag(TAG_LEDGER_ID, [ledger_tag(&ledger_id)])
+                .custom_tag(TAG_OP_TYPE, [label])
+                .limit(ANSWERS_PER_MEMBER);
+            match relay
+                .fetch_events(vec![filter], std::time::Duration::from_secs(15), nostr_sdk::FilterOptions::ExitOnEOSE)
+                .await
+            {
+                Err(_) => cut = true,
+                Ok(events) if events.len() >= ANSWERS_PER_MEMBER => {}
+                Ok(events) => {
+                    if events.iter().any(|e| BASE64.decode(&e.content).map(|c| c == enc).unwrap_or(false)) {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        if cut {
+            return Err(Error::Nostr(format!("{url}: a read by name did not finish")));
+        }
+        Ok(false)
+    }
+
     /// Publish `update` to one relay, dated now so that whoever asks for what is new gets it, and
     /// wait for its word that it took it.
     pub async fn publish_update_to(
@@ -4192,11 +4243,18 @@ impl NostrTransport {
                 .custom_tag(TAG_LEDGER_REQ, [ledger_id]),
         ];
 
-        let events = self
-            .client
-            .fetch_events(filters, Some(std::time::Duration::from_secs(10)))
-            .await
-            .map_err(|e| Error::Nostr(format!("Failed to fetch reveals: {}", e)))?;
+        // Read to the end, page by page (read_whole): one capped answer (a relay's default 500)
+        // behind a stranger's events under the tag left a member's reveal unread, and an unread
+        // reveal counts against the member (review 2026-12-23). Not finished is Err: no answer.
+        let mut events: Vec<Event> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for f in filters {
+            let got = read_whole(&self.history_client, &f, 20_000, 64 << 20).await?;
+            if !got.finished {
+                return Err(Error::Nostr("reveals: the read did not reach the end".into()));
+            }
+            events.extend(got.events.into_iter().filter(|e| seen.insert(e.id)));
+        }
 
         let mut reveals = Vec::new();
         for event in events.iter() {

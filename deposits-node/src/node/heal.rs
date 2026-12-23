@@ -85,6 +85,11 @@ pub(crate) trait Relay {
     async fn held(&self, ledger_id: &str, seqs: &[u64], ours: bool) -> Option<Held>;
     /// Publish `update` there. `Err`: it was refused, or not confirmed.
     async fn publish(&self, update: &SignedLedgerUpdate) -> Result<(), String>;
+    /// Whether a judge's read by name finds `update` there (a member's pass: a copy under a key
+    /// heaped with junk is read by nobody). `None`: it did not finish. The operator's pass: yes.
+    async fn read_by_name(&self, _update: &SignedLedgerUpdate) -> Option<bool> {
+        Some(true)
+    }
 }
 
 /// What a pass did.
@@ -137,6 +142,15 @@ async fn missing<R: Relay>(
             lacks.push(u);
         }
     }
+    // Held, but only as a copy no judge reads: missing still (review 2026-12-23).
+    let held: Vec<SignedLedgerUpdate> =
+        ours.iter().filter(|u| !lacks.iter().any(|l| l.sequence_number == u.sequence_number)).cloned().collect();
+    for u in held {
+        if !relay.read_by_name(&u).await? {
+            lacks.push(u);
+        }
+    }
+    lacks.sort_by_key(|u| u.sequence_number);
     Some(lacks)
 }
 
@@ -239,6 +253,16 @@ pub(crate) fn member_rank(state: &deposits_core::types::LedgerState, us: &bitcoi
     keys.sort_unstable();
     keys.dedup();
     keys.iter().position(|k| *k == key(us))
+}
+
+/// The ledger's seated keys (now and next) and its operator, x-only: whose copies a judge reads by name.
+pub(crate) fn seated_parties(state: &deposits_core::types::LedgerState) -> Vec<[u8; 32]> {
+    let key = |k: &bitcoin::secp256k1::PublicKey| k.x_only_public_key().0.serialize();
+    let seated = state.quorum_members.iter().chain(&state.next_quorum_members);
+    let mut keys: Vec<[u8; 32]> = seated.map(|m| key(&m.pubkey)).chain([key(&state.operator_key)]).collect();
+    keys.sort_unstable();
+    keys.dedup();
+    keys
 }
 
 /// Where the updates of a ledger's log are: for those that are no longer in memory.
@@ -346,6 +370,8 @@ struct OfOurs<'a> {
     url: String,
     /// We are a member filling in, not the ledger's operator.
     member: bool,
+    /// The ledger's seated keys and operator (x-only): whose copies a judge reads by name.
+    parties: Vec<[u8; 32]>,
 }
 
 impl Relay for OfOurs<'_> {
@@ -368,6 +394,13 @@ impl Relay for OfOurs<'_> {
     async fn publish(&self, update: &SignedLedgerUpdate) -> Result<(), String> {
         let sent = self.nostr.publish_update_as(&self.url, update, self.member).await;
         sent.map_err(|e| e.to_string())
+    }
+
+    async fn read_by_name(&self, update: &SignedLedgerUpdate) -> Option<bool> {
+        if !self.member {
+            return Some(true);
+        }
+        self.nostr.update_read_by_name(&self.url, update, &self.parties).await.ok()
     }
 }
 
@@ -409,7 +442,8 @@ impl Node {
                 let of_ledger = known.entry(id.clone()).or_default();
                 let mut state = of_ledger.get(&url).cloned().unwrap_or_default();
                 let before = state.clone();
-                let relay = OfOurs { nostr: &self.nostr, url: url.clone(), member: wait > 0 };
+                let parties = if wait > 0 { seated_parties(&ledger.read().unwrap().state) } else { Vec::new() };
+                let relay = OfOurs { nostr: &self.nostr, url: url.clone(), member: wait > 0, parties };
                 let mut chain = |from, to| self.chain_range(&mut checks.logs, &id, from, to);
                 let pass = check(&relay, &id, &mut chain, through, now, wait, &mut state).await;
                 let short = &id[..16];
@@ -805,7 +839,93 @@ mod gap_tests {
         let sender = if first == m1.kp.public_key() { by(&m1) } else { by(&m2) };
         assert!(sender.contains(&copies[0].pubkey), "sent by the member seated first");
         println!("filled after {filled:?} ({passes} passes, a member's wait 2 s)");
+
         let _ = kp;
+    }
+
+    /// As above, but the member seated first is hostile: it fills the hole, then at once heaps junk
+    /// under its key, labelled as its copy is, over the copy. The relay holds the copy and no judge
+    /// reads it by name: the next seated sends its own at its turn, and a judge reads that by its
+    /// name (review 2026-12-23). One copy more, and no more after it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn behind_a_hostile_first_fillers_heap_the_next_seated_fills() {
+        use crate::node::acquisition_tests::with_vault;
+        use crate::node::test_net::{spawn_relay_ruled, Rule, TestNet};
+        use nostr_sdk::Event;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        const HOLE: u64 = 2;
+        let stored: Arc<Mutex<Vec<Event>>> = Arc::default();
+        let lost = Arc::new(AtomicBool::new(false));
+        let lose = lost.clone();
+        let at = |e: &Event, n: u64| {
+            e.kind.as_u16() == crate::nostr::KIND_LEDGER_UPDATE
+                && e.tags.iter().any(|t| t.as_slice().len() > 1 && t.as_slice()[0] == "n" && t.as_slice()[1] == n.to_string())
+        };
+        let relay = spawn_relay_ruled(stored.clone(), move |e| {
+            if at(e, HOLE) && !lose.swap(true, Ordering::Relaxed) { Rule::Lose } else { Rule::Take }
+        });
+        let net = TestNet::new(100).await.on(relay.await);
+        let (op, m1, m2, judge) = (net.node(21).await, net.node(22).await, net.node(23).await, net.node(24).await);
+        let members = [(m1.kp, hex::encode([7u8; 32])), (m2.kp, hex::encode([8u8; 32]))];
+        let c = with_vault(&net, &op.kp, "bcrt1qfillhostile", &members, 10_000, 1_000_000, 100_000);
+        for u in &c.updates {
+            op.node.nostr.broadcast_ledger_update(u).await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(lost.load(Ordering::Relaxed));
+        drop(op);
+        for m in [&m1, &m2] {
+            m.hold(&c);
+            m.node.handler.relay_checks.lock().await.member_wait = Some((2, 4));
+        }
+        let first = [m1.kp.public_key(), m2.kp.public_key()].into_iter().min_by_key(|k| k.x_only_public_key().0.serialize()).unwrap();
+        let (hostile, honest) = if first == m1.kp.public_key() { (&m1, &m2) } else { (&m2, &m1) };
+        let key = |m: &crate::node::test_net::TestNode| nostr_sdk::Keys::new(m.kp.secret_key().into());
+        let real = |s: &Arc<Mutex<Vec<Event>>>| copies_of(s, HOLE).into_iter().filter(|e| !e.content.starts_with("heap")).collect::<Vec<_>>();
+        let began = Instant::now();
+        let mut heaped = false;
+        loop {
+            if !heaped {
+                hostile.node.fill_relay_gaps().await;
+                if let Some(copy) = real(&stored).first().cloned() {
+                    assert_eq!(copy.pubkey, key(hostile).public_key(), "the first copy is the first seated's");
+                    let label = copy.tags.iter().find(|t| t.as_slice()[0] == "t").unwrap().as_slice()[1].clone();
+                    let d = copy.tags.iter().find(|t| t.as_slice()[0] == "d").unwrap().as_slice()[1].clone();
+                    for i in 0..600u64 {
+                        let junk = nostr_sdk::EventBuilder::new(nostr_sdk::Kind::Custom(crate::nostr::KIND_LEDGER_UPDATE), format!("heap {i}"))
+                            .tag(nostr_sdk::Tag::parse(["d", &d]).unwrap())
+                            .tag(nostr_sdk::Tag::parse(["n", &HOLE.to_string()]).unwrap())
+                            .tag(nostr_sdk::Tag::parse(["t", &label]).unwrap())
+                            .custom_created_at((copy.created_at.as_u64() + 1 + i).into())
+                            .sign_with_keys(&key(hostile))
+                            .unwrap();
+                        stored.lock().unwrap().push(junk);
+                    }
+                    heaped = true;
+                }
+            }
+            honest.node.fill_relay_gaps().await;
+            if real(&stored).iter().any(|e| e.pubkey == key(honest).public_key()) {
+                break;
+            }
+            assert!(began.elapsed() < Duration::from_secs(40), "the next seated did not send its own ({} copies)", real(&stored).len());
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        honest.node.fill_relay_gaps().await;
+        assert_eq!(real(&stored).len(), 2, "one copy more, by the next seated, and no more");
+        let hole = c.updates.iter().find(|u| u.sequence_number == HOLE).unwrap().clone();
+        let url = honest.node.nostr.update_relays().await.into_iter().next().unwrap();
+        let x = |m: &crate::node::test_net::TestNode| m.kp.x_only_public_key().0.serialize();
+        assert!(!judge.node.nostr.update_read_by_name(&url, &hole, &[x(hostile)]).await.unwrap(), "behind the heap no judge reads the first copy");
+        assert!(judge.node.nostr.update_read_by_name(&url, &hole, &[x(honest)]).await.unwrap(), "a judge reads it by the next seated's name");
+    }
+
+    fn copies_of(stored: &Arc<Mutex<Vec<nostr_sdk::Event>>>, n: u64) -> Vec<nostr_sdk::Event> {
+        stored.lock().unwrap().iter().filter(|e| {
+            e.kind.as_u16() == crate::nostr::KIND_LEDGER_UPDATE
+                && e.tags.iter().any(|t| t.as_slice().len() > 1 && t.as_slice()[0] == "n" && t.as_slice()[1] == n.to_string())
+        }).cloned().collect()
     }
 
     /// Signet, 2026-12-12: for a while the relay lost every sixth event and refused some. A ledger's

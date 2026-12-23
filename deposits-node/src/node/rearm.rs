@@ -286,7 +286,10 @@ impl Node {
         let grounds = Box::pin(self.grounds_verdicts(&updates)).await;
         let (voters, threshold) = super::armers::lottery_voters_with(&updates, &grounds)
             .ok_or("no QuorumBegin to derive the recovery voters from")?;
-        let revealed = self.revealed_lottery_preimages(ledger_id, &updates).await;
+        let revealed = self
+            .revealed_lottery_preimages(ledger_id, &updates)
+            .await
+            .ok_or("the lottery reveals were not all read: no answer yet")?;
         let members = self
             .get_ledger(ledger_id)
             .map(|l| {

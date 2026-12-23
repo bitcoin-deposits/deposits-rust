@@ -700,6 +700,35 @@ async fn a_filled_act_is_read_by_name_behind_a_strangers_flood() {
     assert!(acts.is_err(), "a filler's full read is no answer, never an absence: {:?}", acts.map(|a| found(&a)));
 }
 
+/// A member's lottery reveal behind a stranger's 600 newer events of the reveal kind under the
+/// ledger's tag, on a relay that answers 500 at most: one capped answer left the reveal unread, and
+/// an unread reveal counts against its member (review 2026-12-23). Read page by page now.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reveal_is_read_behind_a_strangers_flood() {
+    let mut net = TestNet::new(100).await;
+    let member = net.node(12).await;
+    let id = hex::encode([0x5au8; 32]);
+    let stranger = Keys::generate();
+    let junk: Vec<Event> = (0..600u64)
+        .map(|i| {
+            EventBuilder::new(Kind::Custom(crate::nostr::KIND_CUSTODY_LOTTERY_REVEAL), format!("{{\"junk\":{i}}}"))
+                .tag(Tag::parse(["d", &id[..16]]).unwrap())
+                .custom_created_at((4_000_000_000 + i).into())
+                .sign_with_keys(&stranger)
+                .unwrap()
+        })
+        .collect();
+    net.relay = super::test_net::spawn_relay_with(junk).await;
+    super::test_net::cap(&net.relay, 500);
+    let publisher = net.node(13).await;
+    let preimage = [9u8; 20];
+    publisher.node.nostr.publish_custody_lottery_reveal(&id, &preimage, &member.kp).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    let reader = net.node(11).await;
+    let reveals = reader.node.nostr.fetch_custody_lottery_reveals(&id).await.expect("read to the end");
+    assert!(reveals.iter().any(|r| r.preimage_hex == hex::encode(preimage)), "the member's reveal, behind 600 newer");
+}
+
 /// DEP-03 "A re-sent update is labelled": the tags of an update's event, published by its signer and
 /// re-sent under another's key, and what a reader asks for. Shared with cl-deposits and the spec.
 #[test]
