@@ -120,10 +120,18 @@ impl Quorum {
 
     /// `signers`: each member's key is held by a signer of its own, which keeps what it signed.
     async fn with(signers: bool) -> Self {
+        Self::built(false, signers, 3).await
+    }
+
+    /// `op_signer`: the operator's key too is held by a signer of its own; `members` seats.
+    pub(crate) async fn built(op_signer: bool, signers: bool, members: u8) -> Self {
         let net = TestNet::new(100).await;
-        let mut op = net.node(1).await;
+        let mut op = match op_signer {
+            true => net.node_with_signer(1).await,
+            false => net.node(1).await,
+        };
         let mut ms = Vec::new();
-        for i in 0..3 {
+        for i in 0..members {
             ms.push(match signers {
                 true => net.node_with_signer(10 + i).await,
                 false => net.node(10 + i).await,

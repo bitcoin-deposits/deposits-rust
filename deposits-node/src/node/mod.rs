@@ -1005,6 +1005,8 @@ mod manifests_tests;
 pub mod self_key;
 #[cfg(test)]
 mod self_by_x_tests;
+#[cfg(test)]
+mod operator_restore_tests;
 mod missed;
 #[cfg(test)]
 mod missed_tests;
