@@ -858,3 +858,150 @@ async fn a_hashless_note_is_judged_against_every_update_the_relays_hold_at_it() 
     assert!(until(20, || disputed(&m, &c)).await);
     assert_eq!(m.node.handler.noted_faults(&id(&c)), vec![(fault.sequence_number, Some(fault.content_hash))]);
 }
+
+// ---- A parity copy of a noted fault (review of fault-notes-keyed, 2026-12-23; the reviewer's `review_*` tests,
+// made to assert).  A copy of a faulty update with its operator key's parity byte flipped is that update
+// (DEP-02 "Keys are compared by x").  Read off the relays or kept on disk in place of the update, it built a
+// proof that named the other form as the accused; the proof failed, and the note was dropped for good: the
+// fault was never disputed.  Anyone who can publish makes the copy.
+fn parity_copy(u: &SignedLedgerUpdate) -> SignedLedgerUpdate {
+    let mut f = u.clone();
+    let mut b = f.operator_id.serialize();
+    b[0] ^= 1;
+    f.operator_id = bitcoin::secp256k1::PublicKey::from_slice(&b).unwrap();
+    assert!(f.verify_authentic().is_ok() && f.content_hash == u.content_hash && f.chain_hash() == u.chain_hash());
+    f
+}
+
+/// A member with a hashless note (an older build's) of a fault that has left its history.
+async fn hashless_and_gone(net: &TestNet) -> (super::test_net::TestNode, Chain, SignedLedgerUpdate) {
+    let (m, mut c) = member(net, 0, 0).await;
+    funded(&mut c, &[&m.kp, &kp(11), &kp(12)]);
+    let stolen = committed_theft(&c);
+    let fault = last(&stolen);
+    m.hold(&stolen);
+    m.node.handler.note_non_conforming(&id(&c), fault.sequence_number);
+    let l = m.node.handler.ledgers.lock().unwrap()[&id(&c)].clone();
+    l.write().unwrap().history.pop();
+    (m, c, fault)
+}
+
+async fn publisher(net: &TestNet) -> crate::nostr::NostrTransport {
+    crate::nostr::NostrTransport::new(kp(77).secret_key(), vec![net.relay.clone()]).await.unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_newer_parity_copy_on_the_relays_hides_no_noted_fault() {
+    let net = TestNet::new(H).await;
+    let (mut m, c, fault) = noted_and_gone(&net).await;
+    let p = publisher(&net).await;
+    let now = nostr_sdk::Timestamp::now().as_u64();
+    p.broadcast_ledger_update_at(&fault, Some(now - 60)).await.unwrap();
+    p.broadcast_ledger_update_at(&parity_copy(&fault), Some(now - 30)).await.unwrap();
+    m.start().await;
+    assert!(until(300, || disputed(&m, &c)).await, "the fault is disputed");
+    assert_eq!(m.node.handler.noted_faults(&id(&c)), vec![(fault.sequence_number, Some(fault.content_hash))]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_older_parity_copy_on_the_relays_hides_no_noted_fault() {
+    let net = TestNet::new(H).await;
+    let (mut m, c, fault) = noted_and_gone(&net).await;
+    let p = publisher(&net).await;
+    let now = nostr_sdk::Timestamp::now().as_u64();
+    p.broadcast_ledger_update_at(&parity_copy(&fault), Some(now - 60)).await.unwrap();
+    p.broadcast_ledger_update_at(&fault, Some(now - 30)).await.unwrap();
+    m.start().await;
+    assert!(until(300, || disputed(&m, &c)).await, "the fault is disputed");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_the_parity_copy_on_the_relays_is_the_noted_fault() {
+    let net = TestNet::new(H).await;
+    let (mut m, c, fault) = noted_and_gone(&net).await;
+    publisher(&net).await.broadcast_ledger_update(&parity_copy(&fault)).await.unwrap();
+    m.start().await;
+    assert!(until(300, || disputed(&m, &c)).await, "the fault is disputed from its copy");
+    assert_eq!(m.node.handler.noted_faults(&id(&c)), vec![(fault.sequence_number, Some(fault.content_hash))]);
+    // what is kept is the update, not the copy
+    let kept = m.node.handler.kept_fault(&id(&c), fault.sequence_number, Some(fault.content_hash));
+    assert_eq!(kept.map(|k| k.operator_id), Some(fault.operator_id));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_newer_parity_copy_on_the_relays_hides_no_fault_of_a_hashless_note() {
+    let net = TestNet::new(H).await;
+    let (mut m, c, fault) = hashless_and_gone(&net).await;
+    let p = publisher(&net).await;
+    let now = nostr_sdk::Timestamp::now().as_u64();
+    p.broadcast_ledger_update_at(&fault, Some(now - 60)).await.unwrap();
+    p.broadcast_ledger_update_at(&parity_copy(&fault), Some(now - 30)).await.unwrap();
+    m.start().await;
+    assert!(until(300, || disputed(&m, &c)).await, "the fault is disputed");
+    assert_eq!(m.node.handler.noted_faults(&id(&c)), vec![(fault.sequence_number, Some(fault.content_hash))]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_parity_copy_kept_before_the_update_is_one_note_and_is_disputed() {
+    let net = TestNet::new(H).await;
+    let (mut m, mut c) = member(&net, 0, 0).await;
+    funded(&mut c, &[&m.kp, &kp(11), &kp(12)]);
+    let stolen = committed_theft(&c);
+    let fault = last(&stolen);
+    m.hold(&stolen);
+    // the copy reached the actor first and was kept; then the update, and the same twice
+    m.node.handler.note_fault_kept(&id(&c), &parity_copy(&fault));
+    m.node.handler.note_fault_kept(&id(&c), &fault);
+    m.node.handler.note_fault_kept(&id(&c), &fault);
+    assert_eq!(m.node.handler.noted_faults(&id(&c)).len(), 1, "one note of one update");
+    let l = m.node.handler.ledgers.lock().unwrap()[&id(&c)].clone();
+    l.write().unwrap().history.pop();
+    super::test_net::lose(&net.relay, |_| true);
+    m.start().await;
+    assert!(until(300, || disputed(&m, &c)).await, "the fault is disputed");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_a_parity_copy_kept_and_the_relays_lost_is_the_noted_fault() {
+    let net = TestNet::new(H).await;
+    let (mut m, mut c) = member(&net, 0, 0).await;
+    funded(&mut c, &[&m.kp, &kp(11), &kp(12)]);
+    let stolen = committed_theft(&c);
+    let fault = last(&stolen);
+    m.hold(&stolen);
+    m.node.handler.note_fault_kept(&id(&c), &parity_copy(&fault));
+    let l = m.node.handler.ledgers.lock().unwrap()[&id(&c)].clone();
+    l.write().unwrap().history.pop();
+    super::test_net::lose(&net.relay, |_| true);
+    m.start().await;
+    assert!(until(300, || disputed(&m, &c)).await, "the fault is disputed from the copy kept");
+}
+
+// The reviewer's two tests of a note that is no fault (no parity copy in them), kept as they found it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_note_of_an_honest_update_beside_a_real_one_stops_no_dispute() {
+    let net = TestNet::new(H).await;
+    let (mut m, mut c) = member(&net, 0, 0).await;
+    funded(&mut c, &[&m.kp, &kp(11), &kp(12)]);
+    let stolen = committed_theft(&c);
+    let fault = last(&stolen);
+    let honest = last(&run(&c, &[credit(VICTIM, 1_000, "more")], &[&m.kp, &kp(11), &kp(12)]));
+    m.hold(&stolen);
+    m.node.handler.note_fault_kept(&id(&c), &honest);
+    m.node.handler.note_fault_kept(&id(&c), &fault);
+    assert_eq!(m.node.handler.noted_faults(&id(&c)).len(), 2);
+    m.start().await;
+    assert!(until(300, || disputed(&m, &c)).await, "the real fault is disputed");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_a_note_of_an_honest_update_is_cleared_and_disputes_nothing() {
+    let net = TestNet::new(H).await;
+    let (mut m, mut c) = member(&net, 0, 0).await;
+    funded(&mut c, &[&m.kp, &kp(11), &kp(12)]);
+    let honest = last(&run(&c, &[credit(VICTIM, 1_000, "more")], &[&m.kp, &kp(11), &kp(12)]));
+    m.node.handler.note_fault_kept(&id(&c), &honest);
+    m.start().await;
+    assert!(until(300, || m.node.handler.flagged_non_conforming(&id(&c)).is_none()).await, "the note is cleared");
+    assert!(!disputed(&m, &c));
+}

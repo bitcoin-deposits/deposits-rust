@@ -730,26 +730,7 @@ impl Node {
         ledger_id: &str,
         update: deposits_core::SignedLedgerUpdate,
     ) -> deposits_core::SignedLedgerUpdate {
-        let known: Vec<_> = {
-            let ledgers = self.handler.ledgers.lock().unwrap();
-            // the base first: a party keeps the form its ledger gives it
-            let mut keys: Vec<_> = ledgers
-                .keys()
-                .filter(|k| k.starts_with(ledger_id))
-                .cloned()
-                .collect();
-            keys.sort();
-            keys.iter()
-                .flat_map(|k| {
-                    deposits_core::acceptance::seated_keys(&ledgers[k].read().unwrap().state)
-                })
-                .collect()
-        };
-        if known.is_empty() {
-            return update;
-        }
-        let forms = deposits_core::acceptance::key_forms_from(&[], &known);
-        deposits_core::acceptance::restored_update(update, &forms)
+        self.handler.restored(ledger_id, update)
     }
 
     /// The dispute acts the relays hold of `ledger_id` (`fetch_dispute_acts`: by name for
@@ -4485,8 +4466,13 @@ impl Node {
                     Ok(at) => {
                         answered = true;
                         let mut seen = std::collections::HashSet::new();
+                        // each as the update it is a copy of (`restored_at_the_door`), before one of
+                        // a hash is taken: a parity copy of the fault, newer on the relay than the
+                        // fault, was taken in its place, proved nothing (its proof named the key's
+                        // other form), and the note was dropped for good (review 2026-12-23)
                         found = at
                             .into_iter()
+                            .map(|u| self.restored_at_the_door(&id, u))
                             .filter(|u| {
                                 u.sequence_number == seq
                                     && u.ledger_id_hex() == id.split('_').next().unwrap_or(&id)
@@ -4560,6 +4546,9 @@ impl Node {
             note,
         } = f;
         let node = self;
+        // whatever handed it over (the replica, a copy kept on disk, the relays): the update, never
+        // a parity copy of it, whose proof would name the key's other form and prove nothing
+        let fault = node.restored_at_the_door(&ledger_id, fault);
         let last_valid = fault.sequence_number.saturating_sub(1);
         let ncu = ncu_of(&ledger_id, &fault);
         // DEP-06 "Verify before publishing": the replica's verdict can be wrong.

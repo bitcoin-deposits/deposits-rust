@@ -2970,8 +2970,33 @@ impl DepositsHandler {
     /// judging it never depends on the history or on a relay, and nothing that rewrites the log, nor
     /// relays that no longer give the update, can take the evidence away. Only our own copy failing
     /// to prove a fault drops the note.
+    /// `update` with each header key in the form our replica of its ledger and that ledger's
+    /// dispute forks seat that party in (`acceptance::restored_update`); as it came when we hold
+    /// no record of the ledger. `ledger_id` may be a fork's key: the forms are the ledger's.
+    /// `Node::restored_at_the_door` is this.
+    pub(crate) fn restored(&self, ledger_id: &str, update: SignedLedgerUpdate) -> SignedLedgerUpdate {
+        let base = ledger_id.split('_').next().unwrap_or(ledger_id);
+        let known: Vec<_> = {
+            let ledgers = self.ledgers.lock().unwrap();
+            // the base first: a party keeps the form its ledger gives it
+            let mut keys: Vec<_> = ledgers.keys().filter(|k| k.starts_with(base)).cloned().collect();
+            keys.sort();
+            keys.iter()
+                .flat_map(|k| deposits_core::acceptance::seated_keys(&ledgers[k].read().unwrap().state))
+                .collect()
+        };
+        if known.is_empty() {
+            return update;
+        }
+        let forms = deposits_core::acceptance::key_forms_from(&[], &known);
+        deposits_core::acceptance::restored_update(update, &forms)
+    }
+
     pub(crate) fn note_fault_kept(&self, ledger_id: &str, update: &SignedLedgerUpdate) {
         use deposits_core::TlvEncode;
+        // the update, not a parity copy of it: both have one hash and so one file, and whichever
+        // came last was what a restart judged
+        let update = &self.restored(ledger_id, update.clone());
         let path = self.kept_fault_path(ledger_id, update.sequence_number, &update.content_hash);
         let written = path
             .parent()
@@ -3005,8 +3030,9 @@ impl DepositsHandler {
             let u = SignedLedgerUpdate::tlv_decode(&bytes).ok()?;
             // a fork's notes (`<id>_<n>_<who>`) are of the ledger `<id>`
             let ledger = ledger_id.split('_').next().unwrap_or(ledger_id);
+            // a copy kept by an older build is the update it copies
             (u.sequence_number == seq && hex::encode(u.content_hash) == h && u.ledger_id_hex() == ledger)
-                .then_some(u)
+                .then(|| self.restored(ledger_id, u))
         })
     }
 
