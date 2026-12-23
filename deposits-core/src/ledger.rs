@@ -1418,13 +1418,14 @@ impl Ledger {
         signed_update.content_hash = signed_update.compute_hash();
         let new_hash = signed_update.content_hash;
 
-        // Apply state changes under the update's height and sequence (DEP-20 exits).
+        // Apply state changes under the update's height and sequence (DEP-20 exits). A balance
+        // commitment that is not the fold is not built: a judge folds no state past it (DEP-02).
         let ctx = deposits_protocol::types::ApplyCtx {
             height: block_height,
             seq: sequence,
             hash: new_hash,
         };
-        deposits_protocol::types::with_apply_ctx(ctx, || self.apply_state_changes(&operation))?;
+        deposits_protocol::types::with_apply_ctx(ctx, || self.state.apply_checked_in_place(&operation))?;
 
         // Update state.hash to content_hash for now — will be updated to
         // chain_hash() after operator signing via finalize_chain_hash()
@@ -3337,6 +3338,53 @@ mod tests {
         let update = ledger.apply_operation(&open).unwrap();
         assert_eq!(update.sequence_number, 1);
         assert_eq!(ledger.reserves_amount(), 100_000);
+    }
+
+    /// What an operator builds outside the cosigned stage (its dispute's forks, an entry) is folded
+    /// as a judge folds it: a balance commitment that is not the state after its operation is not
+    /// built, and nothing changes (DEP-02 §"No successor state"; fold-stops (c)).
+    #[test]
+    fn an_operator_does_not_build_a_commitment_its_judge_refuses() {
+        use crate::messages::BalanceCommitment;
+        let mut ledger = Ledger::new_as_operator(test_pubkey(), test_pubkey_2().to_string(), 0);
+        ledger.state.reserves_amount = 100_000_000;
+        let descriptor = format!("pk({})", hex::encode(test_pubkey_2().serialize()));
+        let deposit_id = crate::types::compute_deposit_id(&descriptor);
+        ledger
+            .append_operation_with_block(
+                LedgerOperation::DepositOpen {
+                    deposit_id,
+                    descriptor,
+                    fees: Some(FeeStructure::default()),
+                    transfer_fees: None,
+                    payment_hash: None,
+                    invoice: None,
+                    cosigner_guarantee_signature: None,
+                    receive_requires_sig: false,
+                    fee_change_after_blocks: None,
+                    fee_change_notice_blocks: None,
+                    fee_change_limit_bps: None,
+                    commitment: None,
+                },
+                1,
+                [0; 32],
+            )
+            .unwrap();
+        let credit = |balance_after| LedgerOperation::InvoiceCredit {
+            payment_hash: [0u8; 32],
+            deposit_id,
+            amount: 50_000,
+            invoice_id: "inv1".to_string(),
+            sequence_number: 1,
+            wallet_authorization: None,
+            commitment: Some(BalanceCommitment { balance_after, locked_after: 0 }),
+        };
+        let before = ledger.state.clone();
+        let r = ledger.append_operation_with_block(credit(50_001), 1, [0; 32]);
+        assert!(r.as_ref().is_err_and(|e| e.to_string().contains("BalanceCommitmentMismatch")), "{r:?}");
+        assert_eq!(ledger.state, before, "and changes nothing");
+        ledger.append_operation_with_block(credit(50_000), 1, [0; 32]).unwrap();
+        assert_eq!(ledger.state.deposits[&deposit_id].balance, 50_000);
     }
 
     #[test]

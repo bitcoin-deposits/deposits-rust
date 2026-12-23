@@ -1193,40 +1193,7 @@ impl LedgerState {
             seq: update.sequence_number,
             hash: update.chain_hash(),
         };
-        // DEP-02 §"No successor state": a declared balance commitment that is not the state after
-        // its operation, or none where the ruleset asks for one, is refused here, as cl-deposits'
-        // fold refuses it (each inner operation of a Batch against the state right after it).
-        let saved = self.clone();
-        with_apply_ctx(ctx, || -> crate::DepositsResult<()> {
-            let ops: Vec<&LedgerOperation> = match &op {
-                LedgerOperation::Batch(inner) => inner.iter().collect(),
-                _ => vec![&op],
-            };
-            if ops.len() == 1 && !matches!(op, LedgerOperation::Batch(_)) {
-                let before = self.before(&op);
-                self.apply_in_place(&op)?;
-                if let Some(v) = self.commitment_violations(&op, &before).into_iter().next() {
-                    *self = saved.clone();
-                    return Err(crate::DepositsError::ProtocolViolation {
-                        violation_type: "balance_commitment".to_string(),
-                        details: format!("seq {}: {:?}", update.sequence_number, v),
-                    });
-                }
-                return Ok(());
-            }
-            let mut scratch = self.clone();
-            for inner in &ops {
-                let before = scratch.before(inner);
-                scratch.apply_in_place(inner)?;
-                if let Some(v) = scratch.commitment_violations(inner, &before).into_iter().next() {
-                    return Err(crate::DepositsError::ProtocolViolation {
-                        violation_type: "balance_commitment".to_string(),
-                        details: format!("seq {}: {:?}", update.sequence_number, v),
-                    });
-                }
-            }
-            self.apply_in_place(&op)
-        })?;
+        with_apply_ctx(ctx, || self.apply_checked_in_place(&op))?;
         if matches!(op, LedgerOperation::QuorumBegin { .. }) {
             self.note_quorum_begin(
                 update.block_height,
@@ -1300,6 +1267,41 @@ impl LedgerState {
         let mut next = self.clone();
         next.apply_in_place(operation)?;
         Ok(next)
+    }
+
+    /// [`Self::apply_in_place`], and a declared balance commitment that is not the state after its
+    /// operation, or none where the ruleset asks for one, is refused (DEP-02 §"No successor state"),
+    /// as cl-deposits' fold refuses it: each inner operation of a Batch against the state right after
+    /// it. Refused, the state is as it was. What folds a signed update and what builds one both apply
+    /// by this, so that an operator does not build what its own judge refuses.
+    pub fn apply_checked_in_place(
+        &mut self,
+        op: &crate::messages::LedgerOperation,
+    ) -> crate::DepositsResult<()> {
+        use crate::messages::LedgerOperation;
+        let refused = |v: ConformanceViolation| crate::DepositsError::ProtocolViolation {
+            violation_type: "balance_commitment".to_string(),
+            details: format!("seq {}: {:?}", apply_ctx().seq, v),
+        };
+        let LedgerOperation::Batch(inner) = op else {
+            let saved = self.clone();
+            let before = self.before(op);
+            self.apply_in_place(op)?;
+            if let Some(v) = self.commitment_violations(op, &before).into_iter().next() {
+                *self = saved;
+                return Err(refused(v));
+            }
+            return Ok(());
+        };
+        let mut scratch = self.clone();
+        for inner in inner {
+            let before = scratch.before(inner);
+            scratch.apply_in_place(inner)?;
+            if let Some(v) = scratch.commitment_violations(inner, &before).into_iter().next() {
+                return Err(refused(v));
+            }
+        }
+        self.apply_in_place(op)
     }
 
     /// In-place apply — the actual state machine. Mutates `self` directly so the
