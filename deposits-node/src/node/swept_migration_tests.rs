@@ -434,3 +434,61 @@ async fn a_receiver_answers_a_migration_kept_from_it() {
         assert_eq!(entered(), if answers { 0 } else { members.len() }, "answers: {answers}");
     }
 }
+
+/// A whole rotation that splices in a P2WPKH coin of the custodian's key, in the form its key has
+/// or in the other (what a respectful confiscation's change is to a custodian the ledger names in
+/// its other form, DEP-03 §Confiscation): the members cosign it, the coin goes into the new vault,
+/// and its witness is that form's key with an ECDSA signature that verifies under it.
+async fn splices_a_coin_of_its_key(flipped: bool) {
+    use bitcoin::sighash::{EcdsaSighashType, SighashCache};
+    let w = World::new(4, 2_000_000_000, 49_000_000).await;
+    rotates_again(&w).await;
+    w.mine(3);
+    let mut k = w.w.pk().serialize();
+    if flipped {
+        k[0] ^= 1;
+    }
+    let key = bitcoin::CompressedPublicKey::from_slice(&k).unwrap();
+    let spk = ScriptBuf::new_p2wpkh(&key.wpubkey_hash());
+    let coin = w.net.chain.fund(spk.clone(), 600_000);
+    let paid = w.net.chain.output(coin);
+    w.mine(6);
+    in_step(&w).await;
+    let splices = &w.w.node.handler.requested_splices;
+    splices.lock().unwrap().insert(w.id.clone(), (coin.txid.to_byte_array(), coin.vout));
+    rotated(&w).await.unwrap();
+    in_step(&w).await;
+    let tx = w.net.chain.spender(coin).expect("the rotation spends the coin");
+    let i = tx.input.iter().position(|i| i.previous_output == coin).unwrap();
+    let witness = &tx.input[i].witness;
+    assert_eq!(witness.nth(1), Some(&k[..]), "the key the output commits to");
+    let sig = bitcoin::ecdsa::Signature::from_slice(witness.nth(0).unwrap()).unwrap();
+    let h = SighashCache::new(&tx)
+        .p2wpkh_signature_hash(i, &spk, paid.value, EcdsaSighashType::All)
+        .unwrap();
+    let msg = bitcoin::secp256k1::Message::from_digest(*h.as_ref());
+    let mut s = sig.signature;
+    s.normalize_s();
+    bitcoin::secp256k1::Secp256k1::verification_only()
+        .verify_ecdsa(&msg, &s, &key.0)
+        .expect("its signature verifies under that key");
+    let qb = ops(&w.w.ledger(&w.id).history)
+        .into_iter()
+        .rfind(|o| matches!(o, LedgerOperation::QuorumBegin { .. }))
+        .unwrap();
+    assert_eq!(w.vault_of(&qb).0.txid, tx.compute_txid(), "into the new vault");
+    assert!(
+        matches!(qb, LedgerOperation::QuorumBegin { splice_in_outpoint: Some(_), .. }),
+        "recorded, and cosigned by the members in step"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rotation_splices_in_a_coin_of_the_custodians_key() {
+    splices_a_coin_of_its_key(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rotation_splices_in_a_coin_of_the_custodians_key_in_its_other_form() {
+    splices_a_coin_of_its_key(true).await;
+}
