@@ -332,13 +332,14 @@ impl Node {
         }
 
         // 7. Re-derive the BIP143 P2WPKH sighash for OUR input, over the script our pledged coin
-        //    has on the chain, and compare to the caller's claim. The coin is a P2WPKH of our key
+        //    has on the chain and the value it holds, and compare to the caller's claim. The coin is a P2WPKH of our key
         //    in the form our wallet has, whichever form the ledger seats us in.
-        let our_script =
-            match pledged_script(self.wallet.chain_backend().as_ref(), &our_input.previous_output) {
-                Ok(s) => s,
+        let our_coin =
+            match pledged_coin(self.wallet.chain_backend().as_ref(), &our_input.previous_output) {
+                Ok(c) => c,
                 Err(e) => return (false, None, Some(e)),
             };
+        let our_script = our_coin.script_pubkey.clone();
         let Some(coin_key) = self.own_p2wpkh_form(&our_script) else {
             return (
                 false,
@@ -350,7 +351,7 @@ impl Node {
         let sighash = match cache.p2wpkh_signature_hash(
             input_index,
             &our_script,
-            Amount::from_sat(our_rc.1),
+            our_coin.value,
             EcdsaSighashType::All,
         ) {
             Ok(h) => h,
@@ -393,21 +394,24 @@ impl Node {
     }
 }
 
-/// The script a refund's input is signed for: the pledged coin's own, as the chain has it. It is
-/// no function of the key the ledger names its pledger by: the declaration names an outpoint the
-/// pledger controls (DEP-03 §"Replacement collateral declaration"), a coin of its wallet, and a
-/// P2WPKH commits to all 33 bytes of the key its wallet has, whichever form the ledger seats.
-pub fn pledged_script(
+/// The coin a refund's input spends, as the chain has it: a refund input is signed for the pledged
+/// coin's own scriptPubKey and value. BIP-143 commits to both, and neither is what the ledger
+/// says: the script is no function of the key the ledger names the pledger by (the declaration
+/// names an outpoint the pledger controls, DEP-03 §"Replacement collateral declaration": a coin
+/// of its wallet, a P2WPKH of all 33 bytes of the key the wallet has, whichever form the ledger
+/// seats), and the coin may hold more than the arm declared (the cut asks only that it hold no
+/// less).
+pub fn pledged_coin(
     chain: &dyn crate::chain_backend::ChainBackend,
     outpoint: &bitcoin::OutPoint,
-) -> Result<bitcoin::ScriptBuf, String> {
+) -> Result<bitcoin::TxOut, String> {
     let tx = chain
         .get_tx(&outpoint.txid)
         .map_err(|e| format!("not yet: the chain was not read for the pledge {outpoint}: {e}"))?
         .ok_or_else(|| format!("the pledge {outpoint} is not on our chain"))?;
     tx.output
         .get(outpoint.vout as usize)
-        .map(|o| o.script_pubkey.clone())
+        .cloned()
         .ok_or_else(|| format!("the pledge {outpoint} does not exist"))
 }
 
@@ -415,10 +419,12 @@ pub fn pledged_script(
 #[derive(Clone, Debug)]
 pub struct RefundInput {
     pub outpoint: bitcoin::OutPoint,
+    /// what its arm declared: what the refund counts of it
     pub amount: u64,
     pub owner: bitcoin::secp256k1::PublicKey,
-    /// what the input's BIP-143 digest commits to
+    /// what the input's BIP-143 digest commits to: the coin's script and what it holds
     pub script: bitcoin::ScriptBuf,
+    pub value: u64,
 }
 
 /// The inputs of the cooperative refund of a lottery's participants, in the transaction's order
@@ -437,8 +443,14 @@ pub fn refund_inputs(
             ));
         };
         let outpoint = bitcoin::OutPoint::new(bitcoin::Txid::from_byte_array(rc.txid), rc.vout);
-        let script = pledged_script(chain, &outpoint)?;
-        inputs.push(RefundInput { outpoint, amount: rc.amount, owner: a.key, script });
+        let coin = pledged_coin(chain, &outpoint)?;
+        inputs.push(RefundInput {
+            outpoint,
+            amount: rc.amount,
+            owner: a.key,
+            script: coin.script_pubkey,
+            value: coin.value.to_sat(),
+        });
     }
     inputs.sort_by(|a, b| {
         let (at, bt): ([u8; 32], [u8; 32]) = (*a.outpoint.txid.as_ref(), *b.outpoint.txid.as_ref());
@@ -447,7 +459,9 @@ pub fn refund_inputs(
     Ok(inputs)
 }
 
-/// The unsigned cooperative refund of `inputs` to the lottery's script.
+/// The unsigned cooperative refund of `inputs` to the lottery's script: the pledges as declared,
+/// less the scheduled fee. What a coin holds beyond its declaration is in no output: it goes with
+/// the fee, a loss to its pledger alone.
 pub fn refund_transaction(
     inputs: &[RefundInput],
     lottery_script: bitcoin::ScriptBuf,
@@ -480,7 +494,7 @@ pub fn refund_sighashes(tx: &bitcoin::Transaction, inputs: &[RefundInput]) -> Re
         .enumerate()
         .map(|(i, s)| {
             cache
-                .p2wpkh_signature_hash(i, &s.script, bitcoin::Amount::from_sat(s.amount), bitcoin::sighash::EcdsaSighashType::All)
+                .p2wpkh_signature_hash(i, &s.script, bitcoin::Amount::from_sat(s.value), bitcoin::sighash::EcdsaSighashType::All)
                 .map(|h| *h.as_ref())
                 .map_err(|e| format!("sighash for input {i}: {e}"))
         })

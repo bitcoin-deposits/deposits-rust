@@ -795,7 +795,7 @@ async fn a_member_seated_in_its_other_form_disputes_a_fault_noted_before_a_resta
 /// wallet: a P2WPKH of the key it has, which no reader can derive from the key the ledger names
 /// it by. The refund as its builder makes it (`refund_inputs`, `refund_sighashes`) is put to the
 /// member, and what the member answers spends the coin.
-async fn refunds(odd: bool, flipped: bool) {
+async fn refunds(odd: bool, flipped: bool, excess: u64) {
     use super::request_handlers::cooperative_refund::{refund_inputs, refund_sighashes, refund_transaction};
     use deposits_core::tapscript_reserves::LotteryScriptBuilder;
     let (s, judge) = armed(odd, flipped).await;
@@ -807,6 +807,10 @@ async fn refunds(odd: bool, flipped: bool) {
     let set = judge.node.lottery_armer_set(&s.id).await.expect("the lottery's participants");
     let seated: Vec<PublicKey> = set.participants.iter().map(|a| a.key).filter(|k| x(k) == x(&me)).collect();
     assert_eq!(seated, [s.seat], "it takes part once, as the ledger names it");
+    // its coin holds `excess` more than its arm declared
+    let declared = set.participants.iter().find(|a| x(&a.key) == x(&me)).unwrap().collateral.clone().unwrap();
+    let pledge = OutPoint::new(<bitcoin::Txid as bitcoin::hashes::Hash>::from_byte_array(declared.txid), declared.vout);
+    s.net.chain.holds(pledge, declared.amount + excess);
     let inputs = refund_inputs(&*s.net.chain, &set).expect("every participant pledged");
     let (voters, threshold) = judge.node.lottery_voters(&updates).await.expect("the recovery voters");
     let lottery = LotteryScriptBuilder::new(set.lottery_participants(), voters, threshold, bitcoin::Network::Regtest)
@@ -841,20 +845,37 @@ async fn refunds(odd: bool, flipped: bool) {
     let mut w = bitcoin::Witness::new();
     w.push(&sig);
     w.push(hex::decode(r["pubkey"].as_str().unwrap()).unwrap());
-    assert!(spends_p2wpkh(&tx, i, &coin, &w), "and what it answers spends the coin");
+    assert!(spends_p2wpkh(&tx, i, &coin, &w), "and what it answers spends the coin, at the value the coin holds");
+    // what the refund pays is what was declared: the lottery's script gets the pledges less the
+    // scheduled fee, and what a coin holds beyond its declaration goes with the fee
+    let pledged: u64 = inputs.iter().map(|n| n.amount).sum();
+    let held: u64 = inputs.iter().map(|n| s.net.chain.output(n.outpoint).value.to_sat()).sum();
+    let scheduled = super::request_handlers::cooperative_refund::expected_cooperative_refund_fee(inputs.len());
+    assert_eq!(tx.output[0].value.to_sat(), pledged - scheduled);
+    assert_eq!(held - tx.output[0].value.to_sat(), scheduled + excess);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cooperative_refund_spends_a_pledge_that_holds_more_than_was_declared() {
+    refunds(false, false, 5_000).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cooperative_refund_spends_such_a_pledge_of_a_member_seated_in_its_other_form() {
+    refunds(true, true, 5_000).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_member_signs_the_cooperative_refund_of_its_pledge() {
-    refunds(false, false).await;
+    refunds(false, false, 0).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_02_member_seated_as_03_signs_the_cooperative_refund_of_its_pledge() {
-    refunds(false, true).await;
+    refunds(false, true, 0).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_03_member_seated_as_02_signs_the_cooperative_refund_of_its_pledge() {
-    refunds(true, true).await;
+    refunds(true, true, 0).await;
 }

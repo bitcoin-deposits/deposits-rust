@@ -185,6 +185,12 @@ impl FakeChain {
             .find(|(t, _)| t.input.iter().any(|i| i.previous_output == o))
             .map(|(t, _)| t.clone())
     }
+    /// The coin at `o` as holding `sats`, under the id it has: a stand-in for a pledge declared at
+    /// less than its coin holds (a node declares its coin's whole value; a hand-made arm need not).
+    pub fn holds(&self, o: OutPoint, sats: u64) {
+        let mut s = self.state.lock().unwrap();
+        s.txs.get_mut(&o.txid).unwrap().0.output[o.vout as usize].value = bitcoin::Amount::from_sat(sats);
+    }
     /// The chain as it would be had `new` confirmed where `old` did.
     pub fn swap(&self, old: &Transaction, new: &Transaction) {
         let mut s = self.state.lock().unwrap();

@@ -6793,7 +6793,7 @@ pub async fn recovery_refund(args: &[String]) -> Result<(), Box<dyn std::error::
                 .p2wpkh_signature_hash(
                     i,
                     &spec.script,
-                    Amount::from_sat(spec.amount),
+                    Amount::from_sat(spec.value),
                     EcdsaSighashType::All,
                 )
                 .map_err(|e| format!("sighash for input {}: {}", i, e))?;
