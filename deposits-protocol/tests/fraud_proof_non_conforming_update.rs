@@ -680,7 +680,8 @@ fn find_locates_the_chained_fault_once() {
     history.push(ledger_c_fraud(&prefix, OP));
     let (seq, reason) = find_non_conforming_update(&history, &pubkey(OP), &AllowAll).unwrap();
     assert_eq!(seq, 4);
-    assert!(reason.contains("InsufficientReserves"), "{}", reason);
+    // the fold refuses a credit over the reserves (DEP-02 "No successor state")
+    assert!(reason.contains("over_obligation"), "{}", reason);
 }
 
 #[test]

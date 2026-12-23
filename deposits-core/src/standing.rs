@@ -72,11 +72,14 @@ pub fn standing(updates: &[SignedLedgerUpdate], ledger_id: &str) -> Result<Stand
         let Some(LedgerOperation::DisputeEnter { last_valid_sequence, .. }) = op(u) else {
             continue;
         };
-        let member = ledger
-            .state
-            .quorum_members
-            .iter()
-            .find(|m| x(&m.pubkey) == x(&u.operator_id));
+        // A member's fork followed past its operator's branch has no active quorum (DEP-06 §Phase 4):
+        // who was seated is the quorum the dispute ended, `quorum_at_fork`, until an acquire.
+        let seated = match ledger.state.dispute_state {
+            deposits_protocol::types::DisputeState::Normal => &ledger.state.quorum_members,
+            _ if ledger.state.quorum_members.is_empty() => &ledger.state.quorum_at_fork,
+            _ => &ledger.state.quorum_members,
+        };
+        let member = seated.iter().find(|m| x(&m.pubkey) == x(&u.operator_id));
         if let Some(m) = member {
             if taken_over.is_none_or(|at| last_valid_sequence >= at)
                 && !disputers.contains(&m.pubkey)

@@ -85,7 +85,9 @@ fn credit_exceeding_reserves_is_non_conforming() {
     let state = open_deposit(&state, "pk(aabbcc)");
     let deposit_id = compute_deposit_id("pk(aabbcc)");
 
-    let (next, violations) = state
+    // DEP-02 "No successor state": the fold refuses a credit over the reserves (it used to
+    // apply it and flag InsufficientReserves), as cl-deposits folds it.
+    let err = state
         .apply_with_verifier(
             &LedgerOperation::InvoiceCredit {
                 payment_hash: [0xaa; 32],
@@ -99,18 +101,8 @@ fn credit_exceeding_reserves_is_non_conforming() {
             &AllowAll,
             0,
         )
-        .unwrap();
-
-    assert_eq!(violations.len(), 1);
-    assert!(matches!(
-        &violations[0],
-        ConformanceViolation::InsufficientReserves {
-            reserves: 1_000_000,
-            obligations: 2_000_000
-        }
-    ));
-    // State was still applied (for watchers)
-    assert_eq!(next.deposits.get(&deposit_id).unwrap().balance, 2_000_000);
+        .unwrap_err();
+    assert!(err.to_string().contains("over_obligation"), "{err}");
 }
 
 // `check_and_apply` was removed: the canonical pre-sign gate is
@@ -126,7 +118,9 @@ fn onchain_credit_exceeding_reserves_is_non_conforming() {
     let state = open_deposit(&state, "pk(aabbcc)");
     let deposit_id = compute_deposit_id("pk(aabbcc)");
 
-    let (_next, violations) = state
+    // DEP-02 "No successor state": the fold refuses a credit over the reserves (it used to
+    // apply it and flag InsufficientReserves), as cl-deposits folds it.
+    let err = state
         .apply_with_verifier(
             &LedgerOperation::OnchainCredit {
                 txid: [0x11; 32],
@@ -139,13 +133,8 @@ fn onchain_credit_exceeding_reserves_is_non_conforming() {
             &AllowAll,
             0,
         )
-        .unwrap();
-
-    assert_eq!(violations.len(), 1);
-    assert!(matches!(
-        &violations[0],
-        ConformanceViolation::InsufficientReserves { .. }
-    ));
+        .unwrap_err();
+    assert!(err.to_string().contains("over_obligation"), "{err}");
 }
 
 #[test]
@@ -173,7 +162,9 @@ fn multiple_credits_accumulate_correctly() {
     assert!(violations.is_empty());
 
     // Second credit: 600k (total 1.2M > 1M reserves)
-    let (_state, violations) = state
+    // DEP-02 "No successor state": the fold refuses a credit over the reserves (it used to
+    // apply it and flag InsufficientReserves), as cl-deposits folds it.
+    let err = state
         .apply_with_verifier(
             &LedgerOperation::InvoiceCredit {
                 payment_hash: [0x02; 32],
@@ -187,15 +178,8 @@ fn multiple_credits_accumulate_correctly() {
             &AllowAll,
             0,
         )
-        .unwrap();
-    assert_eq!(violations.len(), 1);
-    assert!(matches!(
-        &violations[0],
-        ConformanceViolation::InsufficientReserves {
-            reserves: 1_000_000,
-            obligations: 1_200_000,
-        }
-    ));
+        .unwrap_err();
+    assert!(err.to_string().contains("over_obligation"), "{err}");
 }
 
 // ==========================================================================
