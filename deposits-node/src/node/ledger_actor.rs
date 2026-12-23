@@ -333,11 +333,12 @@ impl LedgerActor {
         // for descriptor `after()` checks. Matches the on-chain
         // perspective that `apply_and_check` is replaying.
         // DEP-02 §Block height and hash: a height below its predecessor's, or no block.
-        if let Some(v) = deposits_core::fraud::header_violation(
+        let header = deposits_core::fraud::header_violation(
             ledger.history.last(),
             &update,
             deposits_core::fraud::signed_header_applies(Some(&ledger.state), &update),
-        ) {
+        );
+        if let Some(v) = &header {
             tracing::warn!(
                 ledger_id = %self.ledger_id,
                 seq = update.sequence_number,
@@ -348,6 +349,9 @@ impl LedgerActor {
                 .note_non_conforming(&self.ledger_id, update.sequence_number);
         }
         let before = (ledger.state.parent_pubkey, ledger.protocol.under_cosigned);
+        // Whether the signed evidence proves the update breaks a rule: its header, or a violation
+        // `proves_non_conformance` names (under v2 signing, all of them).
+        let mut proven = header.is_some();
         match ledger.apply_and_check_at(
             &op,
             update.block_height,
@@ -361,13 +365,10 @@ impl LedgerActor {
                     "Conformance violations on inbound apply: {:?}",
                     violations
                 );
-                // The replica still applies it (and so follows the chain past it); where the
-                // signed evidence proves a violation (under v2 signing, all of them; see
-                // `proves_non_conformance`) the fault is noted, so a dispute forks before it, not
-                // at our tip, and a cosigned one is disputed.
-                let history = &ledger.history;
-                self.handler
-                    .found_cosigned_fault(&self.ledger_id, before, history, &update, &violations);
+                // The replica still applies it (and so follows the chain past it).
+                proven |= violations
+                    .iter()
+                    .any(deposits_core::fraud::proves_non_conformance);
             }
             Err(e) => {
                 tracing::warn!(
@@ -379,6 +380,12 @@ impl LedgerActor {
                 return;
             }
             _ => {}
+        }
+        // Noted, so a dispute forks before it, not at our tip; and a cosigned one is disputed.
+        if proven {
+            let history = &ledger.history;
+            self.handler
+                .found_cosigned_fault(&self.ledger_id, before, history, &update);
         }
         // The post-hook a replay runs (LedgerState::apply_update_in_place): without it a
         // replica's state differs from a replay of its own chain after every QuorumBegin.

@@ -2986,10 +2986,10 @@ impl DepositsHandler {
         *self.faults.lock().unwrap() = Some(to);
     }
 
-    /// `update`, applied onto a ledger whose operator and under-cosigned mark were `before` and
-    /// whose history (not yet holding `update`) is `history`, with `violations`: where one of them
-    /// proves the update non-conforming, the fault is noted, and where the quorum cosigned it, the
-    /// operator's, it goes to be disputed (DEP-06). Every way an update is applied meets here: the
+    /// `update`, which the signed evidence proves breaks a rule (its header, or a violation
+    /// `proves_non_conformance` names), applied onto a ledger whose operator and under-cosigned
+    /// mark were `before` and whose history (not yet holding `update`) is `history`: the fault is
+    /// noted, and where the quorum cosigned it, the operator's, it goes to be disputed (DEP-06). Every way an update is applied meets here: the
     /// ledger actor, catch-up and a gap that closes (`apply_updates_to_ledger`). Only reading what
     /// the replica found here, after the actor was handed the update, missed every fault the actor
     /// applied first (found 2026-12-22). Takes no ledger lock: the caller holds the write lock.
@@ -2999,14 +2999,7 @@ impl DepositsHandler {
         before: (bitcoin::secp256k1::PublicKey, Option<u64>),
         history: &[SignedLedgerUpdate],
         update: &SignedLedgerUpdate,
-        violations: &[deposits_core::types::ConformanceViolation],
     ) {
-        if !violations
-            .iter()
-            .any(deposits_core::fraud::proves_non_conformance)
-        {
-            return;
-        }
         self.note_non_conforming(ledger_id, update.sequence_number);
         // A replica replayed across a hole in its JSONL holds wrong balances; it does not judge
         // (ref3 disputed C at 67860 so). Nor one past a quorum's own under-cosigned update.
@@ -4120,6 +4113,13 @@ impl DepositsHandler {
                 continue;
             }
             let before = (ledger.state.parent_pubkey, ledger.protocol.under_cosigned);
+            // As the actor judges it (DEP-02 §Block height and hash, then the rules).
+            let mut proven = deposits_core::fraud::header_violation(
+                ledger.history.last(),
+                &update,
+                deposits_core::fraud::signed_header_applies(Some(&ledger.state), &update),
+            )
+            .is_some();
             match ledger.apply_and_check_at(
                 &op,
                 update.block_height,
@@ -4127,8 +4127,9 @@ impl DepositsHandler {
                 update.sequence_number,
             ) {
                 Ok(violations) if !violations.is_empty() => {
-                    let history = &ledger.history;
-                    self.found_cosigned_fault(ledger_id, before, history, &update, &violations);
+                    proven |= violations
+                        .iter()
+                        .any(deposits_core::fraud::proves_non_conformance);
                     tracing::warn!(
                         "apply_updates_to_ledger {}: conformance violations at seq {}: {:?}",
                         ledger_id,
@@ -4147,6 +4148,10 @@ impl DepositsHandler {
                     break;
                 }
                 _ => {}
+            }
+            if proven {
+                let history = &ledger.history;
+                self.found_cosigned_fault(ledger_id, before, history, &update);
             }
             // As the actor and a replay do.
             if matches!(
