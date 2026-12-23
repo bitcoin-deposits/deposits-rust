@@ -16,8 +16,15 @@
 //!   sent, and what could not be read is asked for next time.
 //! - **Each relay by itself,** and the relay's word that it took the update is waited for. Few go out
 //!   in a pass, and one that does not stay is sent again less and less often.
-//! - **Only the operator does this,** for all of the ledger's chain: also what came before it took
-//!   the ledger over. If every member did, each would add a copy of its own.
+//! - **The operator first,** for all of the ledger's chain: also what came before it took the ledger
+//!   over. **Then the members, one at a time.** An operator that is gone, or that leaves a hole on
+//!   purpose, or a relay that lets an update go after its word that it took it, would leave the
+//!   ledger with a hole for ever, and every judge with no replica of it with no verdict (DEP-06).
+//!   So a seated member also asks, and sends what is missing only once it has been missing for
+//!   [`MEMBER_WAIT`] and [`MEMBER_STEP`] for each member seated before it (by key, lowest first):
+//!   the operator, and those before it, have had their turn, and what one sent is there when the
+//!   next looks again, so n members add one copy, not n. What a member sends of others' updates is
+//!   labelled re-sent (DEP-03): it is never taken for its own act.
 //!
 //! cl-deposits: `relay-gaps.lisp`, the same rules and numbers.
 
@@ -43,6 +50,11 @@ const OWED_MOST: usize = 500;
 const AGAIN: (u64, u64) = (600, 6 * 3600);
 /// How often the first window is asked for again.
 const FIRST_AGAIN: u64 = 3600;
+/// How long a member leaves what a relay lacks to the operator: two of its passes and its first
+/// sending again ([`AGAIN`]), with time to spare.
+pub(crate) const MEMBER_WAIT: u64 = 1800;
+/// And to each member seated before it: more than a pass apart, so the one before has looked.
+pub(crate) const MEMBER_STEP: u64 = 600;
 
 type Hash = [u8; 32];
 
@@ -129,13 +141,15 @@ async fn missing<R: Relay>(
 }
 
 /// Check one relay for one ledger of ours, whose updates `from..=to` are `chain(from, to)` (`None`:
-/// not to be had now), through `tip`; and send it what it lacks. `now` in unix seconds.
+/// not to be had now), through `tip`; and send it what it lacks. `now` in unix seconds. What is
+/// first found missing is sent `wait` seconds later, if it is missing still (0: the operator's, now).
 pub(crate) async fn check<R: Relay>(
     relay: &R,
     id: &str,
     chain: &mut impl FnMut(u64, u64) -> Option<Vec<SignedLedgerUpdate>>,
     tip: u64,
     now: u64,
+    wait: u64,
     known: &mut Checked,
 ) -> Pass {
     let (mut pass, began) = (Pass::default(), Instant::now());
@@ -188,8 +202,10 @@ pub(crate) async fn check<R: Relay>(
         for u in lacks {
             // (one owed already has its time)
             if let std::collections::btree_map::Entry::Vacant(e) = known.owed.entry(u.sequence_number) {
-                e.insert((0, now));
-                to_send.push(u);
+                e.insert((0, now + wait));
+                if wait == 0 {
+                    to_send.push(u);
+                }
             }
         }
         (known.next, known.last) = (to + 1, at(ours.last().expect("not empty")));
@@ -212,6 +228,17 @@ pub(crate) async fn check<R: Relay>(
         }
     }
     pass
+}
+
+/// Our place among the members `state` seats, lowest key first; `None`: we are not one of them.
+pub(crate) fn member_rank(state: &deposits_core::types::LedgerState, us: &bitcoin::secp256k1::PublicKey) -> Option<usize> {
+    let key = |k: &bitcoin::secp256k1::PublicKey| k.x_only_public_key().0.serialize();
+    let seated = state.quorum_members.iter().chain(&state.next_quorum_members);
+    let mut keys: Vec<[u8; 32]> = seated.map(|m| key(&m.pubkey)).collect();
+    keys.retain(|k| *k != key(&state.operator_key));
+    keys.sort_unstable();
+    keys.dedup();
+    keys.iter().position(|k| *k == key(us))
 }
 
 /// Where the updates of a ledger's log are: for those that are no longer in memory.
@@ -309,12 +336,16 @@ pub struct RelayChecks {
     /// Each ledger's tip at the last pass: what came since may still be on its way.
     tips: HashMap<String, u64>,
     logs: HashMap<String, LogIndex>,
+    /// ([`MEMBER_WAIT`], [`MEMBER_STEP`]), or shorter in a test.
+    pub(crate) member_wait: Option<(u64, u64)>,
 }
 
 /// A relay of ours.
 struct OfOurs<'a> {
     nostr: &'a crate::nostr::NostrTransport,
     url: String,
+    /// We are a member filling in, not the ledger's operator.
+    member: bool,
 }
 
 impl Relay for OfOurs<'_> {
@@ -335,13 +366,14 @@ impl Relay for OfOurs<'_> {
     }
 
     async fn publish(&self, update: &SignedLedgerUpdate) -> Result<(), String> {
-        let sent = self.nostr.publish_update_to(&self.url, update).await;
+        let sent = self.nostr.publish_update_as(&self.url, update, self.member).await;
         sent.map_err(|e| e.to_string())
     }
 }
 
 impl Node {
-    /// Check every relay for every ledger we operate (the module comment). One pass at a time.
+    /// Check every relay for every ledger we operate or are seated in (the module comment). One pass
+    /// at a time.
     pub(crate) async fn fill_relay_gaps(self: &Arc<Self>) {
         let Ok(mut checks) = self.handler.relay_checks.try_lock() else {
             return;
@@ -349,15 +381,22 @@ impl Node {
         let file = self.handler.data_dir.join("relay_checks.json");
         let read = || serde_json::from_slice(&std::fs::read(&file).ok()?).ok();
         let mut known = checks.known.take().or_else(read).unwrap_or_default();
-        let owned: Vec<String> = {
+        let (wait, step) = checks.member_wait.unwrap_or((MEMBER_WAIT, MEMBER_STEP));
+        // Each ledger, and how long we leave what is missing to others first.
+        let owned: Vec<(String, u64)> = {
             let ledgers = self.handler.ledgers.lock().unwrap();
-            let ours = ledgers.iter().filter(|(id, l)| {
-                id.len() == 64 && l.read().unwrap().operator_key() == self.node_id
+            let ours = ledgers.iter().filter(|(id, _)| id.len() == 64).filter_map(|(id, l)| {
+                let l = l.read().unwrap();
+                if l.operator_key() == self.node_id {
+                    return Some((id.clone(), 0));
+                }
+                let rank = member_rank(&l.state, &self.node_id)?;
+                Some((id.clone(), wait + step * rank as u64))
             });
-            ours.map(|(id, _)| id.clone()).collect()
+            ours.collect()
         };
-        tracing::debug!("what the relays lack: asking about {} ledger(s) of ours", owned.len());
-        for id in owned {
+        tracing::debug!("what the relays lack: asking about {} ledger(s)", owned.len());
+        for (id, wait) in owned {
             let Some(ledger) = self.handler.ledgers.lock().unwrap().get(&id).cloned() else {
                 continue;
             };
@@ -370,13 +409,14 @@ impl Node {
                 let of_ledger = known.entry(id.clone()).or_default();
                 let mut state = of_ledger.get(&url).cloned().unwrap_or_default();
                 let before = state.clone();
-                let relay = OfOurs { nostr: &self.nostr, url: url.clone() };
+                let relay = OfOurs { nostr: &self.nostr, url: url.clone(), member: wait > 0 };
                 let mut chain = |from, to| self.chain_range(&mut checks.logs, &id, from, to);
-                let pass = check(&relay, &id, &mut chain, through, now, &mut state).await;
+                let pass = check(&relay, &id, &mut chain, through, now, wait, &mut state).await;
                 let short = &id[..16];
                 if !pass.sent.is_empty() {
                     let (first, n) = (pass.sent[0], pass.sent.len());
-                    tracing::warn!("{url} lacked updates of ledger {short}...: sent {n} again, from seq {first}");
+                    let who = if wait == 0 { "" } else { " (as a member: nobody else did)" };
+                    tracing::warn!("{url} lacked updates of ledger {short}...: sent {n} again, from seq {first}{who}");
                 }
                 if let Some((n, why)) = &pass.refused {
                     tracing::warn!("{url} lacks updates of ledger {short}..., and did not take {n}: {why}");
@@ -550,7 +590,7 @@ mod gap_tests {
 
     async fn pass(f: &Fake, us: &[SignedLedgerUpdate], now: u64, known: &mut Checked) -> Pass {
         let mut of = |from: u64, to: u64| us.get(from as usize..=to as usize).map(<[_]>::to_vec);
-        check(f, "l", &mut of, us.len() as u64 - 1, now, known).await
+        check(f, "l", &mut of, us.len() as u64 - 1, now, 0, known).await
     }
 
     /// The two lost updates of ledger D: they go out once, nothing else does, and what was found
@@ -688,6 +728,84 @@ mod gap_tests {
         let mut sent = pass(&f, &ours, DAY + 300, &mut known).await.sent;
         sent.extend(pass(&f, &ours, DAY + 600, &mut known).await.sent);
         assert_eq!(sent, (390..500).collect::<Vec<_>>());
+    }
+
+    /// The operator is gone, and the relay let one update of its ledger go after its word that it took
+    /// it: a judge with no replica reads up to the hole, and no further, for ever (DEP-06: no verdict).
+    /// The members fill it, one of them, once the operator has had its time, labelled re-sent; the
+    /// judge then reads the ledger whole.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_members_fill_what_a_relay_lost_of_a_ledger_whose_operator_is_gone() {
+        use crate::node::acquisition_tests::{kp, with_vault};
+        use crate::node::test_net::{spawn_relay_ruled, Rule, TestNet};
+        use nostr_sdk::Event;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        const HOLE: u64 = 2;
+        let stored: Arc<Mutex<Vec<Event>>> = Arc::default();
+        let at = |e: &Event, n: u64| {
+            e.kind.as_u16() == crate::nostr::KIND_LEDGER_UPDATE
+                && e.tags.iter().any(|t| t.as_slice().len() > 1 && t.as_slice()[0] == "n" && t.as_slice()[1] == n.to_string())
+        };
+        let lost = Arc::new(AtomicBool::new(false));
+        let lose = lost.clone();
+        let relay = spawn_relay_ruled(stored.clone(), move |e| {
+            if at(e, HOLE) && !lose.swap(true, Ordering::Relaxed) { Rule::Lose } else { Rule::Take }
+        });
+        let net = TestNet::new(100).await.on(relay.await);
+        let (op, m1, m2, judge) = (net.node(1).await, net.node(2).await, net.node(3).await, net.node(4).await);
+        let members = [(m1.kp, hex::encode([7u8; 32])), (m2.kp, hex::encode([8u8; 32]))];
+        let c = with_vault(&net, &op.kp, "bcrt1qfill", &members, 10_000, 1_000_000, 100_000);
+        let id = hex::encode(c.id);
+        for u in &c.updates {
+            op.node.nostr.broadcast_ledger_update(u).await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(lost.load(Ordering::Relaxed));
+        drop(op); // gone
+        // (the QuorumBegin, whose vault no block confirms here, is not the chain's: the read ends below it)
+        let whole = |chain: &[SignedLedgerUpdate]| chain.len() == c.updates.len() - 1;
+        let read = judge.node.relay_chain(&id).await;
+        assert_eq!(read.len() as u64, HOLE, "the read stops at the hole");
+        for m in [&m1, &m2] {
+            m.hold(&c);
+            m.node.handler.relay_checks.lock().await.member_wait = Some((2, 4));
+        }
+        let copies = || stored.lock().unwrap().iter().filter(|e| at(e, HOLE)).cloned().collect::<Vec<_>>();
+        let began = Instant::now();
+        let mut passes = 0;
+        loop {
+            let read = judge.node.relay_chain(&id).await;
+            if whole(&read) {
+                break;
+            }
+            let fetched = judge.node.fetch_ledger_updates_paginated_filtered(&id, &[]).await;
+            let seqs: Vec<u64> = fetched.iter().map(|u| u.sequence_number).collect();
+            assert!(began.elapsed() < Duration::from_secs(30), "not filled: read {} of {}, fetched {seqs:?}; {} copies",
+                read.len(), c.updates.len(), copies().len());
+            m1.node.fill_relay_gaps().await;
+            m2.node.fill_relay_gaps().await;
+            passes += 1;
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        let filled = began.elapsed();
+        assert!(passes > 1, "a member waits before it sends");
+        // Long enough for the second member to have looked again.
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        m1.node.fill_relay_gaps().await;
+        m2.node.fill_relay_gaps().await;
+        let copies = copies();
+        assert_eq!(copies.len(), 1, "one copy, by the first member: {copies:?}");
+        let first = [m1.kp.public_key(), m2.kp.public_key()].into_iter()
+            .min_by_key(|k| k.x_only_public_key().0.serialize()).unwrap();
+        let label = copies[0].tags.iter().find(|t| t.as_slice()[0] == "t").unwrap().as_slice()[1].clone();
+        assert!(label.starts_with(crate::nostr::RESENT), "labelled re-sent: {label}");
+        let by = |m: &crate::node::test_net::TestNode| {
+            [m.node.nostr.keys().public_key(), nostr_sdk::PublicKey::from_slice(&m.kp.x_only_public_key().0.serialize()).unwrap()]
+        };
+        let sender = if first == m1.kp.public_key() { by(&m1) } else { by(&m2) };
+        assert!(sender.contains(&copies[0].pubkey), "sent by the member seated first");
+        println!("filled after {filled:?} ({passes} passes, a member's wait 2 s)");
+        let _ = kp;
     }
 
     /// Signet, 2026-12-12: for a while the relay lost every sixth event and refused some. A ledger's

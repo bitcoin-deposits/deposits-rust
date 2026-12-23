@@ -2904,7 +2904,18 @@ impl NostrTransport {
         url: &str,
         update: &SignedLedgerUpdate,
     ) -> Result<(), Error> {
-        let event = self.ledger_update_event(update, None, false).await?;
+        self.publish_update_as(url, update, false).await
+    }
+
+    /// [`Self::publish_update_to`]; `as_member`: a seated member filling in what a relay lacks of
+    /// another's ledger, under our operator key and labelled re-sent ([`resent_label`]).
+    pub async fn publish_update_as(
+        &self,
+        url: &str,
+        update: &SignedLedgerUpdate,
+        as_member: bool,
+    ) -> Result<(), Error> {
+        let event = self.ledger_update_event(update, None, as_member).await?;
         self.outbox.replaced(url, &update.ledger_id_hex(), update.sequence_number);
         self.slow_outbox.replaced(url, &update.ledger_id_hex(), update.sequence_number);
         let mut relay = self.client.relay(url).await;
