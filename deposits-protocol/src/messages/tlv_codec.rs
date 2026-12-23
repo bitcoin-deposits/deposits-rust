@@ -184,6 +184,7 @@ mod ledger_op_tlv {
     pub const CHALLENGED_LEDGER_ID: u64 = 360; // QuorumChallenge (DEP-06 §Spend challenge)
     pub const CHALLENGED_TXID: u64 = 362; // QuorumChallenge
     pub const CHALLENGED_ANCHOR: u64 = 364; // QuorumChallenge
+    pub const CHALLENGE_ANSWER: u64 = 376; // QuorumChallengeAnswer (repeated u32 BE len ‖ update TLV)
     /// DisputeArmed re-arm round (DEP-06 Phase 4, strict-lottery-v8): u32, absent = round 1.
     pub const REARM_ROUND: u64 = 366;
     /// DisputeYield reasons (DEP-06 "What a yield must say", `yield-evidence-v9`): odd, so a
@@ -1003,6 +1004,23 @@ impl TlvEncode for LedgerOperation {
                     .bytes_field(CHALLENGED_TXID, challenged_txid)
                     .bytes_field(CHALLENGED_ANCHOR, challenged_anchor);
             }
+            Self::QuorumChallengeAnswer {
+                challenged_ledger_id,
+                challenged_txid,
+                challenged_anchor,
+                challenge_answer,
+            } => {
+                let mut blob = Vec::new();
+                for u in challenge_answer {
+                    blob.extend_from_slice(&(u.len() as u32).to_be_bytes());
+                    blob.extend_from_slice(u);
+                }
+                builder = builder
+                    .bytes_field(CHALLENGED_LEDGER_ID, challenged_ledger_id)
+                    .bytes_field(CHALLENGED_TXID, challenged_txid)
+                    .bytes_field(CHALLENGED_ANCHOR, challenged_anchor)
+                    .bytes_field(CHALLENGE_ANSWER, &blob);
+            }
             Self::DisputeYield {
                 lost_to,
                 reestablished,
@@ -1451,6 +1469,35 @@ impl TlvDecode for LedgerOperation {
                 challenged_txid: reader.read_bytes(CHALLENGED_TXID)?,
                 challenged_anchor: reader.read_bytes(CHALLENGED_ANCHOR)?,
             }),
+            48 => {
+                let mut blob: &[u8] = reader.read_raw(CHALLENGE_ANSWER)?;
+                let bad = |reason: String| TlvError::InvalidFieldValue {
+                    field_type: CHALLENGE_ANSWER,
+                    reason,
+                };
+                let mut challenge_answer = Vec::new();
+                while !blob.is_empty() {
+                    // bounded before anything is copied
+                    if challenge_answer.len() == crate::messages::MAX_CHALLENGE_ANSWER_UPDATES {
+                        return Err(bad("more updates in a challenge answer than it may carry".into()));
+                    }
+                    let runs = || bad("an answer's length runs past the field".into());
+                    let (len, rest) = blob.split_at_checked(4).ok_or_else(runs)?;
+                    let len = u32::from_be_bytes(len.try_into().unwrap()) as usize;
+                    let (u, rest) = rest.split_at_checked(len).ok_or_else(runs)?;
+                    challenge_answer.push(u.to_vec());
+                    blob = rest;
+                }
+                if let Some(why) = crate::messages::challenge_answer_refusal(&challenge_answer) {
+                    return Err(bad(why));
+                }
+                Ok(Self::QuorumChallengeAnswer {
+                    challenged_ledger_id: reader.read_bytes(CHALLENGED_LEDGER_ID)?,
+                    challenged_txid: reader.read_bytes(CHALLENGED_TXID)?,
+                    challenged_anchor: reader.read_bytes(CHALLENGED_ANCHOR)?,
+                    challenge_answer,
+                })
+            }
             60 => Ok(Self::LedgerClose),
             90 => {
                 use crate::messages::types::MAX_BATCH_OPS;

@@ -74,6 +74,7 @@ fn opname(op: &LedgerOperation) -> &'static str {
         O::DisputeArmed { .. } => "DisputeArmed",
         O::DeliveryEmbed { .. } => "DeliveryEmbed",
         O::QuorumChallenge { .. } => "QuorumChallenge",
+        O::QuorumChallengeAnswer { .. } => "QuorumChallengeAnswer",
         O::LedgerClose => "LedgerClose",
         O::Batch(_) => "Batch",
     }

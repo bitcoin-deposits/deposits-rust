@@ -2704,6 +2704,20 @@ pub fn format_operation(msg_type: u16, message: &[u8]) -> (String, String) {
                         &hex::encode(challenged_txid)[..16]
                     ),
                 ),
+                LedgerOperation::QuorumChallengeAnswer {
+                    challenged_ledger_id,
+                    challenged_txid,
+                    challenge_answer,
+                    ..
+                } => (
+                    "QuorumChallengeAnswer",
+                    format!(
+                        "ledger={}... spend={}... {} update(s)",
+                        &hex::encode(challenged_ledger_id)[..16],
+                        &hex::encode(challenged_txid)[..16],
+                        challenge_answer.len()
+                    ),
+                ),
                 LedgerOperation::LedgerClose => ("LedgerClose", String::new()),
                 LedgerOperation::Batch(ops) => ("Batch", format!("{} inner ops", ops.len())),
                 LedgerOperation::TransferLock {

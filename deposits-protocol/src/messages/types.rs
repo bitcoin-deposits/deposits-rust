@@ -790,6 +790,21 @@ pub enum LedgerOperation {
         challenged_anchor: [u8; 32],
     },
 
+    /// DEP-06 §Spend challenge (disc 48, decision 48 (c′)): appended to the answerer's own ledger,
+    /// cosigned, an answer to a challenge of another ledger's spend, dated by its `block_height`:
+    /// the answer itself is in it, so whoever cosigns it holds what it publishes.
+    QuorumChallengeAnswer {
+        /// The ledger whose vault was spent (TLV 360).
+        challenged_ledger_id: [u8; 32],
+        /// The spend, internal byte order (TLV 362).
+        challenged_txid: [u8; 32],
+        /// The spend's anchor `H` (TLV 364).
+        challenged_anchor: [u8; 32],
+        /// The answering updates, each its whole TLV (TLV 376: repeated u32 BE length ‖ bytes),
+        /// bounded by [`challenge_answer_refusal`].
+        challenge_answer: Vec<Vec<u8>>,
+    },
+
     /// Off-chain consensus-version upgrade (DEP-18). A cosigned ledger op that
     /// moves the ledger's `active_ruleset_name` to a target ruleset in the SAME
     /// reserves-cascade family — an op-rules-only change (e.g. enabling the
@@ -985,6 +1000,32 @@ pub enum LedgerOperation {
 /// scan time.
 pub const MAX_BATCH_OPS: usize = 64;
 
+/// DEP-06 §Spend challenge (decision 48 (c′)): the most updates a `QuorumChallengeAnswer` carries.
+/// An answer is a rotation's `QuorumBegin` (one), or a confiscation's disputant updates (its
+/// `DisputeEnter`s and `DisputeArmed`s, four arms a round at most, DEP-03); 64 is also what a judge
+/// reads of one key's answers to one spend (§"A read cut short").
+pub const MAX_CHALLENGE_ANSWER_UPDATES: usize = 64;
+/// ... and the most bytes, its updates together: a judge may stop at one answer larger than 250 kB
+/// (§"A read cut short"); the largest answer on record is 98 kB.
+pub const MAX_CHALLENGE_ANSWER_BYTES: usize = 250_000;
+
+/// Why `answer` (a `QuorumChallengeAnswer`'s updates) is refused, if it is: none, or past a bound.
+pub fn challenge_answer_refusal(answer: &[Vec<u8>]) -> Option<String> {
+    let bytes: usize = answer.iter().map(Vec::len).sum();
+    if answer.is_empty() {
+        Some("a challenge answer with no update".into())
+    } else if answer.len() > MAX_CHALLENGE_ANSWER_UPDATES {
+        Some(format!(
+            "{} updates in a challenge answer, past {MAX_CHALLENGE_ANSWER_UPDATES}",
+            answer.len()
+        ))
+    } else if bytes > MAX_CHALLENGE_ANSWER_BYTES {
+        Some(format!("{bytes} bytes in a challenge answer, past {MAX_CHALLENGE_ANSWER_BYTES}"))
+    } else {
+        None
+    }
+}
+
 /// Why `ops` may not be the contents of a [`LedgerOperation::Batch`] (DEP-02 §Batch), or
 /// `None`: non-empty, at most [`MAX_BATCH_OPS`], and every one an operation a batch may carry.
 pub fn batch_refusal(ops: &[LedgerOperation]) -> Option<String> {
@@ -1112,6 +1153,7 @@ impl LedgerOperation {
             Self::QuorumRemoveMember { .. } => 44,
             Self::QuorumJoin { .. } => 46,
             Self::QuorumChallenge { .. } => 47,
+            Self::QuorumChallengeAnswer { .. } => 48,
             Self::QuorumUpgrade { .. } => 45,
             Self::FeeCollect { .. } => 50,
             // Custody dispute operations
@@ -1156,7 +1198,7 @@ impl LedgerOperation {
             Self::DisputeYield { .. } => consts::LEDGER_UPDATE,
             Self::DisputeArmed { .. } => consts::LEDGER_UPDATE,
             Self::DeliveryEmbed { .. } => consts::LEDGER_UPDATE,
-            Self::QuorumChallenge { .. } => consts::LEDGER_UPDATE,
+            Self::QuorumChallenge { .. } | Self::QuorumChallengeAnswer { .. } => consts::LEDGER_UPDATE,
             Self::ExitRequest { .. }
             | Self::ExitCancel { .. }
             | Self::DormancyNotice { .. }
@@ -1948,7 +1990,7 @@ impl BinaryCodec for LedgerOperation {
                     "DEP-20 exits have no legacy encoding; use TLV".into(),
                 ));
             }
-            Self::QuorumChallenge { .. } => {
+            Self::QuorumChallenge { .. } | Self::QuorumChallengeAnswer { .. } => {
                 return Err(CodecError::InvalidData(
                     "QuorumChallenge (DEP-06) has no legacy encoding; use TLV".into(),
                 ));

@@ -2624,6 +2624,15 @@ impl LedgerState {
             LedgerOperation::QuorumChallenge { .. } => {
                 // DEP-06 §Spend challenge: a notice on the challenger's own ledger; no state.
             }
+            LedgerOperation::QuorumChallengeAnswer { challenge_answer, .. } => {
+                // the same, of the answerer's; bounded here as at decode
+                if let Some(why) = crate::messages::challenge_answer_refusal(challenge_answer) {
+                    return Err(crate::DepositsError::ProtocolViolation {
+                        violation_type: "challenge_answer_bounds".to_string(),
+                        details: why,
+                    });
+                }
+            }
             LedgerOperation::Batch(ops) => {
                 // DEP-02 §Batch: bounded, flat, and only the operations a batch may carry.
                 // Refused here so that every path that folds an update refuses it.
@@ -3163,6 +3172,7 @@ impl LedgerState {
             | Op::QuorumRemoveMember { .. }
             | Op::QuorumJoin { .. }
             | Op::QuorumChallenge { .. }
+            | Op::QuorumChallengeAnswer { .. }
             | Op::DisputeEnter { .. }
             | Op::DisputeArmed { .. }
             | Op::DisputeAcquire { .. }

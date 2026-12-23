@@ -444,6 +444,7 @@ fn op_name(op: &LedgerOperation) -> &'static str {
         LedgerOperation::DisputeArmed { .. } => "DisputeArmed",
         LedgerOperation::DeliveryEmbed { .. } => "DeliveryEmbed",
         LedgerOperation::QuorumChallenge { .. } => "QuorumChallenge",
+        LedgerOperation::QuorumChallengeAnswer { .. } => "QuorumChallengeAnswer",
         LedgerOperation::LedgerClose => "LedgerClose",
         LedgerOperation::Batch(_) => "Batch",
     }
