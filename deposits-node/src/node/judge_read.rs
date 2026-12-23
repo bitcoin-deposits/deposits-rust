@@ -11,6 +11,7 @@
 use super::missed::{Read, Walk};
 use super::*;
 use deposits_core::custody::Custody;
+use deposits_core::vault_spend::{op_is, DISPUTE_ENTER};
 use deposits_core::SignedLedgerUpdate;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -112,7 +113,7 @@ pub(super) fn lacking(updates: &[SignedLedgerUpdate]) -> Lack {
     }
 }
 
-/// Where a fork read by operation lacks an update its signer made below one we have: the sequences, and
+/// Where a read lacks an update its signer made below one we have: the sequences, and
 /// the update whose parent is not here. A fork holds whatever its disputant did meanwhile (it seats a
 /// quorum of its own before it arms), and an arm chains back through all of it. It is the parent that is
 /// lacking, not a number: a disputant that yielded and entered again has two branches, two updates at
@@ -128,9 +129,17 @@ pub(super) fn fork_gaps(updates: &[SignedLedgerUpdate]) -> Vec<(Vec<u64>, &Signe
         .max()
         .unwrap_or(0);
     let held: HashSet<[u8; 32]> = updates.iter().map(|u| u.chain_hash()).collect();
+    // The chain's too, where another update stands at the number below: which of a signer's updates are
+    // the chain's is told by what is here, and an acquire whose chain back to its entry is broken takes
+    // every update of its author's from that entry up (regtest 0f8ead80: the arm at 16 and the yield at 17
+    // of the first branch stood for the chain's QuorumAddMembers there, and nobody asked for those). A
+    // number the chain has nothing at, `lacking` asks for.
+    let numbers: HashSet<u64> = updates.iter().map(|u| u.sequence_number).collect();
     let mut by: HashMap<[u8; 33], Vec<&SignedLedgerUpdate>> = HashMap::new();
-    for u in updates.iter().filter(|u| !custody.on_chain(u)) {
-        by.entry(u.operator_id.serialize()).or_default().push(u);
+    for u in updates {
+        if !custody.on_chain(u) || (u.sequence_number > 0 && numbers.contains(&(u.sequence_number - 1))) {
+            by.entry(u.operator_id.serialize()).or_default().push(u);
+        }
     }
     let mut out = Vec::new();
     for mut us in by.into_values() {
@@ -138,7 +147,7 @@ pub(super) fn fork_gaps(updates: &[SignedLedgerUpdate]) -> Vec<(Vec<u64>, &Signe
         for (i, u) in us.iter().enumerate() {
             let s = u.sequence_number;
             // an entry starts a fork; one whose parent we have lacks nothing below
-            if s == 0 || custody.dispute_enter(u).is_some() || held.contains(&u.previous_hash) {
+            if s == 0 || op_is(&u.message, DISPUTE_ENTER) || held.contains(&u.previous_hash) {
                 continue;
             }
             let below = (us[..i].iter().rev()).map(|x| x.sequence_number).find(|x| *x < s);
@@ -178,7 +187,7 @@ pub(super) fn arms_unreached(updates: &[SignedLedgerUpdate]) -> Vec<&SignedLedge
         false
     };
     let mut out: Vec<&SignedLedgerUpdate> = (updates.iter())
-        .filter(|u| deposits_core::vault_spend::op_is(&u.message, 57) && !custody.on_chain(u))
+        .filter(|u| op_is(&u.message, 57) && !custody.on_chain(u))
         .filter(|u| entrants.contains(&u.operator_id) && !reaches(u))
         .collect();
     out.sort_by_key(|u| u.sequence_number);

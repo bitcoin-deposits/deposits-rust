@@ -764,6 +764,29 @@ fn fork_branches_vector() {
     }
 }
 
+/// A read lacks the chain's parent too: regtest 0f8ead80's disputant entered at 5 (armed 16, yielded 17),
+/// entered again at 9 and acquired at 21. A read without the second branch's QuorumAddMembers at 16 and 17
+/// broke the acquire's chain back to its entry, custody took the first branch's arm and yield there for the
+/// chain's, and nobody asked for the two. The file is cl-deposits' (inspect/gen-acquire-branches.lisp); its
+/// gaps are stated by hand.
+#[test]
+fn acquire_branches_vector() {
+    use super::judge_read::fork_gaps;
+    use deposits_core::{SignedLedgerUpdate, TlvDecode};
+    let v: serde_json::Value = serde_json::from_str(include_str!("../../tests/vectors/acquire_branches.json")).unwrap();
+    let updates: Vec<SignedLedgerUpdate> = (v["updates"].as_array().unwrap().iter())
+        .map(|h| SignedLedgerUpdate::tlv_decode(&hex::decode(h.as_str().unwrap()).unwrap()).unwrap())
+        .collect();
+    assert_eq!((updates.len(), v["cases"].as_array().unwrap().len()), (52, 3));
+    for c in v["cases"].as_array().unwrap() {
+        let has = c["has"].as_array().unwrap().iter();
+        let have: Vec<_> = has.map(|i| updates[i.as_u64().unwrap() as usize].clone()).collect();
+        let mut gaps: Vec<[u64; 2]> = (fork_gaps(&have).iter()).map(|(s, _)| [s[0], s[s.len() - 1]]).collect();
+        gaps.sort_unstable();
+        assert_eq!(serde_json::json!(gaps), c["gaps"], "{}", c["name"]);
+    }
+}
+
 /// A member verifies what it holds once: a mark beside its log (verified through N, a digest of
 /// the whole encodings) vouches for it after a start. Signet's D: ten minutes of verifying its
 /// replica at the first verdict after each start. A replica changed on disk is verified again,
