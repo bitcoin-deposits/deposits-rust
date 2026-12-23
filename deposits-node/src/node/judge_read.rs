@@ -112,9 +112,13 @@ pub(super) fn lacking(updates: &[SignedLedgerUpdate]) -> Lack {
     }
 }
 
-/// Where a fork read by operation lacks an update its signer made between two we have: the sequences,
-/// and the later of the two. A fork holds whatever its disputant did meanwhile (it seats a quorum of
-/// its own before it arms), and an arm chains back through all of it.
+/// Where a fork read by operation lacks an update its signer made below one we have: the sequences, and
+/// the update whose parent is not here. A fork holds whatever its disputant did meanwhile (it seats a
+/// quorum of its own before it arms), and an arm chains back through all of it. It is the parent that is
+/// lacking, not a number: a disputant that yielded and entered again has two branches, two updates at
+/// the same sequences (regtest 023f5078: a DisputeYield and a QuorumAddMember at 23, the arm at 28 on the
+/// second), so the sequences asked for start at the highest of its own below that we have, which may hold
+/// another update too.
 pub(super) fn fork_gaps(updates: &[SignedLedgerUpdate]) -> Vec<(Vec<u64>, &SignedLedgerUpdate)> {
     let Some(custody) = Custody::of(updates) else {
         return vec![];
@@ -123,6 +127,7 @@ pub(super) fn fork_gaps(updates: &[SignedLedgerUpdate]) -> Vec<(Vec<u64>, &Signe
         .map(|u| u.sequence_number)
         .max()
         .unwrap_or(0);
+    let held: HashSet<[u8; 32]> = updates.iter().map(|u| u.chain_hash()).collect();
     let mut by: HashMap<[u8; 33], Vec<&SignedLedgerUpdate>> = HashMap::new();
     for u in updates.iter().filter(|u| !custody.on_chain(u)) {
         by.entry(u.operator_id.serialize()).or_default().push(u);
@@ -130,16 +135,21 @@ pub(super) fn fork_gaps(updates: &[SignedLedgerUpdate]) -> Vec<(Vec<u64>, &Signe
     let mut out = Vec::new();
     for mut us in by.into_values() {
         us.sort_by_key(|u| u.sequence_number);
-        for w in us.windows(2) {
-            let (a, b) = (w[0].sequence_number, w[1].sequence_number);
-            // an entry starts a fork; and no fork goes far past the chain
-            if b > a + 1 && a <= last + 1000 && custody.dispute_enter(w[1]).is_none() {
-                let lack: Vec<u64> = (a + 1..b.min(a + 1 + WINDOW as u64)).collect();
-                out.push((lack, w[1]));
+        for (i, u) in us.iter().enumerate() {
+            let s = u.sequence_number;
+            // an entry starts a fork; one whose parent we have lacks nothing below
+            if s == 0 || custody.dispute_enter(u).is_some() || held.contains(&u.previous_hash) {
+                continue;
+            }
+            let below = (us[..i].iter().rev()).map(|x| x.sequence_number).find(|x| *x < s);
+            let from = below.unwrap_or(0).max(s.saturating_sub(WINDOW as u64));
+            // no fork goes far past the chain
+            if from <= last + 1000 {
+                out.push(((from..s).collect(), *u));
             }
         }
     }
-    out.sort_by_key(|(s, _)| s[0]);
+    out.sort_by_key(|(s, u): &(Vec<u64>, &SignedLedgerUpdate)| (s[0], u.sequence_number));
     out
 }
 

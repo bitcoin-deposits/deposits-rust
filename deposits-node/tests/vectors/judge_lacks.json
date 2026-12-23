@@ -1,5 +1,5 @@
 {
-  "about": "DEP-06 'A judge reads the ledger below the dispute to the end': what a judge finds that it lacks when it has the `updates` at `has` (indices). `lacks`: runs of sequences of the ledger's chain, first and last, of what is past `last` no more than 200 and 4 for each it has; `needed`: the highest a member entered on, or custody moved at; `last`: the last of the chain it has; `bases`: the sequences of updates members entered on that it does not have; `gaps`: in one fork, between two of its updates. Without a replica it has no verdict while something up to `needed` is lacking.",
+  "about": "DEP-06 'A judge reads the ledger below the dispute to the end': what a judge finds that it lacks when it has the `updates` at `has` (indices). `lacks`: runs of sequences of the ledger's chain, first and last, of what is past `last` no more than 200 and 4 for each it has; `needed`: the highest a member entered on, or custody moved at; `last`: the last of the chain it has; `bases`: the sequences of updates members entered on that it does not have; `gaps`: in one fork, below an update whose parent it lacks, from the highest of the same signer's below that it has (which may hold another update) (vector fork_branches.json). Without a replica it has no verdict while something up to `needed` is lacking.",
   "ledger": "33925a8c69911f5622e7900979d9c5aabfab1336d58a410df2546aa2ceb34221",
   "updates": [
     "0021031b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f022033925a8c69911f5622e7900979d9c5aabfab1336d58a410df2546aa2ceb34221040800000000000000000620000000000000000000000000000000000000000000000000000000000000000008640001013821031b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f3a0d626372743171737072656164313e0800000004a817c800580800000006fc23ac00600400000000fd011e117969656c642d65766964656e63652d76390a040000000a0c20575f32b08ccc5d53bf0c128d0c0cb8579c44ded0a0b856e38e035d4f1104b7b91440ceccccc3536496eed6f73c82d8b1e270e076c0b63138c4f094b93bbc642e94d7260332040e8d494a06351a712a3e3d4012fb713125fc4a4364edf08dc57f2bdd",
@@ -134,11 +134,11 @@
         ],
         "gaps": [
           [
-            10,
+            9,
             10
           ],
           [
-            10,
+            9,
             11
           ]
         ]
@@ -281,7 +281,7 @@
         ],
         "gaps": [
           [
-            10,
+            9,
             10
           ]
         ]

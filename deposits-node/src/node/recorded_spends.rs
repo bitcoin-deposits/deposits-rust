@@ -160,7 +160,16 @@ async fn a_member_of_a_recorded_ledger() {
     net.chain.skip(tip);
     // its events, and those of the ledgers its proofs rest on (needs.txt)
     let needs = std::fs::read_to_string(format!("{}/needs.txt", var("RELAY"))).unwrap();
-    let line = needs.lines().find(|l| l.starts_with(&var("ONLY"))).unwrap().to_string();
+    // run beside `recorded_spends`, whose ONLY may name many ledgers or none: then there is none to hold
+    let only = std::env::var("ONLY").unwrap_or_default();
+    let Some(line) = (!only.is_empty() && !only.contains(','))
+        .then(|| needs.lines().find(|l| l.starts_with(&only)))
+        .flatten()
+        .map(String::from)
+    else {
+        println!("MEMBER: ONLY names no one recorded ledger ({only:?}); nothing to hold");
+        return;
+    };
     let mut events: Vec<nostr_sdk::Event> = Vec::new();
     for of in line.split(' ') {
         let text = std::fs::read_to_string(format!("{}/{of}.jsonl", var("RELAY"))).unwrap();
@@ -171,7 +180,7 @@ async fn a_member_of_a_recorded_ledger() {
         SignedLedgerUpdate::tlv_decode(&STANDARD.decode(&e.content).ok()?).ok()
     };
     let all: Vec<SignedLedgerUpdate> = (events.iter().filter_map(decoded))
-        .filter(|u| hex::encode(u.ledger_id).starts_with(&var("ONLY")))
+        .filter(|u| hex::encode(u.ledger_id).starts_with(&only))
         .collect();
     // the chain its last operator stands on
     let custody = deposits_core::custody::Custody::of(&all).unwrap();
