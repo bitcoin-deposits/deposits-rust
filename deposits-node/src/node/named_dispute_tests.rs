@@ -1175,7 +1175,7 @@ async fn a_challenge_brings_an_old_manifest_back_by_digest() {
             let h = Some(r.height);
             let v = judge
                 .node
-                .judge_with(enter.ledger_id, &published, &tx, h, true)
+                .judge_with(enter.ledger_id, &published, &tx, h, true, super::confiscation_rebuild::Asker::Watch)
                 .await;
             excused.push(v == super::confiscation_rebuild::Judged::Yes);
         }
@@ -3273,4 +3273,26 @@ async fn a_proposer_asks_again_when_its_voters_said_they_sign() {
         s.net.chain.spender(s.vault).is_some(),
         "confiscated within a minute, at the close the voters named"
     );
+}
+
+/// Whose place a spend takes in the line of outcomes: a member of the vault spent is seated on it;
+/// a judge that only reads the ledger, and so holds no replica of it, is not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_is_seated_on_the_vault_spent_and_a_reader_is_not() {
+    let s = Spread::new().await;
+    for i in 0..3 {
+        s.dispute(i, s.tip).await;
+    }
+    s.mine(1);
+    let (tx, _) = s.confiscate(0).await;
+    assert!(s.ms[1].node.seated_on_spent_vault(&s.id, &tx));
+    let judge = s.net.node(77).await;
+    assert!(!judge.node.seated_on_spent_vault(&s.id, &tx));
+    // nor one that holds the ledger and is no member of its quorum
+    judge.hold(&s.chain);
+    assert!(!judge.node.seated_on_spent_vault(&s.id, &tx));
+    // nor on a spend of something else
+    let mut other = tx.clone();
+    other.input[0].previous_output.vout += 1;
+    assert!(!s.ms[1].node.seated_on_spent_vault(&s.id, &other));
 }
