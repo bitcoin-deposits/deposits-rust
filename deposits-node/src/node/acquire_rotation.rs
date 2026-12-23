@@ -1625,7 +1625,13 @@ fn newest_quorum_begin(
 ) -> Option<LedgerOperation> {
     updates
         .iter()
-        .filter(|u| by.is_none_or(|k| u.operator_id == *k && u.verify_operator_signature().is_ok()))
+        // by x: a read of QuorumBegins alone holds no LedgerOpen to name the forms by, and the
+        // reader restores every header to the even one (`one_per_update`)
+        .filter(|u| {
+            by.is_none_or(|k| {
+                deposits_core::acceptance::same_party(&u.operator_id, k) && u.verify_operator_signature().is_ok()
+            })
+        })
         .filter_map(|u| match LedgerOperation::tlv_decode(&u.message) {
             Ok(op @ LedgerOperation::QuorumBegin { .. }) => Some((u.sequence_number, op)),
             _ => None,

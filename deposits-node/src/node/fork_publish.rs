@@ -124,7 +124,7 @@ pub(crate) fn fork_fate(our_key: &bitcoin::secp256k1::PublicKey, f: &ForkFacts) 
     if f.promoted {
         return ForkFate::Publish;
     }
-    if f.base_operator.as_ref() == Some(our_key) {
+    if f.base_operator.as_ref().is_some_and(|o| deposits_core::acceptance::same_party(o, our_key)) {
         return ForkFate::Void;
     }
     ForkFate::Publish
