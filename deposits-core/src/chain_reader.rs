@@ -362,15 +362,6 @@ impl Reader {
 
     /// Take `fresh`, each authentic ([`SignedLedgerUpdate::verify_authentic`]).
     pub fn take(&mut self, fresh: Vec<SignedLedgerUpdate>) -> Taken {
-        // each in its parties' one form first, as every relay read and judge's set is
-        // (`acceptance::one_per_update_from`; the keys our ledger seats known first, since a later
-        // read need not hold the LedgerOpen): a parity copy is the update it copies. Taken as it
-        // came, a wallet given the LedgerOpen only as its copy read no further than it
-        // (wallet_verify_tests, 2026-12-23).
-        let seed = (self.ledger.as_ref())
-            .map(|l| crate::acceptance::seated_keys(&l.state))
-            .unwrap_or_default();
-        let fresh = crate::acceptance::one_per_update_from(fresh, &seed);
         let (mut keep, mut any) = (Vec::new(), false);
         // one given twice came when it came first
         let mut had: HashSet<Hash> = self.beside.iter().map(|b| b.encoding).collect();
