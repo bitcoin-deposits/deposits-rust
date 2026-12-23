@@ -3288,6 +3288,9 @@ async fn a_member_is_seated_on_the_vault_spent_and_a_reader_is_not() {
     assert!(s.ms[1].node.seated_on_spent_vault(&s.id, &tx));
     let judge = s.net.node(77).await;
     assert!(!judge.node.seated_on_spent_vault(&s.id, &tx));
+    // nor one that holds the ledger and is no member of its quorum
+    judge.hold(&s.chain);
+    assert!(!judge.node.seated_on_spent_vault(&s.id, &tx));
     // nor on a spend of something else
     let mut other = tx.clone();
     other.input[0].previous_output.vout += 1;
