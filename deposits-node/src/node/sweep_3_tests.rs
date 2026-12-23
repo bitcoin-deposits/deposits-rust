@@ -512,7 +512,14 @@ async fn one_migration_is_accused_once() {
     a["broadcast"]["proof"] = serde_json::to_value(&bare).unwrap();
     let mut b = a.clone();
     b["until"] = (first + 20).into();
-    let old = serde_json::json!({ hex::encode(later.proof_hash()): b, hex::encode(bare.proof_hash()): a });
+    // and one whose proof is none any more (a hex digit in upper case): that one is lost, not all
+    let mut unread = a.clone();
+    let accused = unread["broadcast"]["proof"]["accused"].as_str().unwrap().to_uppercase();
+    assert_ne!(accused, accused.to_lowercase());
+    unread["broadcast"]["proof"]["accused"] = accused.into();
+    let old = serde_json::json!({
+        hex::encode(later.proof_hash()): b, hex::encode(bare.proof_hash()): a, "ff": unread,
+    });
     std::fs::write(&path, old.to_string()).unwrap();
     *w.m.node.accusations.lock().unwrap() = None;
     assert_eq!(until(&w), first);
