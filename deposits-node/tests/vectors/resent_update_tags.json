@@ -1,5 +1,5 @@
 {
-  "about": "DEP-03 'A re-sent update is labelled': the tags of a Kind 9100 event carrying `update`, published by its signer (`own`) and re-sent under another's key (`resent`): t is the operation's number, or r and the number. `reads`: the t values a judge asks a member's own acts by, and everyone's.",
+  "about": "DEP-03 'A re-sent update is labelled': the tags of a Kind 9100 event carrying `update`, published by its signer (`own`) and re-sent under another's key (`resent`): t is the operation's number, or r and the number. `reads`: the t values a judge asks a member's own acts by, and everyone's. `paths`: whether an update `signer` signed (its operator key) is re-sent when published under `author` (an x-only key), on each path that publishes others' updates: unless the two are one x-only key.",
   "cases": [
     {
       "update": "0021031b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f0220910d92d1a1b5224681e5b03ce57d740bce60251d0e6b76c4d328e95ab0b6aa93040800000000000000010620c2d44f1bd348f1fbe2b6527fb60b89910483b1ca41d65b743e48ebf8aded0c61080300013c0a04000000640c2029c6cf7c6224e18387a54e46051bfc51fa6a61aa59bdc3dbb4117dd6c83354541440130fa1a058a743423c8860809bda6c8c3806a428a1ec4b9031486d9ab80eaf9d70d8542f252bd6fc994589cbf0c541fabfe04cf6667d396e52fc90d3f24fddc1",
@@ -75,5 +75,37 @@
       "r54",
       "r57"
     ]
-  }
+  },
+  "paths": [
+    {
+      "path": "its signer publishes it (the operator's own, the operator's heal of its own)",
+      "signer": "031b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f",
+      "author": "1b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f",
+      "resent": false
+    },
+    {
+      "path": "a copy whose operator key has the other parity, published by its signer: still its own",
+      "signer": "021b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f",
+      "author": "1b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f",
+      "resent": false
+    },
+    {
+      "path": "the operator's heal of a member's update (an entry, an arm)",
+      "signer": "024d4b6cd1361032ca9bd2aeb9d900aa4d45d9ead80ac9423374c451a7254d0766",
+      "author": "1b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f",
+      "resent": true
+    },
+    {
+      "path": "a member filling in the operator's update",
+      "signer": "031b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f",
+      "author": "4d4b6cd1361032ca9bd2aeb9d900aa4d45d9ead80ac9423374c451a7254d0766",
+      "resent": true
+    },
+    {
+      "path": "a member re-sending another member's arm (the arms exchange)",
+      "signer": "024d4b6cd1361032ca9bd2aeb9d900aa4d45d9ead80ac9423374c451a7254d0766",
+      "author": "4d4b6cd1361032ca9bd2aeb9d900aa4d45d9ead80ac9423374c451a7254d0767",
+      "resent": true
+    }
+  ]
 }

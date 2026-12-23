@@ -329,6 +329,13 @@ pub fn resent_label(op: u8) -> String {
     format!("{RESENT}{op}")
 }
 
+/// Whether an update `signer` signed is re-sent when it goes out under `author` (an x-only key): it is
+/// unless they are one key. By the x-only key: a copy whose operator key has the other parity (02 or
+/// 03) is still the signer's own, and it verifies. Vector `resent_update_tags.json` (`paths`).
+pub fn resent_under(author: &[u8; 32], signer: &bitcoin::secp256k1::PublicKey) -> bool {
+    signer.x_only_public_key().0.serialize() != *author
+}
+
 /// The tags of the Kind 9100 event that carries `update`: `d` (the ledger id's first 16 digits), `n`
 /// (its sequence), `t` (its operation's number, or [`resent_label`] when `resent`: another's update
 /// under our key), `i` (each deposit it touches) and `payment_hash` (each credit's). Vector
@@ -2828,11 +2835,13 @@ impl NostrTransport {
         // - `t`: operation type discriminant (single-letter, relay-filterable)
         // - `i`: affected deposit IDs (single-letter, relay-filterable)
         // Hash chain data (prev_hash, content_hash) is in the TLV content.
-        // Another's update, under our key: labelled apart (RESENT), so that a read of our own acts by
-        // our key finds only ours.
-        let ours_signed = self.operator_author_pubkey()?.to_bytes()
-            == update.operator_id.x_only_public_key().0.serialize();
-        let resent = as_operator && !ours_signed;
+        // Another's update, under any key of ours: labelled apart (RESENT), so that a read of our own
+        // acts by our key finds only ours ([`resent_under`]). By who signed it, on every path: the
+        // relay repair and a member's filling in send others' updates too (heal.rs), and with no
+        // signer wired our messaging key is our operator key.
+        let author = self.operator_author_pubkey()?.to_bytes();
+        let ours_signed = !resent_under(&author, &update.operator_id);
+        let resent = !ours_signed;
         let mut builder = EventBuilder::new(Kind::Custom(KIND_LEDGER_UPDATE), &content)
             .tags(update_event_tags(update, resent));
 

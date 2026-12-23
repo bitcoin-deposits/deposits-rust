@@ -423,7 +423,31 @@ async fn our_own_updates_are_published_under_our_operator_key() {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
     assert_eq!(got(all.clone()).await, 3);
-    assert_eq!(got(all.author(own)).await, 2, "ours, and not the other's");
+    assert_eq!(got(all.clone().author(own)).await, 2, "ours, and not the other's");
+    // Labelled by who signed it, on every path (DEP-03, A re-sent update is labelled): the other's,
+    // passed on and sent again by the relay repair (publish_update_to), is re-sent; ours, and a
+    // copy of ours whose operator key has the other parity, are not.
+    let flipped = {
+        let mut u = c.updates[1].clone();
+        let (x, parity) = u.operator_id.x_only_public_key();
+        u.operator_id = bitcoin::secp256k1::PublicKey::from_x_only_public_key(x, if parity == bitcoin::secp256k1::Parity::Even { bitcoin::secp256k1::Parity::Odd } else { bitcoin::secp256k1::Parity::Even });
+        u
+    };
+    assert_ne!(flipped.operator_id, c.updates[1].operator_id);
+    nostr.publish_update_to(&net.relay, &c.updates[2]).await.unwrap();
+    nostr.publish_update_to(&net.relay, &flipped).await.unwrap();
+    let wait = Some(std::time::Duration::from_secs(5));
+    let events = n.node.nostr.fetch_client().fetch_events(vec![all.clone()], wait).await.unwrap();
+    let label = |e: &Event| e.tags.iter().find(|t| t.as_slice()[0] == "t").map(|t| t.as_slice()[1].clone());
+    let at = |seq: u64| -> Vec<(String, bool)> {
+        let of = events.iter().filter(|e| e.tags.iter().any(|t| t.as_slice()[0] == "n" && t.as_slice()[1] == seq.to_string()));
+        let mut l: Vec<_> = of.map(|e| (label(e).unwrap(), e.pubkey == own)).collect();
+        l.sort();
+        l
+    };
+    let close = LedgerOperation::LedgerClose.discriminant().to_string();
+    assert_eq!(at(1), [(close.clone(), true), (close.clone(), true)], "ours, and its flipped copy, as ours");
+    assert!(at(2).iter().all(|(t, _)| *t == format!("r{close}")), "the other's, passed on or healed: {:?}", at(2));
 }
 
 /// DEP-06 "A read cut short found nothing out": whom a judge asks for by name, its replica or the relay
@@ -636,4 +660,9 @@ fn resent_update_tags_vector() {
     }
     let reads: Vec<String> = serde_json::from_value(v["reads"]["everyone"].clone()).unwrap();
     assert_eq!(reads, crate::nostr::labels_with_resent(&[54, 57]));
+    for p in v["paths"].as_array().unwrap() {
+        let signer: bitcoin::secp256k1::PublicKey = p["signer"].as_str().unwrap().parse().unwrap();
+        let author: [u8; 32] = hex::decode(p["author"].as_str().unwrap()).unwrap().try_into().unwrap();
+        assert_eq!(crate::nostr::resent_under(&author, &signer), p["resent"].as_bool().unwrap(), "{}", p["path"]);
+    }
 }
