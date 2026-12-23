@@ -817,3 +817,44 @@ async fn a_fault_whose_update_is_gone_from_history_and_relays_is_still_disputed(
     assert!(until(20, || disputed(&m, &c)).await);
     assert_eq!(m.node.handler.flagged_non_conforming(&id(&c)), Some(fault.sequence_number));
 }
+
+/// A copy kept under one ledger's notes that is another ledger's update proves nothing about it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_kept_copy_of_another_ledgers_update_is_not_read() {
+    let net = TestNet::new(H).await;
+    let (m, mut c) = member(&net, 0, 0).await;
+    funded(&mut c, &[&m.kp, &kp(11), &kp(12)]);
+    let fault = last(&committed_theft(&c));
+    let other = "ff".repeat(32);
+    m.node.handler.note_fault_kept(&other, &fault);
+    let (seq, hash) = (fault.sequence_number, Some(fault.content_hash));
+    assert!(m.node.handler.kept_fault(&other, seq, hash).is_none());
+    assert!(m.node.handler.kept_fault(&id(&c), seq, hash).is_none());
+}
+
+/// A note of an older build, without a hash, whose update has left the history; the operator
+/// signed two at that sequence and the relays hold both: the honest one is not taken for the one
+/// noted, and the fault is still disputed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hashless_note_is_judged_against_every_update_the_relays_hold_at_it() {
+    let net = TestNet::new(H).await;
+    let (mut m, mut c) = member(&net, 0, 0).await;
+    funded(&mut c, &[&m.kp, &kp(11), &kp(12)]);
+    let stolen = committed_theft(&c);
+    let fault = last(&stolen);
+    let honest = last(&run(&c, &[credit(VICTIM, 1_000, "more")], &[&m.kp, &kp(11), &kp(12)]));
+    assert_eq!(honest.sequence_number, fault.sequence_number);
+    m.hold(&stolen);
+    m.node.handler.note_non_conforming(&id(&c), fault.sequence_number);
+    let l = m.node.handler.ledgers.lock().unwrap()[&id(&c)].clone();
+    l.write().unwrap().history.pop();
+    let p = crate::nostr::NostrTransport::new(kp(77).secret_key(), vec![net.relay.clone()])
+        .await
+        .unwrap();
+    let now = nostr_sdk::Timestamp::now().as_u64();
+    p.broadcast_ledger_update_at(&fault, Some(now - 60)).await.unwrap();
+    p.broadcast_ledger_update_at(&honest, Some(now - 30)).await.unwrap();
+    m.start().await;
+    assert!(until(20, || disputed(&m, &c)).await);
+    assert_eq!(m.node.handler.noted_faults(&id(&c)), vec![(fault.sequence_number, Some(fault.content_hash))]);
+}
