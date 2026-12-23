@@ -4117,12 +4117,25 @@ async fn reveals_world(third: Third, by_name: bool) -> (bool, usize, Option<Stri
     let mut events: Vec<_> = (0..1200).map(|i| event(heaper, format!("{{\"junk\":{i}}}"))).collect();
     if matches!(third, Third::Stray | Third::Own) {
         let pre = c.node.own_lottery_preimage(&s.id).expect("it armed");
-        let content = serde_json::json!({
-            "member_pubkey": hex::encode(c.pk().serialize()), "ledger_id": s.id,
-            "preimage_hex": hex::encode(pre), "signature": hex::encode([0u8; 64]), "event_id": "", "timestamp": 0,
-        });
+        // Behind the burst for good: a relay gives the newest, and of one second the lower ids
+        // first, so the reveal's id is made to sort after 600 of the 1,200 (its `timestamp`, which
+        // no reader looks at, is varied until it does). Left to chance it is among the 500 the relay
+        // gives of 1,201 about two times in five, and the world then shows nothing: it did so twice
+        // running on 2026-12-23 (claimed, three preimages in hand, under the exception).
+        let mut ids: Vec<_> = events.iter().map(|e| e.id).collect();
+        ids.sort_unstable();
         let carrier = Keys::generate();
-        events.push(event(if third == Third::Own { &own } else { &carrier }, content.to_string()));
+        let hidden = (0u64..)
+            .map(|n| {
+                let content = serde_json::json!({
+                    "member_pubkey": hex::encode(c.pk().serialize()), "ledger_id": s.id,
+                    "preimage_hex": hex::encode(&pre), "signature": hex::encode([0u8; 64]), "event_id": "", "timestamp": n,
+                });
+                event(if third == Third::Own { &own } else { &carrier }, content.to_string())
+            })
+            .find(|e| e.id > ids[600])
+            .unwrap();
+        events.push(hidden);
     }
     super::test_net::give(&s.net.relay, events);
     super::test_net::cap(&s.net.relay, 500);
@@ -4188,5 +4201,162 @@ async fn a_reveal_under_no_partys_key_behind_a_burst_is_unheard_only_by_the_exce
     assert!(!claimed && said.is_some_and(|e| e.contains("not all read")), "the exception: held");
     let (claimed, _, said) = reveals_world(Third::Stray, true).await;
     assert!(claimed, "by name: {said:?}");
+}
+
+/// What `handover_world` saw.
+#[derive(Debug)]
+struct Handover {
+    /// Whether the lacker's own draw, over the two reveals it holds, is its own (it then asks for
+    /// subset attestations) or its fellow's (it then asks nobody).
+    own_draw: bool,
+    lacker_held_at_first: usize,
+    claimed_past_the_deadline: bool,
+    refused: bool,
+    copies_on_the_relay: usize,
+    claimed_at_the_end: bool,
+    lacker_holds_at_the_end: usize,
+    full_leaf: bool,
+}
+
+/// Condition 115 (2026-12-23), cl-deposits' gate reveal-handover: three honest members arm,
+/// confiscate and reveal. One reveal then is where only its armer and one fellow (the holder) have
+/// it: the relay lost it, and the member the draw over all three picks (the lacker) never had it.
+/// The lacker cannot claim the full-set leaf, and its claim over the two it holds is refused by the
+/// others, who hold all three. `handover`: [`super::lottery_recovery::REVEAL_HANDOVER`] (process
+/// wide: these tests take `HANDOVER_SWITCH`). `want_own_draw`: see [`Handover::own_draw`]; `None`
+/// when no choice of armer gives that. `x_gone`: the reveal's armer's node is not there afterwards.
+async fn handover_world(handover: bool, want_own_draw: bool, x_gone: bool) -> Option<Handover> {
+    use deposits_core::tapscript_reserves::{LotteryOutput, LOTTERY_REVEAL_CSV_BLOCKS};
+    use std::sync::atomic::Ordering::Relaxed;
+    let s = Spread::new().await;
+    for i in 0..3 {
+        s.dispute(i, s.tip).await;
+    }
+    s.settle().await;
+    let (tx, h) = s.confiscate(0).await;
+    s.mine(3);
+    for m in &s.ms {
+        m.node.auto_reveal_on_confiscation().await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    // every node reads them (and keeps what their armers signed)
+    let mut ctx = None;
+    for m in &s.ms {
+        ctx = Some(m.node.lottery_context(&s.id).await.unwrap());
+    }
+    let ctx = ctx.unwrap();
+    let pres: Vec<Vec<u8>> = ctx.preimages.iter().map(|p| p.clone().expect("all revealed")).collect();
+    let node_of = |k: usize| {
+        let x = ctx.participants[k].0.x_only_public_key().0;
+        s.ms.iter().position(|m| m.pk().x_only_public_key().0 == x).unwrap()
+    };
+    let w = LotteryOutput::calculate_winner(&pres).unwrap();
+    // whose reveal goes missing: one of the two others, such that the lacker's own draw is as wanted
+    let x = (0..3).filter(|k| *k != w).find(|x| {
+        let idx: Vec<usize> = (0..3).filter(|k| k != x).collect();
+        let two: Vec<Vec<u8>> = idx.iter().map(|k| pres[*k].clone()).collect();
+        // (the winner's index among all the participants)
+        (LotteryOutput::subset_winner(&idx, &two).unwrap() == w) == want_own_draw
+    })?;
+    let holder = (0..3).find(|k| *k != w && *k != x).unwrap();
+    let (lacker, x_node) = (&s.ms[node_of(w)], &s.ms[node_of(x)]);
+    let _ = holder;
+    // the relay loses it, and the lacker never had it
+    let gone = hex::encode(&pres[x]);
+    super::test_net::lose(&s.net.relay, |e| e.content.contains(&gone));
+    lacker.node.forget_reveal(&s.id, &pres[x]);
+    super::lottery_recovery::REVEAL_HANDOVER.store(handover, Relaxed);
+    let held = |m: &TestNode| {
+        let (node, id) = (m.node.clone(), s.id.clone());
+        async move { node.lottery_context(&id).await.map(|c| c.preimages.iter().flatten().count()).unwrap_or(0) }
+    };
+    let lacker_held_at_first = held(lacker).await;
+    let lottery = OutPoint::new(tx.compute_txid(), 0);
+    s.mine(h + LOTTERY_REVEAL_CSV_BLOCKS + 1 - s.net.chain.tip());
+    let there: Vec<&TestNode> = s.ms.iter().filter(|m| !(x_gone && std::ptr::eq(*m, x_node))).collect();
+    let pass = |rounds: usize| {
+        let (s, there) = (&s, &there);
+        async move {
+            for _ in 0..rounds {
+                for m in there.iter() {
+                    m.node.auto_lottery_claim_or_yield().await;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                s.mine(1);
+                if s.net.chain.spender(lottery).is_some() {
+                    return true;
+                }
+            }
+            false
+        }
+    };
+    let claimed_past_the_deadline = pass(8).await;
+    // the relays are looked at: every member's turn has come
+    for m in &there {
+        m.node.fill_reveals(1_000_000, 0, 0).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let copies_on_the_relay = (super::test_net::held_by(&s.net.relay).iter())
+        .filter(|e| e.kind.as_u16() == 9106 && e.content.contains(&gone))
+        .filter(|e| e.tags.iter().any(|t| t.as_slice() == ["t", "r9106"]))
+        .count();
+    let claimed_at_the_end = claimed_past_the_deadline || pass(8).await;
+    let out = Handover {
+        own_draw: want_own_draw,
+        lacker_held_at_first,
+        claimed_past_the_deadline,
+        refused: false,
+        copies_on_the_relay,
+        claimed_at_the_end,
+        lacker_holds_at_the_end: held(lacker).await,
+        // the full-set leaf opens three preimages: its witness is longer than a subset's
+        full_leaf: s.net.chain.spender(lottery).is_some_and(|t| t.input[0].witness.len() >= 6),
+    };
+    super::lottery_recovery::REVEAL_HANDOVER.store(true, Relaxed);
+    println!("HANDOVER {handover} x gone {x_gone}: {out:?}");
+    Some(out)
+}
+
+/// One of these worlds at a time: the switch is the process's.
+static HANDOVER_SWITCH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+async fn a_handover_world(handover: bool, own_draw: bool, x_gone: bool) -> Handover {
+    for _ in 0..8 {
+        if let Some(w) = handover_world(handover, own_draw, x_gone).await {
+            return w;
+        }
+    }
+    panic!("no draw gave such a world in eight");
+}
+
+/// As until 2026-12-23: the lacker holds two of three and round 1 is not claimed, whether it asks
+/// for attestations (and is refused) or asks nobody.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reveal_the_drawn_winner_lacks_loses_round_one_when_nobody_passes_it_on() {
+    let _one = HANDOVER_SWITCH.lock().await;
+    for own in [true, false] {
+        let w = a_handover_world(false, own, false).await;
+        assert_eq!((w.lacker_held_at_first, w.claimed_at_the_end, w.lacker_holds_at_the_end, w.copies_on_the_relay), (2, false, 2, 0), "{w:?}");
+    }
+}
+
+/// The lacker's subset is refused by a member that holds the missing reveal: the reveal is handed
+/// over with the refusal, and the lottery is claimed over all three, before any relay was looked at.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_subset_brings_the_missing_reveal_and_the_lottery_is_claimed_over_all() {
+    let _one = HANDOVER_SWITCH.lock().await;
+    let w = a_handover_world(true, true, false).await;
+    assert_eq!((w.lacker_held_at_first, w.claimed_past_the_deadline, w.full_leaf), (2, true, true), "{w:?}");
+}
+
+/// The lacker asks nobody (its own draw is its fellow's): a relay that does not give the reveal is
+/// sent a copy by the fellow that holds it, the armer's node gone; the lacker reads it and claims.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_relay_that_lacks_a_reveal_is_sent_a_copy_by_a_fellow_that_holds_it() {
+    let _one = HANDOVER_SWITCH.lock().await;
+    let w = a_handover_world(true, false, true).await;
+    assert!(!w.claimed_past_the_deadline, "nobody asks anybody: {w:?}");
+    assert!(w.copies_on_the_relay >= 1, "{w:?}");
+    assert_eq!((w.claimed_at_the_end, w.lacker_holds_at_the_end, w.full_leaf), (true, 3, true), "{w:?}");
 }
 

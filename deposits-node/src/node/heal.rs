@@ -47,7 +47,7 @@ const SEND_MOST: usize = 100;
 /// With this many known missing and not yet there, no more are looked for.
 const OWED_MOST: usize = 500;
 /// Before an update is sent a second time, in seconds; it doubles, up to the second.
-const AGAIN: (u64, u64) = (600, 6 * 3600);
+pub(crate) const AGAIN: (u64, u64) = (600, 6 * 3600);
 /// How often the first window is asked for again.
 const FIRST_AGAIN: u64 = 3600;
 /// How often a member asks again whether a judge reads the ledger's dispute acts by name. A copy
@@ -808,6 +808,9 @@ impl Node {
             }
         }
         checks.known = Some(known);
+        // and the reveals we hold of lotteries: fork fill's sibling (lottery_recovery.rs)
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        self.fill_reveals(now, wait, step).await;
     }
 
     /// The chain of our ledger `id`, updates `from..=to`: from memory, else from its log.

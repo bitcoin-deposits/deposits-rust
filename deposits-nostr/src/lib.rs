@@ -4217,6 +4217,66 @@ impl NostrTransport {
         .await
     }
 
+    /// Pass on a reveal another member signed, as we hold it (DEP-04, "A dispute under way"): its
+    /// content again under our key, labelled re-sent (`t` = `r9106`), to the relays `to` names. A
+    /// copy proves itself: the armer's signature over (ledger, preimage) and the commitment the
+    /// preimage opens, whoever carried it. To how many relays it went now.
+    pub async fn publish_reveal_copy(
+        &self,
+        reveal: &CustodyLotteryReveal,
+        to: impl Fn(&str) -> bool,
+    ) -> Result<usize, Error> {
+        let mut content = reveal.clone();
+        content.event_id = String::new();
+        content.timestamp = 0;
+        let content = serde_json::to_string(&content)
+            .map_err(|e| Error::Serialization(format!("Failed to serialize reveal: {}", e)))?;
+        let ledger_id = reveal.ledger_id.as_str();
+        let event = EventBuilder::new(Kind::Custom(KIND_CUSTODY_LOTTERY_REVEAL), &content)
+            .tag(Tag::custom(TagKind::SingleLetter(TAG_LEDGER_ID), [ledger_tag(ledger_id)]))
+            .tag(Tag::custom(TagKind::SingleLetter(TAG_LEDGER_REQ), [ledger_id]))
+            .tag(Tag::custom(TagKind::custom("member"), [reveal.member_pubkey.as_str()]))
+            .tag(Tag::custom(TagKind::SingleLetter(TAG_OP_TYPE), [format!("r{KIND_CUSTODY_LOTTERY_REVEAL}")]))
+            .sign_with_keys(&self.keys)
+            .map_err(|e| Error::Nostr(format!("Failed to sign reveal copy: {}", e)))?;
+        self.send_lasting_to(event, (ledger_id.into(), 0), to).await
+    }
+
+    /// Whether the relay at `url` gives, under one of `authors`, a reveal of `preimage_hex` for
+    /// `ledger_id`; `None` when it did not answer.
+    pub async fn relay_gives_reveal(
+        &self,
+        url: &str,
+        ledger_id: &str,
+        authors: &[nostr_sdk::PublicKey],
+        preimage_hex: &str,
+    ) -> Option<bool> {
+        let relay = self.history_client.relay(url).await.ok()?;
+        let filter = Filter::new()
+            .kind(Kind::Custom(KIND_CUSTODY_LOTTERY_REVEAL))
+            .custom_tag(TAG_LEDGER_REQ, [ledger_id])
+            .authors(authors.iter().copied())
+            .limit(REVEALS_PER_ARMER);
+        let got = relay
+            .fetch_events(vec![filter], std::time::Duration::from_secs(5), nostr_sdk::FilterOptions::ExitOnEOSE)
+            .await
+            .ok()?;
+        let gives = got.iter().any(|e| {
+            serde_json::from_str::<CustodyLotteryReveal>(&e.content).is_ok_and(|r| r.preimage_hex.eq_ignore_ascii_case(preimage_hex))
+        });
+        Some(gives)
+    }
+
+    /// The urls of the relays stored events are read from.
+    pub async fn history_relay_urls(&self) -> Vec<String> {
+        self.history_client.relays().await.keys().map(|u| u.to_string()).collect()
+    }
+
+    /// Our messaging key, under which copies go out.
+    pub fn messaging_pubkey(&self) -> nostr_sdk::PublicKey {
+        self.keys.public_key()
+    }
+
     /// Publish a custody-lottery reveal already signed (over
     /// [`custody_lottery_reveal_digest`]) by `member_pubkey_hex` (compressed,
     /// hex): the daemon's path, whose operator key lives in the signer.
