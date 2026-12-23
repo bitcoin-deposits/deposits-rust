@@ -933,6 +933,8 @@ mod wallet_verify_tests;
 #[cfg(test)]
 mod rule_break_tests;
 #[cfg(test)]
+mod equivocation_accused_tests;
+#[cfg(test)]
 mod whole_read_tests;
 #[cfg(test)]
 mod lasting_events_tests;

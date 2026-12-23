@@ -623,9 +623,11 @@ impl FraudProof {
     }
 
     /// DEP-03 §Lottery: the x-only keys this proof convicts, from its own evidence: its accused,
-    /// plus the signers of the faulty update (non-conforming update or cosignature), the keys that
-    /// signed both updates (equivocation), or the spend's witness signers (unauthorised vault
-    /// spend). A cosigner signed an update only if its cosignature verifies: the operator's
+    /// plus the signers of the faulty update (non-conforming update or cosignature) or the spend's
+    /// witness signers (unauthorised vault spend). An equivocation convicts its accused alone
+    /// (decision 57): a re-stage asks every member to cosign a second draft at one sequence and the
+    /// operator signs neither until it chooses, so convicting the members that cosigned both let an
+    /// operator alone empty its own dispute's lottery. A cosigner signed an update only if its cosignature verifies: the operator's
     /// signature does not cover the pubkey beside it, so a copy of the proof could name an honest
     /// armer there. An omission or an expiry convicts only its accused. Such keys never win the
     /// dispute's lottery. Mirrors cl-deposits' `proof-accused-keys`.
@@ -660,16 +662,6 @@ impl FraudProof {
             } => {
                 if let Some(u) = update(fault_update_hex) {
                     out.extend(signers(&u));
-                }
-            }
-            FraudEvidence::Equivocation {
-                update_a_hex,
-                update_b_hex,
-                ..
-            } => {
-                if let (Some(a), Some(b)) = (update(update_a_hex), update(update_b_hex)) {
-                    let b = signers(&b);
-                    out.extend(signers(&a).into_iter().filter(|k| b.contains(k)));
                 }
             }
             FraudEvidence::UnauthorizedVaultSpend {
