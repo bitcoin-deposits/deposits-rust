@@ -148,9 +148,16 @@ pub fn rotation_answer<'a>(
 /// custodian's vault (review 2026-12-23, condition 92).
 fn in_form(history: &[SignedLedgerUpdate]) -> std::borrow::Cow<'_, [SignedLedgerUpdate]> {
     let forms = crate::acceptance::key_forms(history);
+    let whole = crate::acceptance::opener(history).is_some();
     let form = |k: &bitcoin::secp256k1::PublicKey| {
         let x = k.x_only_public_key().0;
-        forms.get(&x).copied().unwrap_or_else(|| x.public_key(bitcoin::secp256k1::Parity::Even))
+        forms.get(&x).copied().unwrap_or_else(|| {
+            if whole {
+                x.public_key(bitcoin::secp256k1::Parity::Even)
+            } else {
+                *k
+            }
+        })
     };
     let is = |u: &SignedLedgerUpdate| {
         form(&u.operator_id) == u.operator_id
@@ -162,7 +169,7 @@ fn in_form(history: &[SignedLedgerUpdate]) -> std::borrow::Cow<'_, [SignedLedger
         std::borrow::Cow::Owned(
             history
                 .iter()
-                .map(|u| crate::acceptance::restored_update(u.clone(), &forms))
+                .map(|u| crate::acceptance::restored_update(u.clone(), &forms, whole))
                 .collect(),
         )
     }

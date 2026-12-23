@@ -2990,7 +2990,8 @@ impl DepositsHandler {
             return update;
         }
         let forms = deposits_core::acceptance::key_forms_from(&[], &known);
-        deposits_core::acceptance::restored_update(update, &forms)
+        // one update is a part of its ledger: a key our seats do not name stays as written
+        deposits_core::acceptance::restored_update(update, &forms, false)
     }
 
     pub(crate) fn note_fault_kept(&self, ledger_id: &str, update: &SignedLedgerUpdate) {
