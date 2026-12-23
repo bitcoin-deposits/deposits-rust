@@ -24,6 +24,17 @@ use std::sync::{Arc, Mutex};
 
 pub const FILE: &str = "anti_equivocation.json";
 
+/// What a start says when the marks are kept inside the data dir.
+pub fn inside_the_data_dir(at: &std::path::Path) -> String {
+    format!(
+        "the signed marks are inside the data dir ({}): a backup of this data dir must never \
+         bring this file back older than it is, or an update signed since can be signed again. \
+         Keep them on other storage with --signed-marks <path> (with --seed-file they are kept \
+         beside the key, <seed file>.signed)",
+        at.display()
+    )
+}
+
 pub struct MarkedSigner {
     inner: Arc<dyn Signer>,
     path: PathBuf,

@@ -429,6 +429,13 @@ OPTIONS (most subcommands accept these):
                        the seed doesn't leak via `ps`.
                        (If neither flag is given, <data-dir>/seed.hex is
                        used when present — so a data-dir is self-sufficient.)
+    --signed-marks <path>
+                       Where a daemon that holds its own key records the highest
+                       sequence it signed on each ledger it operates. Default:
+                       <seed file>.signed with --seed-file, else
+                       <data-dir>/anti_equivocation.json. Keep it off the storage
+                       the data dir is backed up from: restored older, it lets an
+                       update signed since be signed again.
     --network <net>    Bitcoin network: mainnet, testnet, signet, regtest (default: signet)
     --esplora <url>    Esplora server URL (default: https://mempool.space/signet/api)
     --relay <url>      Nostr relay URL (can be specified multiple times)
@@ -493,6 +500,7 @@ pub fn parse_config(args: &[String]) -> Result<NodeConfig, String> {
     let mut signer_pubkey: Option<bitcoin::secp256k1::PublicKey> = None;
     let mut rotate_before_expiry_days: u32 = 3;
     let mut signed_marks: Option<PathBuf> = None;
+    let mut seed_file: Option<PathBuf> = None;
     let mut hub_pubkey: Option<String> = None;
     let mut hub_relays: Vec<String> = Vec::new();
     let mut data_dir = dirs::home_dir()
@@ -534,6 +542,7 @@ pub fn parse_config(args: &[String]) -> Result<NodeConfig, String> {
                     return Err("--seed-file requires a path".to_string());
                 }
                 let path = &args[i];
+                seed_file = Some(PathBuf::from(path));
                 let raw = std::fs::read_to_string(path)
                     .map_err(|e| format!("Failed to read --seed-file {}: {}", path, e))?;
                 let hex = raw.trim();
@@ -767,7 +776,15 @@ pub fn parse_config(args: &[String]) -> Result<NodeConfig, String> {
         fast_poll,
         skip_nostr_verify,
         signer,
-        signed_marks,
+        // beside the key, where the key has a place of its own (cl-deposits' `<keyfile>.signed`):
+        // a marks file inside the data dir comes back as old as a backup of it
+        signed_marks: signed_marks.or_else(|| {
+            seed_file.map(|f| {
+                let mut name = f.into_os_string();
+                name.push(".signed");
+                PathBuf::from(name)
+            })
+        }),
         rotate_before_expiry_days,
         hub,
     })

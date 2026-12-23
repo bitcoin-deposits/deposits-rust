@@ -417,6 +417,8 @@ enum Kept {
     Signer,
     /// A key held in the daemon, its signed marks file kept.
     Marks,
+    /// That file as an older backup of the data dir holds it: its marks at the backup's tip.
+    OlderMarks,
     /// That file cut off in the middle.
     Torn,
     /// That file there and empty.
@@ -464,6 +466,15 @@ async fn from_backup(
     match kept {
         Kept::Nothing => {}
         Kept::Signer | Kept::Marks => std::fs::write(&file, marks.expect("the first machine's record")).unwrap(),
+        Kept::OlderMarks => {
+            let at = &full[full.len() - short - 1];
+            let marks = serde_json::json!({
+                "operator": { id: at.sequence_number },
+                "cosigner": {},
+                "operator_digest": { id: hex::encode(at.operator_digest()) },
+            });
+            std::fs::write(&file, marks.to_string()).unwrap()
+        }
         Kept::Torn => {
             let m = marks.expect("the first machine's record");
             std::fs::write(&file, &m[..m.len() / 2]).unwrap()
@@ -739,4 +750,25 @@ async fn the_update_signed_at_the_mark_may_be_signed_again_and_no_other() {
         assert_eq!(now[3].content_hash, full[3].content_hash, "the same update");
         assert!(signed_twice(&id, &full, &now).is_empty());
     }
+}
+
+/// What marks kept inside the data dir cannot do: a backup of the data dir that brings the marks
+/// file back as old as itself. The mark is the backup's tip, by a signature; the ledger not yet
+/// begun and the relay without the last update say nothing else; sequence 3 is signed again, a
+/// valid Equivocation. The marks belong on other storage (`--signed-marks`, or beside the key
+/// with `--seed-file`); a start with them inside the data dir says so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn marks_as_old_as_the_backup_vouch_for_the_used_sequence() {
+    let (net, op, id, full) = alone(false).await;
+    super::test_net::lose(&net.relay, is_the_third);
+    let (_net2, mut op2) = from_backup(&net, op, &id, &full, 1, Kept::OlderMarks).await;
+    op2.start_unread().await;
+    let _ = op2.node.catch_up_owned_ledger(&id).await;
+    let said = remove(&net, &op2, &id, 4, 10).await;
+    let twice = signed_twice(&id, &full, &op2.ledger(&id).history);
+    eprintln!("MARKS AS OLD AS THE BACKUP: {said:?}; signed twice {twice:?}");
+    assert!(said.0, "{said:?}");
+    assert_eq!(twice, vec![(3, Ok(()))]);
+    let line = crate::signed_marks::inside_the_data_dir(&op2.node.data_dir.join("anti_equivocation.json"));
+    assert!(line.contains("must never bring this file back older") && line.contains("--signed-marks"));
 }

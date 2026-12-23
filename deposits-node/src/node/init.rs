@@ -25,12 +25,16 @@ impl Node {
                     .map_err(|e| {
                         Error::Wallet(format!("LocalSigner::from_xpriv_with_nostr: {}", e))
                     })?;
+                let at = config
+                    .signed_marks
+                    .clone()
+                    .unwrap_or_else(|| config.data_dir.join(crate::signed_marks::FILE));
+                if at.starts_with(&config.data_dir) {
+                    tracing::warn!("{}", crate::signed_marks::inside_the_data_dir(&at));
+                }
                 let marked = std::sync::Arc::new(crate::signed_marks::MarkedSigner::open(
                     std::sync::Arc::new(local),
-                    config
-                        .signed_marks
-                        .clone()
-                        .unwrap_or_else(|| config.data_dir.join(crate::signed_marks::FILE)),
+                    at,
                 ));
                 marks = Some(marked.clone());
                 marked
