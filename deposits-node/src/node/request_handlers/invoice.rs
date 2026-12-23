@@ -336,7 +336,7 @@ impl Node {
                     };
                     (hex::encode(operator_ledger_hash), hex::encode(sig))
                 };
-                let operator_pubkey_hex = self.node_id_hex.clone();
+                let operator_pubkey_hex = hex::encode(self.key_on(&request.ledger_id).serialize());
 
                 // Request co-signature from quorum member (if post-rotation)
                 let requires_cosign = self.is_quorum_active(&request.ledger_id);

@@ -80,7 +80,9 @@ pub(crate) fn candidates(
     let mut pick = |from: &[(PublicKey, String)]| -> Vec<(PublicKey, String)> {
         let mut out = Vec::new();
         for (pk, lid) in from {
-            if !deposits_core::acceptance::same_party(&pk, &us) && !deposed.contains(pk) && lid.len() == 64 && !seen.contains(pk) {
+            // by x: nobody is seated twice, under the other form of a key that is ours, deposed or taken
+            let among = |ks: &[PublicKey]| ks.iter().any(|k| deposits_core::acceptance::same_party(k, pk));
+            if !deposits_core::acceptance::same_party(pk, us) && !among(deposed) && lid.len() == 64 && !among(&seen) {
                 seen.push(*pk);
                 out.push((*pk, lid.clone()));
             }
@@ -1587,7 +1589,7 @@ impl Node {
             .commit_taproot_reserves(crate::wallet::TaprootReservesInfo {
                 outpoint: OutPoint::new(txid, 0),
                 amount: sats,
-                operator: self.node_id,
+                operator: self.key_on(ledger_id),
                 // The same script, its keys sorted, with the members in the order they are staged.
                 quorum_members: staged,
                 quorum_expiry: plan.vault.quorum_expiry,

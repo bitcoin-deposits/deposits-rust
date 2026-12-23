@@ -77,6 +77,11 @@ impl Seated {
 
     /// `flipped`: whether member 0 is seated under the other form of its key, or as any member is.
     async fn with(odd: bool, flipped: bool) -> Self {
+        Self::sized(odd, flipped, 3).await
+    }
+
+    /// The same with `n` members.
+    async fn sized(odd: bool, flipped: bool, members: usize) -> Self {
         static WORLDS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(7000);
         let n = WORLDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let net = TestNet::new(100).await;
@@ -90,7 +95,7 @@ impl Seated {
                 ms.push(m);
                 seeds.push(seed);
             }
-            if ms.len() == 3 {
+            if ms.len() == members {
                 break;
             }
         }
@@ -412,4 +417,111 @@ async fn a_02_member_seated_as_03_disputes_arms_and_knows_its_fork_again() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_03_member_seated_as_02_disputes_arms_and_knows_its_fork_again() {
     disputes(true).await;
+}
+
+/// The member seated under its other form through the whole dispute: it reveals, wins the draw (a
+/// world is made until it does), claims, and its `DisputeAcquire` names it as the ledger does, in
+/// its header and as `new_custodian`, which a judge takes only when the two are the same 33 bytes.
+/// It then knows the ledger for its own.
+async fn wins(odd: bool) {
+    for attempt in 0..16 {
+        // four members: the three others are the former quorum the winner asks for its new one
+        let s = Seated::sized(odd, true, 4).await;
+        let me = s.ms[0].pk();
+        s.net.chain.mine(EXPIRY + 145 - s.net.chain.tip());
+        s.mine(1);
+        for _ in 0..3 {
+            for m in &s.ms {
+                s.pass(m).await;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
+        s.mine(6);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(300);
+        while s.net.chain.spender(s.vault).is_none() && std::time::Instant::now() < until {
+            s.ms[1].node.initiate_confiscations().await;
+            s.ms[1].node.collect_confiscation_signatures().await;
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+        let tx = s.net.chain.spender(s.vault).expect("confiscated");
+        s.mine(3);
+        for m in &s.ms {
+            m.node.auto_reveal_on_confiscation().await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let ctx = s.ms[1].node.lottery_context(&s.id).await.unwrap();
+        assert_eq!(
+            ctx.participants.iter().filter(|(k, _)| x(k) == x(&me)).map(|(k, _)| *k).collect::<Vec<_>>(),
+            [s.seat],
+            "it is in the draw once, as the ledger names it"
+        );
+        let super::lottery_recovery::LotteryClaimPath::Full(pre) =
+            super::lottery_recovery::lottery_claim_path(&ctx.preimages, false)
+        else {
+            panic!("all three revealed, the one seated under its other form too");
+        };
+        let w = deposits_core::tapscript_reserves::LotteryOutput::calculate_winner(&pre).unwrap();
+        if x(&ctx.participants[w].0) != x(&me) {
+            eprintln!("attempt {attempt}: another member won the draw");
+            continue;
+        }
+        let lottery = OutPoint::new(tx.compute_txid(), 0);
+        for _ in 0..5 {
+            for m in &s.ms {
+                m.node.auto_lottery_claim_or_yield().await;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            s.mine(1);
+        }
+        assert!(s.net.chain.spender(lottery).is_some(), "the winner claimed the lottery");
+        let judge = s.net.node(77).await;
+        let ups = judge.node.fetch_all_ledger_updates_paginated(&s.id).await;
+        let acquires: Vec<(PublicKey, PublicKey)> = ups
+            .iter()
+            .filter_map(|u| match LedgerOperation::tlv_decode(&u.message) {
+                Ok(LedgerOperation::DisputeAcquire { new_custodian, .. }) => Some((u.operator_id, new_custodian)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(acquires, [(s.seat, s.seat)], "its acquire names it as the ledger does, twice");
+        let fork = s.fork(&s.ms[0]).expect("the winner holds its fork");
+        assert!(s.ms[0].node.is_me(&fork.state.operator_key), "which it knows it operates");
+        // its rotation as custodian: the former quorum consents to the operator the ledger names,
+        // the new vault confirms, and its QuorumBegin is cosigned by the quorum it begins
+        for _ in 0..14 {
+            s.ms[0].node.auto_post_win_cleanup().await;
+            let _ = s.ms[0].node.drive_acquired(&s.id).await;
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            s.mine(1);
+        }
+        assert!(s.ms[0].node.operates_ledger(&s.id), "it operates the ledger it won");
+        let held = s.ms[0].ledger(&s.id);
+        assert_eq!(held.state.operator_key, s.seat, "under the key the ledger names it by");
+        let tip = held.history.last().unwrap().clone();
+        assert!(
+            matches!(LedgerOperation::tlv_decode(&tip.message), Ok(LedgerOperation::QuorumBegin { .. })),
+            "its rotation ended in a QuorumBegin"
+        );
+        assert_eq!(tip.operator_id, s.seat);
+        let seats: Vec<PublicKey> = held.state.quorum_members.iter().map(|q| q.pubkey).collect();
+        assert_eq!(seats.len(), 3, "of the three former members");
+        assert!(!seats.iter().any(|k| x(k) == x(&me)), "and not of itself under either form");
+        assert_eq!(tip.verify_cosign_signatures(&seats, 2), Ok(()), "cosigned by the quorum it begins");
+        let settled = judge.node.fetch_settled_updates(&s.id).await;
+        let custody = deposits_core::custody::Custody::of(&settled).expect("the ledger's chain");
+        assert!(custody.changed(), "a judge that reads only the relay finds that custody moved");
+        assert_eq!(custody.operator(), s.seat, "to the member, under the key the ledger names it by");
+        return;
+    }
+    panic!("the member seated under its other form never won the draw");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_02_member_seated_as_03_wins_and_acquires_under_its_seat() {
+    wins(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_03_member_seated_as_02_wins_and_acquires_under_its_seat() {
+    wins(true).await;
 }

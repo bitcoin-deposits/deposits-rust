@@ -450,10 +450,17 @@ impl Node {
                             };
                             // Only the member's own signature ends the wait: anyone can
                             // send a success that carries another.
+                            // the consent names the operator as the request did: the key our
+                            // ledger names us by (`key_on`)
+                            let asked_on = {
+                                let pending = self.pending_consent_requests.lock().unwrap();
+                                pending.get(&response.request_id).map(|w| w.ledger_id.clone())
+                            };
+                            let as_operator = asked_on.map_or(self.node_id, |l| self.key_on(&l));
                             let wait = {
                                 let mut pending = self.pending_consent_requests.lock().unwrap();
                                 match pending.get(&response.request_id) {
-                                    Some(w) if w.consented(&self.node_id, &sig) => {
+                                    Some(w) if w.consented(&as_operator, &sig) => {
                                         pending.remove(&response.request_id)
                                     }
                                     _ => None,
@@ -938,7 +945,7 @@ impl Node {
         };
 
         let mut params = serde_json::json!({
-            "operator_pubkey": self.node_id_hex,
+            "operator_pubkey": hex::encode(self.key_on(our_ledger_id).serialize()),
             "operator_ledger_id": our_ledger_id,
             "ledger_history": history_b64,
             "ledger_sequence": tip_seq,

@@ -2568,7 +2568,9 @@ impl Node {
         use nostr_sdk::{Filter, Kind, TagKind};
         // Our durable Kind 9106 reveal (the request below is ephemeral and
         // a relay that drops ephemerals never returns it).
-        let our_member = hex::encode(self.node_id.serialize());
+        // under the key we armed with, the one the ledger names us by: a reveal is matched to its
+        // armer by all 33 bytes (cl-deposits)
+        let our_member = hex::encode(self.key_on(ledger_id).serialize());
         if let Ok(reveals) = self.nostr.fetch_custody_lottery_reveals(ledger_id).await {
             if reveals.iter().any(|r| {
                 r.member_pubkey == our_member
@@ -2700,7 +2702,7 @@ impl Node {
                     .publish_signed_custody_lottery_reveal(
                         ledger_id,
                         preimage,
-                        &hex::encode(self.node_id.serialize()),
+                        &hex::encode(self.key_on(ledger_id).serialize()),
                         &sig,
                     )
                     .await

@@ -1029,7 +1029,10 @@ impl Node {
         use deposits_core::tapscript_reserves::{TapscriptReservesBuilder, VoterSet};
         use deposits_core::TlvDecode;
 
-        let operator_key = self.node_id;
+        // the key the ledger names as its operator (after an acquisition: our seat's form), and
+        // the key our wallet's own scripts are of
+        let operator_key = self.key_on(ledger_id);
+        let wallet_key = self.node_id;
 
         // Build the *new* Taproot output (rotated keys). This is what the
         // refresh rotates *to*.
@@ -1145,7 +1148,7 @@ impl Node {
                     .wallet
                     .splice_prevout(stxid, svout, self.deposit_depth())
                     .map_err(Error::Protocol)?;
-                let ours = bitcoin::CompressedPublicKey(operator_key);
+                let ours = bitcoin::CompressedPublicKey(wallet_key);
                 // DEP-20 §8.3: a migration output sits at the vault's own script.
                 if prevout.script_pubkey != bitcoin::ScriptBuf::new_p2wpkh(&ours.wpubkey_hash())
                     && prevout.script_pubkey != prev_script_pubkey
@@ -1387,7 +1390,10 @@ impl Node {
             .get(ledger_id)
             .cloned()
             .ok_or_else(|| Error::Protocol("no pending rotation plan".to_string()))?;
-        let operator_key = self.node_id;
+        // the key the ledger names as its operator (after an acquisition: our seat's form), and
+        // the key our wallet's own scripts are of
+        let operator_key = self.key_on(ledger_id);
+        let wallet_key = self.node_id;
         let more_prevouts: Vec<bitcoin::TxOut> =
             plan.splice.iter().map(|(_, _, p)| p.clone()).collect();
         let splice_vault = plan.params.splice_vault;
@@ -1582,7 +1588,7 @@ impl Node {
                 der.push(EcdsaSighashType::All as u8);
                 let mut w = Witness::new();
                 w.push(&der);
-                w.push(operator_key.serialize());
+                w.push(wallet_key.serialize());
                 tx.input[1].witness = w;
             }
             signed.push(tx);
@@ -1760,7 +1766,7 @@ impl Node {
         let deposit_id = compute_deposit_id(descriptor);
 
         let mut offer = DepositOffer {
-            operator_id: self.node_id,
+            operator_id: self.key_on(ledger_id),
             ledger_id: ledger_id.to_string(),
             deposit_id,
             descriptor: descriptor.to_string(),
