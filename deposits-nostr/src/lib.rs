@@ -795,6 +795,8 @@ pub struct NostrTransport {
     /// Populated by publish_ledger_advertisement(), read by fetch_ledger_advertisement()
     /// to avoid unnecessary relay round-trips when processing deposit requests.
     ad_cache: RwLock<HashMap<String, LedgerAdvertisement>>,
+    /// Ledgers whose advert the operator retracted: the mirror to the durable relay leaves them out.
+    retracted_ads: RwLock<std::collections::HashSet<String>>,
 }
 
 /// An inbound message from a peer
@@ -2168,6 +2170,7 @@ impl NostrTransport {
             seen_events_prev: std::sync::Mutex::new(std::collections::HashSet::new()),
             interested_ledgers: RwLock::new(std::collections::HashSet::new()),
             ad_cache: RwLock::new(HashMap::new()),
+            retracted_ads: RwLock::new(Default::default()),
         })
     }
 
@@ -5262,6 +5265,18 @@ impl NostrTransport {
     /// Fetches Kind 39100 events authored by this node from the fast relay
     /// and sends them to the slow relay. This covers the case where the slow
     /// relay was restarted (losing its DB) after ads were originally published.
+    /// The operator retracted `ledger_id`'s advert (or advertised it again): see
+    /// [`Self::remirror_advertisements`].
+    pub fn set_advert_retracted(&self, ledger_id: &str, retracted: bool) {
+        let mut set = self.retracted_ads.write().unwrap();
+        if retracted {
+            set.insert(ledger_id.to_string());
+            self.ad_cache.write().unwrap().remove(ledger_id);
+        } else {
+            set.remove(ledger_id);
+        }
+    }
+
     pub async fn remirror_advertisements(&self) -> usize {
         let slow = match self.slow_client {
             Some(ref sc) => sc,
@@ -5297,6 +5312,15 @@ impl NostrTransport {
 
         let mut mirrored = 0usize;
         for event in events.into_iter() {
+            // An advert the operator retracted is not carried on: a relay that refused the
+            // deletion still gives it, and the mirror put it back on the durable relay.
+            let ledger = event.tags.iter().find_map(|t| match t.as_slice() {
+                [k, v, ..] if k == "d" => Some(v.clone()),
+                _ => None,
+            });
+            if ledger.is_some_and(|l| self.retracted_ads.read().unwrap().contains(&l)) {
+                continue;
+            }
             match tokio::time::timeout(std::time::Duration::from_secs(5), slow.send_event(event))
                 .await
             {

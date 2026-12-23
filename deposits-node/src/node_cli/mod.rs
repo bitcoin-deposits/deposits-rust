@@ -1132,7 +1132,12 @@ pub async fn auto_advertise_ledger(
     // Use the node's existing transport — avoids ephemeral connection race where
     // a new transport disconnects before the relay processes the write.
     match node.nostr.publish_ledger_advertisement(&ad).await {
-        Ok(_) => println!("  Advertised ledger for wallet discovery"),
+        Ok(_) => {
+            if let Err(e) = node.note_advertised(&ad) {
+                eprintln!("  Warning: the advertised terms were not kept (adverts.json): {}", e);
+            }
+            println!("  Advertised ledger for wallet discovery")
+        }
         Err(e) => eprintln!("  Warning: Failed to advertise ledger: {}", e),
     }
 }
@@ -1176,9 +1181,32 @@ pub async fn republish_ledger_advertisements(node: &Node) -> usize {
 
     let wallet_tip = node.wallet.get_block_height().unwrap_or(0);
     let mut published = 0;
+    // What the operator last said (node/advert_store.rs). Unreadable: nothing is republished, for
+    // read as empty a retracted advert would go out again, and held terms would give way to defaults.
+    let held = match node.held_adverts() {
+        Ok(h) => h,
+        Err(e) => {
+            tracing::warn!("adverts.json cannot be read ({e}): no advertisement is republished");
+            return 0;
+        }
+    };
 
     for ledger_id in ledger_ids {
-        let mut ad = match node.nostr.fetch_own_ledger_advertisement(&ledger_id).await {
+        let ours = held.get(&ledger_id);
+        if ours.is_some_and(|h| h.retracted) {
+            tracing::debug!(
+                "ledger {}: its advertisement was retracted by the operator; not republished",
+                &ledger_id[..16.min(ledger_id.len())]
+            );
+            continue;
+        }
+        // The terms we hold come first: what a relay gives may be older, and a relay that lost the
+        // advert gives nothing, which is not "never advertised".
+        let fetched = match ours.and_then(|h| h.ad.clone()) {
+            Some(ad) => Ok(Some(ad)),
+            None => node.nostr.fetch_own_ledger_advertisement(&ledger_id).await,
+        };
+        let mut ad = match fetched {
             Ok(Some(ad)) => ad,
             Ok(None) => {
                 // No prior ad — this ledger has never been advertised. The
@@ -1339,6 +1367,9 @@ pub async fn republish_ledger_advertisements(node: &Node) -> usize {
         match node.nostr.publish_ledger_advertisement(&ad).await {
             Ok(_) => {
                 published += 1;
+                if let Err(e) = node.note_republished(&ad) {
+                    tracing::warn!("the advertised terms of {} were not kept: {e}", &ledger_id[..16]);
+                }
                 tracing::debug!("Republished advertisement for {}", &ledger_id[..16]);
             }
             Err(e) => {
