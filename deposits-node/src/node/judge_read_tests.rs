@@ -1271,3 +1271,65 @@ fn bytes_per_kept_update() {
     let after = rss();
     eprintln!("KEPT-BYTES rust: {} updates, {} bytes each", kept.len(), (after - before) / kept.len());
 }
+
+/// What one reading read is all there in the next, which goes on from the places it got to: an
+/// arm by somebody that entered no dispute, off the chain, was not kept with the chain, and the
+/// next reading, reading only what was newer, judged without it (recorded regtest, 2026-12-23: 111
+/// confiscations no longer excused).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reading_has_all_the_last_one_read() {
+    let (s, _tx, _h) = confiscated(0).await;
+    let at = s.chain.updates.last().unwrap().sequence_number;
+    let stray = super::fork_point_read_tests::off_nothing(&s.chain, 50, at, &[super::fork_point_read_tests::arm()]);
+    let keys = Keys::generate();
+    let now = Timestamp::now().as_u64();
+    give(&s.net.relay, stray.iter().map(|u| super::fork_point_read_tests::published(u, &keys, now - 86_400)).collect());
+    let judge = s.net.node(77).await;
+    let hashes = |r: &[deposits_core::SignedLedgerUpdate]| r.iter().map(|u| u.chain_hash()).collect::<std::collections::HashSet<_>>();
+    let (first, whole) = judge.node.relay_for_judge(&s.id).await;
+    assert!(whole);
+    assert!(hashes(&first).contains(&stray[0].chain_hash()), "the stray arm is read");
+    let (second, _) = judge.node.relay_for_judge(&s.id).await;
+    let lost = hashes(&first).difference(&hashes(&second)).count();
+    assert_eq!(lost, 0, "{lost} of {} the last reading read are not in this one", first.len());
+}
+
+/// The rule places must keep: a reading that went on from where others stopped reads what a fresh
+/// one does, and judges as it does, wherever those stopped. Here they stop after every few pages
+/// (no time to spare, relays giving 20, 50 or 100 events a page), on a ledger with a stray arm off the
+/// chain and a stranger's entry, both older than the rest, and copies of its last updates newer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_resumed_reading_reads_and_judges_as_a_fresh_one() {
+    use super::fork_point_read_tests::{arm, enter, off_nothing, published};
+    let (s, tx, h) = confiscated(0).await;
+    let at = s.chain.updates.last().unwrap().sequence_number;
+    let keys = Keys::generate();
+    let old = Timestamp::now().as_u64() - 86_400;
+    let strays = [off_nothing(&s.chain, 50, at, &[arm()]), off_nothing(&s.chain, 51, 9_999, &[enter(9_999)])].concat();
+    give(&s.net.relay, strays.iter().map(|u| published(u, &keys, old)).collect());
+    published_again(&s, 300);
+    let hashes = |r: &[deposits_core::SignedLedgerUpdate]| {
+        r.iter().map(|u| u.chain_hash()).collect::<std::collections::BTreeSet<_>>()
+    };
+    let fresh = s.net.node(76).await;
+    let (read, whole) = fresh.node.relay_for_judge(&s.id).await;
+    assert!(whole);
+    let (want, said) = (hashes(&read), verdict(&s, &fresh, &tx, h).await);
+    assert!(said.is_some());
+    for (n, page) in [20usize, 50, 100].into_iter().enumerate() {
+        cap(&s.net.relay, page);
+        let judge = s.net.node(80 + n as u8).await;
+        let mut calls = 0;
+        let read = loop {
+            let (read, whole) = judge.node.relay_for_judge_within(&s.id, std::time::Duration::ZERO).await;
+            calls += 1;
+            if whole {
+                break read;
+            }
+            assert!(calls < 200, "page {page}: no verdict in {calls} readings");
+        };
+        assert_eq!(hashes(&read), want, "page {page}: read as a fresh reading does, after {calls} readings");
+        cap(&s.net.relay, 500);
+        assert_eq!(verdict(&s, &judge, &tx, h).await, said, "page {page}: and judged as it does");
+    }
+}

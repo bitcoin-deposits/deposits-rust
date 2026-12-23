@@ -9,7 +9,7 @@ use deposits_core::messages::LedgerOperation;
 use deposits_core::{SignedLedgerUpdate, TlvEncode};
 use nostr_sdk::{Event, EventBuilder, Keys, Kind, Tag};
 
-fn published(u: &SignedLedgerUpdate, keys: &Keys, at: u64) -> Event {
+pub(super) fn published(u: &SignedLedgerUpdate, keys: &Keys, at: u64) -> Event {
     use base64::{engine::general_purpose::STANDARD, Engine};
     let op = deposits_core::TlvDecode::tlv_decode(&u.message).unwrap();
     let t = LedgerOperation::discriminant(&op).to_string();
@@ -22,7 +22,7 @@ fn published(u: &SignedLedgerUpdate, keys: &Keys, at: u64) -> Event {
         .unwrap()
 }
 
-fn enter(last_valid_sequence: u64) -> LedgerOperation {
+pub(super) fn enter(last_valid_sequence: u64) -> LedgerOperation {
     LedgerOperation::DisputeEnter {
         last_valid_sequence,
         reason: "quorum_expired".into(),
@@ -33,7 +33,7 @@ fn enter(last_valid_sequence: u64) -> LedgerOperation {
     }
 }
 
-fn arm() -> LedgerOperation {
+pub(super) fn arm() -> LedgerOperation {
     LedgerOperation::DisputeArmed {
         armed_block: 200,
         commitment_hash: [1; 20],
@@ -76,7 +76,7 @@ async fn disputed(
 }
 
 /// `ops` signed by `by` after an update at `at` that nobody signed.
-fn off_nothing(chain: &Chain, by: u8, at: u64, ops: &[LedgerOperation]) -> Vec<SignedLedgerUpdate> {
+pub(super) fn off_nothing(chain: &Chain, by: u8, at: u64, ops: &[LedgerOperation]) -> Vec<SignedLedgerUpdate> {
     use bitcoin::secp256k1::{Keypair, Secp256k1, SecretKey};
     let mut key = [by; 32];
     key[24..].copy_from_slice(&at.to_be_bytes());

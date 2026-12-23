@@ -389,8 +389,10 @@ impl Node {
                         so_far.relay.push(u);
                     }
                 }
-                // after one window at the least, or a slow relay would have us start over for good
-                if !all_read || late() {
+                // after one window at the least, or a slow relay would have us start over for good; and
+                // not on one that found the end: a stranger's entry naming a far number had every reading
+                // with no time to spare ask that window again, and none came whole as a fresh one did
+                if !all_read || (late() && nothing_from != some[0]) {
                     break 'read false;
                 }
             }
@@ -535,16 +537,18 @@ impl Node {
         // (regtest 1445c7f2: neither disputant publishes under its own key, and the pages of the read by
         // number were all copies of one's; the other's QuorumAddMembers at 14..22 were never asked for,
         // and its arm at 23 reached no entry).
+        // by party, whatever the parity a key is written in (regtest 2fea4c6b's opener signs as 03)
+        let x = |k: &bitcoin::secp256k1::PublicKey| k.x_only_public_key().0;
         let lacking = |read: &Read, part: Vec<u64>| -> Vec<u64> {
-            let mut by: HashMap<u64, HashSet<bitcoin::secp256k1::PublicKey>> = HashMap::new();
-            for u in read.updates.iter().filter(|u| who.contains(&u.operator_id)) {
-                by.entry(u.sequence_number).or_default().insert(u.operator_id);
+            let mut by: HashMap<u64, HashSet<bitcoin::secp256k1::XOnlyPublicKey>> = HashMap::new();
+            for u in read.updates.iter().filter(|u| who.iter().any(|k| x(k) == x(&u.operator_id))) {
+                by.entry(u.sequence_number).or_default().insert(x(&u.operator_id));
             }
             (part.into_iter())
                 .filter(|s| {
                     let have = by.get(s);
                     match each.and_then(|e| e.get(s)) {
-                        Some(need) => !need.iter().all(|k| have.is_some_and(|h| h.contains(k))),
+                        Some(need) => !need.iter().all(|k| have.is_some_and(|h| h.contains(&x(k)))),
                         None => have.is_none_or(|h| h.is_empty()),
                     }
                 })
@@ -597,22 +601,11 @@ impl Node {
         gaps: Gaps,
         whole: bool,
     ) {
-        // what is off the chain is kept only of who disputes it; with no chain known yet (a reading
-        // that ran out of time before its LedgerOpen), all of it: where its walks got to is kept,
-        // and never without what they read
-        let updates = match Custody::of(relay) {
-            Some(custody) => {
-                let disputes: HashSet<_> = (relay.iter())
-                    .filter(|u| custody.dispute_enter(u).is_some())
-                    .map(|u| u.operator_id)
-                    .collect();
-                (relay.iter())
-                    .filter(|u| custody.on_chain(u) || disputes.contains(&u.operator_id))
-                    .cloned()
-                    .collect()
-            }
-            None => relay.to_vec(),
-        };
+        // All of it: where its walks got to is kept, and never without what they read. Kept only of
+        // the chain and of who disputes it, the next reading, going on from the places, never read the
+        // rest again, and judged without it (recorded regtest: 111 confiscations no longer excused,
+        // the confiscation's key rebuilt from less than the relays have, 2026-12-23).
+        let updates = relay.to_vec();
         let places = super::missed::PLACES.try_with(|p| p.borrow().at.clone());
         let mut kept = self.judge_chains.lock().unwrap();
         let places = places.unwrap_or_else(|_| kept.get(ledger_id).map(|c| c.places.clone()).unwrap_or_default());
