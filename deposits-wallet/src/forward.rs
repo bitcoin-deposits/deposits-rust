@@ -28,8 +28,11 @@ use std::time::{Duration, Instant};
 
 /// How long a route waits for its leg 1 (DEP-13 §Route Request Protocol).
 pub const ROUTE_VALID_SECS: u64 = 600;
-/// How long a finished route is kept, to be looked at and so that its hash is not used again.
-pub const ROUTE_KEPT_SECS: u64 = 7 * 86_400;
+/// How long a finished route is kept, to be looked at and so that its hash is not used again: a
+/// sender must hear it before it locks leg 1. Members refuse our leg 2 to a hash we have paid for
+/// 1008 blocks (DEP-09), and leg 2 may be claimed 1008 after the request; this is twice as long as
+/// those take. (In days: our chain's height is read only while a route is on its way.)
+pub const ROUTE_KEPT_SECS: u64 = 28 * 86_400;
 /// Routes waiting for a leg 1, at most: anyone may ask, and each is kept on disk.
 pub const MAX_REQUESTED: usize = 1000;
 /// Leg 2 is open at least this long when it is signed. A receiver reveals only against a lock

@@ -1509,6 +1509,7 @@ impl DepositsHandler {
             created_at,
             pre_quorum_begin: None,
             credits_dropped: Default::default(),
+            payments_dropped: Default::default(),
             verified_checkpoint: Default::default(),
         };
 

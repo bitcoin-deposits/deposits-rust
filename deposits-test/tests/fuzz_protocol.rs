@@ -706,6 +706,7 @@ fn ledger_shell(state: &LedgerState) -> Ledger {
         created_at: Default::default(),
         pre_quorum_begin: Default::default(),
         credits_dropped: Default::default(),
+        payments_dropped: Default::default(),
         verified_checkpoint: Default::default(),
     }
 }

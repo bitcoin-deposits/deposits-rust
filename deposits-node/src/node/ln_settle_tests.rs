@@ -307,13 +307,21 @@ impl World {
 
     /// The depositor asks the operator to pay a 4 000 000 msat invoice for `preimage`'s hash.
     async fn pay(&mut self, preimage: [u8; 32]) -> (bool, Option<String>, Option<String>) {
+        self.pay_for(preimage, 4_000_000).await
+    }
+
+    async fn pay_for(
+        &mut self,
+        preimage: [u8; 32],
+        msats: u64,
+    ) -> (bool, Option<String>, Option<String>) {
         let hash = sha256::Hash::hash(&preimage);
         let secp = Secp256k1::new();
-        let invoice = invoice_for(hash.to_byte_array(), 4_000_000);
+        let invoice = invoice_for(hash.to_byte_array(), msats);
         self.nonce += 1;
         let lock = LedgerOperation::InvoiceLock {
             deposit_id: self.deposit,
-            amount: 4_000_000,
+            amount: msats,
             payment_id: hash.to_byte_array(),
             sequence_number: 0,
             nonce: self.nonce,
@@ -337,7 +345,7 @@ impl World {
             "pay_invoice",
             serde_json::json!({
                 "descriptor": format!("pk({})", self.owner.public_key()), "invoice": invoice,
-                "payment_hash": hash.to_string(), "amount_msats": 4_000_000, "nonce": self.nonce,
+                "payment_hash": hash.to_string(), "amount_msats": msats, "nonce": self.nonce,
                 "expiry": 100_000, "witness": witness, "fee_msats": self.fee,
             }),
         );
@@ -670,6 +678,23 @@ async fn a_lock_is_released_only_on_a_definitive_failure() {
             .contains_key(&own_hash),
         "the invoice is kept"
     );
+    // 9a'. Nor does an invoice of the payer's own making, with the same hash and for less.
+    let cheap = [16u8; 32];
+    let cheap_hash = sha256::Hash::hash(&cheap).to_byte_array();
+    w.set(cheap, |p| p.own_invoice = Some(cheap));
+    let mut inv = invoice(payee_deposit);
+    inv.payment_hash_hex = hex::encode(cheap_hash);
+    w.op.node
+        .pending_invoices
+        .lock()
+        .unwrap()
+        .insert(cheap_hash, inv);
+    for msats in [1, 3_999_999, 4_000_001] {
+        let (ok, got, why) = w.pay_for(cheap, msats).await;
+        assert!(!ok && got.is_none(), "{got:?}");
+        assert!(why.unwrap().contains("own invoice for 4000000 msat"));
+    }
+    assert_eq!(w.payer(), (balance, 4_000_000, 1), "nothing more is locked");
     // 9b. Repaired (the invoice names the payee's deposit), the sweep settles both sides at once.
     w.op.node
         .pending_invoices
