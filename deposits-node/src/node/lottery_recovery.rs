@@ -840,15 +840,14 @@ impl Node {
         // deposits-rust publishes its reveal under its messaging key, which no record binds, so a
         // read by the armer's name finds only reveals published under the armer's own key.
         {
-            use bitcoin::hashes::{hash160, Hash as _};
-            let missing = (updates.iter())
+            let armed: Vec<[u8; 20]> = (updates.iter())
                 .filter_map(|u| match deposits_core::TlvDecode::tlv_decode(&u.message) {
                     Ok(deposits_core::messages::LedgerOperation::DisputeArmed { commitment_hash, .. }) => Some(commitment_hash),
                     _ => None,
                 })
-                .filter(|c| !revealed.iter().any(|r| hash160::Hash::hash(r).to_byte_array() == *c))
-                .count();
-            if missing > 0 && !finished {
+                .collect();
+            let missing = armers_unheard(&armed, &revealed, finished);
+            if missing > 0 {
                 tracing::warn!(
                     "Kind 9106 reveals of {} not all read, and {missing} armer(s) have none in hand: unheard",
                     &ledger_id[..16.min(ledger_id.len())]
@@ -2223,6 +2222,44 @@ mod tests {
                 Some((2_000, t.compute_txid())),
                 "the tip's block, searched once, was never searched again"
             );
+        }
+    }
+}
+
+/// How many of the armers' `commitments` no preimage in hand opens, when everyone's read of the
+/// reveals did not reach the end (`whole` false): those armers are unheard. 0: every one is in
+/// hand, or the read was whole and an armer without a reveal did not reveal.
+/// (vectors/reveals_read.json; cl-deposits: `unheard-armers`.)
+pub(crate) fn armers_unheard(commitments: &[[u8; 20]], preimages: &[Vec<u8>], whole: bool) -> usize {
+    use bitcoin::hashes::{hash160, Hash as _};
+    if whole {
+        return 0;
+    }
+    (commitments.iter()).filter(|c| !preimages.iter().any(|p| hash160::Hash::hash(p).to_byte_array() == **c)).count()
+}
+
+#[cfg(test)]
+mod reveals_read_vector {
+    /// The shared vector (cl-deposits: inspect/hidden-reveal-test.lisp).
+    #[test]
+    fn who_is_unheard_after_a_read_of_the_reveals() {
+        let v: serde_json::Value =
+            serde_json::from_str(include_str!("../../../deposits-core/tests/vectors/reveals_read.json")).unwrap();
+        let cases = v["cases"].as_array().unwrap();
+        assert_eq!(cases.len(), 8);
+        for c in cases {
+            let hexes = |k: &str| -> Vec<Vec<u8>> {
+                c[k].as_array().unwrap().iter().map(|h| hex::decode(h.as_str().unwrap()).unwrap()).collect()
+            };
+            let commitments: Vec<[u8; 20]> = hexes("commitments").into_iter().map(|c| c.try_into().unwrap()).collect();
+            let whole = match c["everyones_read"].as_str().unwrap() {
+                "whole" => true,
+                "cut" => false,
+                other => panic!("everyones_read {other}"),
+            };
+            let got = super::armers_unheard(&commitments, &hexes("preimages"), whole);
+            println!("REVEALS_READ {}: unheard {got}", c["name"].as_str().unwrap());
+            assert_eq!(got as u64, c["unheard"].as_u64().unwrap(), "{}", c["name"]);
         }
     }
 }
