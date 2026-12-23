@@ -2973,7 +2973,8 @@ impl DepositsHandler {
     /// `update` with each header key in the form our replica of its ledger and that ledger's
     /// dispute forks seat that party in (`acceptance::restored_update`); as it came when we hold
     /// no record of the ledger. `ledger_id` may be a fork's key: the forms are the ledger's.
-    /// `Node::restored_at_the_door` is this.
+    /// `Node::restored_at_the_door` is this. It locks the ledgers and reads each: never to be called
+    /// with one locked (a whole-lib run hung in thirteen tests when `note_fault_kept` did).
     pub(crate) fn restored(&self, ledger_id: &str, update: SignedLedgerUpdate) -> SignedLedgerUpdate {
         let base = ledger_id.split('_').next().unwrap_or(ledger_id);
         let known: Vec<_> = {
@@ -2994,9 +2995,8 @@ impl DepositsHandler {
 
     pub(crate) fn note_fault_kept(&self, ledger_id: &str, update: &SignedLedgerUpdate) {
         use deposits_core::TlvEncode;
-        // the update, not a parity copy of it: both have one hash and so one file, and whichever
-        // came last was what a restart judged
-        let update = &self.restored(ledger_id, update.clone());
+        // (called with the ledger locked: no restore here. A parity copy has the update's hash, so
+        // its file: whichever was kept, `Node::judge_fault` judges the update it copies.)
         let path = self.kept_fault_path(ledger_id, update.sequence_number, &update.content_hash);
         let written = path
             .parent()
@@ -3030,9 +3030,8 @@ impl DepositsHandler {
             let u = SignedLedgerUpdate::tlv_decode(&bytes).ok()?;
             // a fork's notes (`<id>_<n>_<who>`) are of the ledger `<id>`
             let ledger = ledger_id.split('_').next().unwrap_or(ledger_id);
-            // a copy kept by an older build is the update it copies
             (u.sequence_number == seq && hex::encode(u.content_hash) == h && u.ledger_id_hex() == ledger)
-                .then(|| self.restored(ledger_id, u))
+                .then_some(u)
         })
     }
 
@@ -3190,6 +3189,8 @@ impl DepositsHandler {
             for (seq, hash) in notes {
                 // our own copy first: it needs neither the history nor a relay
                 if let Some(kept) = self.kept_fault(&id, seq, hash) {
+                    // what was kept may be a parity copy of the update (no lock is held here)
+                    let kept = self.restored(&id, kept);
                     let before: Vec<_> = {
                         let history = if held.first().is_some_and(|u| u.sequence_number < seq) {
                             &held
@@ -6872,7 +6873,10 @@ impl Fault {
             ledger_id: ledger_id.to_string(),
             update: update.clone(),
             governing_qb: deposits_core::fraud::governing_quorum_begin_seq(before, update),
-            cosigned: !update.cosignatures.is_empty() && update.operator_id == operator,
+            // by x: a parity copy of the operator's update is the operator's (by 33 bytes a copy
+            // kept in the update's place read as not cosigned, and was never disputed)
+            cosigned: !update.cosignatures.is_empty()
+                && deposits_core::acceptance::same_party(&update.operator_id, &operator),
             note,
         }
     }

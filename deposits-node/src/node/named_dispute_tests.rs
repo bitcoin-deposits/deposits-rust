@@ -561,10 +561,20 @@ pub(super) async fn judged(s: &Spread, judge: &TestNode, tx: &Transaction, h: u3
     let chain = n.wallet.chain_backend();
     let net = bitcoin::Network::Regtest;
     use super::confiscation_rebuild::{rebuild_matching, rebuild_matching_manifest};
-    (
-        rebuild_matching_manifest(&*chain, &s.chain.id, net, tx, Some(h), &named).is_ok(),
-        rebuild_matching(&*chain, &s.chain.id, &ups, net, tx, Some(h), &grounds).is_ok(),
-    )
+    let by_name = rebuild_matching_manifest(&*chain, &s.chain.id, net, tx, Some(h), &named);
+    let by_scope = rebuild_matching(&*chain, &s.chain.id, &ups, net, tx, Some(h), &grounds);
+    if by_name.is_err() || by_scope.is_err() {
+        // why, where a test fails on it
+        eprintln!(
+            "not excused: {} updates read, {} manifests, {} named; by name {:?}; by scope {:?}",
+            ups.len(),
+            manifests.len(),
+            named.len(),
+            by_name.as_ref().err(),
+            by_scope.as_ref().err()
+        );
+    }
+    (by_name.is_ok(), by_scope.is_ok())
 }
 
 /// An event `by` publishes: a manifest of `arms` as a Challenge Answer.
