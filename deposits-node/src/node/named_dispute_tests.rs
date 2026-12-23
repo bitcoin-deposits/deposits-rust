@@ -3000,6 +3000,74 @@ async fn a_theft_deep_in_a_long_catch_up_is_found_in_one_pass() {
     );
 }
 
+/// A dispute under way: the relay loses a member's `DisputeEnter` and arms after confirming them. They
+/// are on the member's fork, which the fill never looked at: nobody sent them again, and the member
+/// stood to be convicted of sitting the dispute out (cl-deposits, run 2026-12-23). Its signer sends
+/// them again under its own name, and a judge's read by name gives the entry again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_forks_dispute_acts_a_relay_lost_are_sent_again_by_their_signer() {
+    use super::test_net::{held_by, lose};
+    let s = Spread::new().await;
+    s.dispute(0, s.tip).await;
+    let url = s.net.relay.clone();
+    let signer = s.ms[0].kp.x_only_public_key().0.serialize();
+    let label = |e: &nostr_sdk::Event| -> String {
+        let t = e.tags.iter().find(|t| t.as_slice().first().map(String::as_str) == Some("t"));
+        t.and_then(|t| t.as_slice().get(1).cloned()).unwrap_or_default()
+    };
+    let acts = |by: &[u8; 32], labels: &[&str]| -> Vec<nostr_sdk::Event> {
+        let all = held_by(&url).into_iter();
+        all.filter(|e| e.kind.as_u16() == 9100 && e.pubkey.to_bytes() == *by && labels.contains(&label(e).as_str())).collect()
+    };
+    let wait = |what: &'static str, done: &dyn Fn() -> bool| {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while !done() {
+            assert!(std::time::Instant::now() < until, "{what}");
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    };
+    wait("the relay never had the entry", &|| !acts(&signer, &["54"]).is_empty());
+    let fork_of = |m: &TestNode| -> Option<Vec<SignedLedgerUpdate>> {
+        let ledgers = m.node.handler.ledgers.lock().unwrap();
+        let fork = ledgers.iter().find(|(k, l)| {
+            k.len() > 64 && k.starts_with(&s.id) && {
+                let h = &l.read().unwrap().history;
+                h.last().is_some_and(|u| u.operator_id == s.ms[0].kp.public_key())
+            }
+        });
+        fork.map(|(_, l)| l.read().unwrap().history.clone())
+    };
+    let entry = (fork_of(&s.ms[0]).unwrap().into_iter()).find(|u| u.message.get(2) == Some(&54)).unwrap();
+    let parties: Vec<[u8; 32]> = (s.ms.iter()).map(|m| m.kp.x_only_public_key().0.serialize()).collect();
+    let read = || {
+        let nostr = &s.ms[2].node.nostr;
+        tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(nostr.update_read_by_name(&url, &entry, &parties))
+        })
+    };
+    // the relay loses every dispute act of the fork
+    let before = acts(&signer, &["54", "57"]).len();
+    lose(&url, |e| e.kind.as_u16() == 9100 && e.pubkey.to_bytes() == signer);
+    assert_eq!(acts(&signer, &["54", "57"]).len(), 0);
+    assert_eq!(read().ok(), Some(false), "lost: no read by name gives the entry");
+    // its signer's pass
+    s.ms[0].node.fill_relay_gaps().await;
+    wait("its signer never sent its entry again", &|| !acts(&signer, &["54"]).is_empty());
+    println!("FORK the signer sent again {} of {before} acts", acts(&signer, &["54", "57"]).len());
+    assert_eq!(read().ok(), Some(true), "a judge's read by name gives the entry again");
+    // Lost again, the signer gone. deposits-rust keeps no replica of another member's fork (it reads
+    // forks off the relays when it judges), so no other node has the entry to send: only its signer
+    // can. cl-deposits' members hold the fork and send their copy (gate live-fork-fill).
+    lose(&url, |e| e.kind.as_u16() == 9100 && e.pubkey.to_bytes() == signer);
+    assert!(fork_of(&s.ms[1]).is_none() && fork_of(&s.ms[2]).is_none(), "a member holds the fork now: let it fill");
+    s.ms[1].node.handler.relay_checks.lock().await.member_wait = Some((1, 1));
+    for _ in 0..3 {
+        s.ms[1].node.fill_relay_gaps().await;
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    }
+    assert_eq!(read().ok(), Some(false), "with its signer gone nobody has it to send (open, deposits-rust)");
+}
+
 /// A chain backend that gives its blocks, empty, and has no answer on an output: a theft goes
 /// unreported, and until 2026-12-23 behind a line in the log alone. The vault is unheard: a verdict
 /// not reached, in the node's status, for as long as it lasts. And when the backend answers again,

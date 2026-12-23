@@ -559,6 +559,11 @@ fn stores() -> &'static Mutex<HashMap<String, Store>> {
     M.get_or_init(Default::default)
 }
 
+/// What the relay at `url` holds now.
+pub(crate) fn held_by(url: &str) -> Vec<nostr_sdk::Event> {
+    stores().lock().unwrap().get(url).map(|s| s.lock().unwrap().clone()).unwrap_or_default()
+}
+
 /// Have the relay at `url` lose every stored event `gone` says so of.
 pub(crate) fn lose(url: &str, gone: impl Fn(&nostr_sdk::Event) -> bool) {
     let store = stores().lock().unwrap().get(url).unwrap().clone();

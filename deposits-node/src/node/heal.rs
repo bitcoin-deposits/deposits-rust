@@ -275,6 +275,69 @@ pub(crate) async fn check<R: Relay>(
 }
 
 /// Our place among the members `state` seats, lowest key first; `None`: we are not one of them.
+/// A dispute fork's acts (its `DisputeEnter`, its `DisputeArmed`s), asked for by name as a judge of
+/// who acted asks, and sent where that read does not give them.
+///
+/// A fork is no chain a relay can be walked along, and [`check`] never looked at one: a relay that
+/// lost a member's `DisputeEnter` after confirming it had it from nobody again, not from its signer
+/// (whose outbox was done) nor from the members that held the fork, and the member was reported and
+/// convicted for sitting the dispute out (cl-deposits kept/watch/live-fork-fill.lisp, 2026-12-23: 84
+/// passes by four nodes, nothing sent, "convicted"). Every [`ACTS_AGAIN`] each act is asked for;
+/// one not given is owed, sent after `wait` (none for the fork's own signer, a member's turn for
+/// the others, whose copy goes labelled re-sent), and asked for again, less and less often, until a
+/// read gives it. `known` is this fork's and this relay's: `owed` and `acts`.
+pub(crate) async fn check_acts<R: Relay>(
+    relay: &R,
+    acts: &[SignedLedgerUpdate],
+    now: u64,
+    wait: u64,
+    known: &mut Checked,
+) -> Pass {
+    let mut pass = Pass::default();
+    known.owed.retain(|seq, _| acts.iter().any(|u| u.sequence_number == *seq));
+    if now >= known.acts + ACTS_AGAIN {
+        for u in acts {
+            if known.owed.contains_key(&u.sequence_number) {
+                continue;
+            }
+            match relay.read_by_name(u).await {
+                None => {
+                    pass.cut = true;
+                    return pass;
+                }
+                Some(true) => {}
+                Some(false) => {
+                    known.owed.insert(u.sequence_number, (0, now + wait));
+                }
+            }
+        }
+        known.acts = now;
+    }
+    let due: Vec<u64> = (known.owed.iter()).filter(|(_, (_, at))| *at <= now).map(|(s, _)| *s).collect();
+    for seq in due {
+        let Some(u) = acts.iter().find(|u| u.sequence_number == seq) else { continue };
+        match relay.read_by_name(u).await {
+            None => {
+                pass.cut = true;
+                return pass;
+            }
+            Some(true) => {
+                known.owed.remove(&seq);
+            }
+            Some(false) => {
+                let times = known.owed.get(&seq).map_or(0, |e| e.0);
+                match relay.publish(u).await {
+                    Ok(()) => pass.sent.push(seq),
+                    Err(why) => pass.refused = Some((pass.refused.map_or(0, |r| r.0) + 1, why)),
+                }
+                let again = (AGAIN.0 << times.min(16)).min(AGAIN.1);
+                known.owed.insert(seq, (times + 1, now + again));
+            }
+        }
+    }
+    pass
+}
+
 pub(crate) fn member_rank(state: &deposits_core::types::LedgerState, us: &bitcoin::secp256k1::PublicKey) -> Option<usize> {
     let key = |k: &bitcoin::secp256k1::PublicKey| k.x_only_public_key().0.serialize();
     let seated = state.quorum_members.iter().chain(&state.next_quorum_members);
@@ -400,6 +463,8 @@ struct OfOurs<'a> {
     url: String,
     /// We are a member filling in, not the ledger's operator.
     member: bool,
+    /// Ask by name even where we are the signer (a fork of our own: [`check_acts`]).
+    asks: bool,
     /// The ledger's seated keys and operator (x-only): whose copies a judge reads by name.
     parties: Vec<[u8; 32]>,
     /// The chain's newest dispute acts (a member's pass).
@@ -429,7 +494,7 @@ impl Relay for OfOurs<'_> {
     }
 
     async fn read_by_name(&self, update: &SignedLedgerUpdate) -> Option<bool> {
-        if !self.member {
+        if !self.member && !self.asks {
             return Some(true);
         }
         self.nostr.update_read_by_name(&self.url, update, &self.parties).await.ok()
@@ -485,7 +550,7 @@ impl Node {
                 } else {
                     Vec::new()
                 };
-                let relay = OfOurs { nostr: &self.nostr, url: url.clone(), member: wait > 0, parties, acts };
+                let relay = OfOurs { nostr: &self.nostr, url: url.clone(), member: wait > 0, asks: false, parties, acts };
                 let mut chain = |from, to| self.chain_range(&mut checks.logs, &id, from, to);
                 let pass = check(&relay, &id, &mut chain, through, now, wait, &mut state).await;
                 let short = &id[..16];
@@ -514,6 +579,56 @@ impl Node {
                 }
             }
             checks.logs.remove(&id);
+        }
+        // The dispute forks we hold: our own, and those of ledgers we are seated in or operate.
+        let forks: Vec<(String, u64, Vec<[u8; 32]>, Vec<SignedLedgerUpdate>)> = {
+            let ledgers = self.handler.ledgers.lock().unwrap();
+            let forks = ledgers.iter().filter_map(|(key, fork)| {
+                let last_valid = crate::node::fork_publish::fork_key_last_valid_seq(key)?;
+                let base = ledgers.get(key.get(..64)?)?.read().unwrap();
+                let tail = crate::node::fork_publish::fork_tail(&fork.read().unwrap().history, last_valid);
+                let by = tail.first()?.operator_id;
+                let acts: Vec<SignedLedgerUpdate> = (tail.into_iter())
+                    .filter(|u| u.operator_id == by && u.message.get(2).is_some_and(|op| crate::nostr::DISPUTE_ACTS.contains(op)))
+                    .filter(|u| u.verify_authentic().is_ok())
+                    .collect();
+                let seated = seated_parties(&base.state);
+                let wait = if by == self.node_id {
+                    0
+                } else if base.operator_key() == self.node_id {
+                    wait + step * seated.len() as u64
+                } else {
+                    wait + step * member_rank(&base.state, &self.node_id)? as u64
+                };
+                (!acts.is_empty()).then(|| (key.clone(), wait, seated, acts))
+            });
+            forks.collect()
+        };
+        for (key, wait, parties, acts) in forks {
+            for url in self.nostr.update_relays().await {
+                let now = deposits_core::time_utils::now_unix_timestamp();
+                let mut state = known.entry(key.clone()).or_default().get(&url).cloned().unwrap_or_default();
+                let before = state.clone();
+                let relay = OfOurs { nostr: &self.nostr, url: url.clone(), member: wait > 0, asks: true, parties: parties.clone(), acts: Vec::new() };
+                let pass = check_acts(&relay, &acts, now, wait, &mut state).await;
+                let short = &key[..16];
+                if !pass.sent.is_empty() {
+                    let who = if wait == 0 { "our own" } else { "as a member: its signer did not" };
+                    tracing::warn!("{url} gave no read by name the dispute acts {:?} of a fork of {short}...: sent again ({who})", pass.sent);
+                }
+                if let Some((n, why)) = &pass.refused {
+                    tracing::warn!("{url} lacks dispute acts of a fork of {short}..., and did not take {n}: {why}");
+                }
+                if state != before {
+                    known.entry(key.clone()).or_default().insert(url, state);
+                    let kept = serde_json::to_vec(&known).map_err(std::io::Error::from);
+                    let part = file.with_extension("json.part");
+                    let kept = kept.and_then(|k| std::fs::write(&part, k));
+                    if let Err(e) = kept.and_then(|_| std::fs::rename(&part, &file)) {
+                        tracing::warn!("what the relays hold was not noted down: {e}");
+                    }
+                }
+            }
         }
         checks.known = Some(known);
     }
@@ -624,6 +739,8 @@ mod gap_tests {
         acts: RefCell<Vec<SignedLedgerUpdate>>,
         /// Sequences whose copies there no judge's read by name gives, unless we sent ours.
         heaped: RefCell<HashSet<u64>>,
+        /// Its reads by name do not finish.
+        by_name_cut: Cell<bool>,
     }
 
     impl Fake {
@@ -667,6 +784,9 @@ mod gap_tests {
             Ok(())
         }
         async fn read_by_name(&self, u: &SignedLedgerUpdate) -> Option<bool> {
+            if self.by_name_cut.get() {
+                return None;
+            }
             let ours = self.events.borrow().iter().any(|e| e.0 == u.sequence_number && e.2);
             Some(ours || !self.heaped.borrow().contains(&u.sequence_number))
         }
@@ -711,6 +831,74 @@ mod gap_tests {
         pass(&f, &us, DAY, &mut known).await;
         f.heaped.borrow_mut().insert(650);
         assert_eq!(pass(&f, &us, DAY + 2 * ACTS_AGAIN, &mut known).await, Pass::default());
+    }
+
+    /// A relay loses a member's `DisputeEnter` of a dispute under way after confirming it. The entry
+    /// is on its signer's fork, which no pass looked at: nobody sent it again, and the member was
+    /// convicted of sitting the dispute out (cl-deposits, run 2026-12-23). Its signer asks for it
+    /// by name every [`ACTS_AGAIN`] and sends it at once; a member that holds the fork sends its
+    /// copy after its turn; a relay that does not keep it is asked less and less often.
+    #[tokio::test]
+    async fn a_forks_dispute_act_a_relay_lost_is_sent_again() {
+        let us = chain(9, 0);
+        let acts = vec![us[7].clone(), us[8].clone()];
+        // its signer: found there, nothing goes out
+        let (f, mut known) = (Fake::with(&us), Checked::default());
+        assert_eq!(check_acts(&f, &acts, DAY, 0, &mut known).await, Pass::default());
+        assert!(known.owed.is_empty());
+        // the relay loses the entry (a read by name no longer gives it)
+        f.heaped.borrow_mut().insert(7);
+        let mut sent_at = None;
+        for now in (DAY + 300..DAY + 3 * 3600).step_by(300) {
+            if check_acts(&f, &acts, now, 0, &mut known).await.sent == [7] {
+                sent_at = Some(now - DAY);
+                break;
+            }
+        }
+        let sent_at = sent_at.expect("the entry the relay lost is never sent again");
+        assert!(sent_at <= ACTS_AGAIN + 300, "{sent_at}");
+        for now in (DAY + 3 * 3600..DAY + 9 * 3600).step_by(300) {
+            assert_eq!(check_acts(&f, &acts, now, 0, &mut known).await.sent, [] as [u64; 0]);
+        }
+        assert!(known.owed.is_empty(), "read again, it is owed no longer");
+        // a member that holds the fork: after its turn, not before
+        const WAIT: u64 = MEMBER_WAIT + MEMBER_STEP;
+        let (f, mut known) = (Fake::with(&us), Checked::default());
+        f.heaped.borrow_mut().insert(7);
+        let mut sent_at = None;
+        for now in (DAY..DAY + 3 * 3600).step_by(300) {
+            if check_acts(&f, &acts, now, WAIT, &mut known).await.sent == [7] {
+                sent_at = Some(now - DAY);
+                break;
+            }
+        }
+        let sent_at = sent_at.expect("no member sends the entry");
+        assert!((WAIT..=WAIT + 300).contains(&sent_at), "{sent_at}");
+        // its signer sent it meanwhile: the member sends nothing
+        let (f, mut known) = (Fake::with(&us), Checked::default());
+        f.heaped.borrow_mut().insert(7);
+        assert_eq!(check_acts(&f, &acts, DAY, WAIT, &mut known).await, Pass::default());
+        f.heaped.borrow_mut().clear();
+        for now in (DAY + 300..DAY + 3 * 3600).step_by(300) {
+            assert_eq!(check_acts(&f, &acts, now, WAIT, &mut known).await, Pass::default());
+        }
+        // a relay that says it took it and did not: asked less and less often, never given up
+        let (f, mut known) = (Fake::with(&us), Checked::default());
+        f.heaped.borrow_mut().insert(7);
+        f.loses.set(true);
+        let mut sends = Vec::new();
+        for now in (DAY..DAY + 24 * 3600).step_by(300) {
+            if !check_acts(&f, &acts, now, 0, &mut known).await.sent.is_empty() {
+                sends.push(now - DAY);
+            }
+        }
+        assert!(sends.len() >= 5 && sends.len() <= 12, "{sends:?}");
+        assert_eq!(&sends[..3], &[0, 600, 1800], "{sends:?}");
+        // a cut read is no answer: nothing is owed, nothing sent
+        let (f, mut known) = (Fake::with(&us), Checked::default());
+        f.by_name_cut.set(true);
+        let pass = check_acts(&f, &acts, DAY, 0, &mut known).await;
+        assert!(pass.cut && pass.sent.is_empty() && known.owed.is_empty() && known.acts == 0);
     }
 
     async fn pass(f: &Fake, us: &[SignedLedgerUpdate], now: u64, known: &mut Checked) -> Pass {
