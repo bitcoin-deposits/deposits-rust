@@ -462,13 +462,12 @@ impl Node {
         // (regtest 1445c7f2: neither disputant publishes under its own key, and the pages of the read by
         // number were all copies of one's; the other's QuorumAddMembers at 14..22 were never asked for,
         // and its arm at 23 reached no entry).
-        let mut parts = vec![some.to_vec()];
-        while let Some(part) = parts.pop() {
+        let lacking = |read: &Read, part: Vec<u64>| -> Vec<u64> {
             let mut by: HashMap<u64, HashSet<bitcoin::secp256k1::PublicKey>> = HashMap::new();
             for u in read.updates.iter().filter(|u| who.contains(&u.operator_id)) {
                 by.entry(u.sequence_number).or_default().insert(u.operator_id);
             }
-            let rest: Vec<u64> = (part.into_iter())
+            (part.into_iter())
                 .filter(|s| {
                     let have = by.get(s);
                     match each.and_then(|e| e.get(s)) {
@@ -476,7 +475,11 @@ impl Node {
                         None => have.is_none_or(|h| h.is_empty()),
                     }
                 })
-                .collect();
+                .collect()
+        };
+        let mut parts = vec![some.to_vec()];
+        while let Some(part) = parts.pop() {
+            let rest = lacking(&read, part);
             if rest.is_empty() {
                 continue;
             }
@@ -486,6 +489,12 @@ impl Node {
                 Walk::More | Walk::Crowded if rest.len() > 1 => {
                     let (a, b) = rest.split_at(rest.len() / 2);
                     parts.extend([b.to_vec(), a.to_vec()]);
+                }
+                // One sequence, not read to the end, and still lacking: not all the relays have there.
+                // Said so, no gap is marked read and the next question asks again (a stranger's copies
+                // there cost each reading its pages, and never stand for what they hide).
+                Walk::More | Walk::Crowded if !lacking(&read, rest.clone()).is_empty() => {
+                    return (read.updates, false)
                 }
                 _ => {}
             }

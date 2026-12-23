@@ -960,3 +960,147 @@ async fn vector_judge_read_publishers() {
         .collect();
     assert_eq!(seqs, want, "the author's updates, all of them");
 }
+
+/// What a stranger's copies of one signer's updates do to a judge's read of judge_read_publishers.json:
+/// `n` copies of 02c1e295's updates at 13..23, under a key of its own, all newer than the rest (or all
+/// in one second), on a relay giving a filter its newest `page`. Whether the read comes whole, in how
+/// many calls and requests. A measurement (2026-12-23), not a gate: 5,000 to 20,000 copies, pages of
+/// 100 or 500: whole in one call, 101 to 145 requests; 100,000 at 500, or 5,000 at 10: no verdict in
+/// five calls (each reads from the newest again, and its 30 s run out).
+async fn flooded_read(n: usize, one_second: bool, page: usize) -> (bool, usize, usize, Vec<u64>) {
+    use nostr_sdk::JsonUtil;
+    let v: serde_json::Value =
+        serde_json::from_str(include_str!("../../tests/vectors/judge_read_publishers.json")).unwrap();
+    let events: Vec<nostr_sdk::Event> = (v["events"].as_array().unwrap().iter())
+        .map(|e| nostr_sdk::Event::from_json(e.to_string()).unwrap())
+        .collect();
+    let author = bitcoin::secp256k1::PublicKey::from_slice(
+        &hex::decode(v["expect"]["author"].as_str().unwrap()).unwrap(),
+    )
+    .unwrap();
+    let decode = |e: &nostr_sdk::Event| {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        let b = STANDARD.decode(&e.content).ok()?;
+        <deposits_core::SignedLedgerUpdate as deposits_core::TlvDecode>::tlv_decode(&b).ok()
+    };
+    let id = events.iter().filter(|e| e.kind.as_u16() == 9100).find_map(|e| decode(e)).map(|u| hex::encode(u.ledger_id)).unwrap();
+    let other: Vec<&nostr_sdk::Event> = (events.iter())
+        .filter(|e| e.kind.as_u16() == 9100)
+        .filter(|e| decode(e).is_some_and(|u| u.operator_id.serialize()[1..4] == [0xc1, 0xe2, 0x95]))
+        .collect();
+    assert!(!other.is_empty());
+    let stranger = Keys::generate();
+    let top = events.iter().map(|e| e.created_at.as_u64()).max().unwrap();
+    let mut all = events.clone();
+    for i in 0..n {
+        let e = other[i % other.len()];
+        let at = if one_second { top + 60 } else { top + 60 + i as u64 };
+        all.push(
+            EventBuilder::new(e.kind, e.content.clone())
+                .tags(e.tags.iter().cloned())
+                .tag(Tag::parse(["r", &i.to_string()]).unwrap())
+                .custom_created_at(Timestamp::from(at))
+                .sign_with_keys(&stranger)
+                .unwrap(),
+        );
+    }
+    let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let a = asked.clone();
+    let (relay, _) = super::test_net::spawn_relay_that(all, move |_, _| {
+        a.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        true
+    })
+    .await;
+    cap(&relay, page);
+    let net = super::test_net::TestNet::new(100).await.on(relay);
+    let judge = net.node(77).await;
+    let mut calls = 0;
+    let (us, whole) = loop {
+        let (us, whole) = judge.node.relay_for_judge(&id).await;
+        calls += 1;
+        if whole || calls == 5 {
+            break (us, whole);
+        }
+    };
+    let mut seqs: Vec<u64> = us.iter().filter(|u| u.operator_id == author).map(|u| u.sequence_number).collect();
+    seqs.sort();
+    seqs.dedup();
+    (whole, calls, asked.load(std::sync::atomic::Ordering::Relaxed), seqs)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore]
+async fn flood_of_one_signers_copies() {
+    for (n, one, page) in [(5_000, false, 100), (5_000, false, 500), (5_000, true, 100), (5_000, true, 500), (20_000, false, 500), (20_000, true, 500), (100_000, false, 500), (5_000, false, 10)] {
+        let t = std::time::Instant::now();
+        let r = flooded_read(n, one, page).await;
+        eprintln!("FLOOD n {n} one_second {one} page {page}: whole {} calls {} requests {} author {:?} in {:?}", r.0, r.1, r.2, r.3, t.elapsed());
+    }
+}
+
+/// A stranger's copies of 02c1e295's update at 18, more than a page, in the very second 02a417's
+/// update there was published and before it in a relay's order, hide it from a read by number (judge_read_publishers.json). That is no
+/// read of all the relays have at 18: no verdict, the gap is not marked read, and once the copies are
+/// gone the next question reads it whole. A gap marked read there kept every question within the
+/// next ten minutes from asking again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn copies_that_hide_an_update_mark_no_gap_read() {
+    use nostr_sdk::JsonUtil;
+    let v: serde_json::Value =
+        serde_json::from_str(include_str!("../../tests/vectors/judge_read_publishers.json")).unwrap();
+    let events: Vec<nostr_sdk::Event> = (v["events"].as_array().unwrap().iter())
+        .map(|e| nostr_sdk::Event::from_json(e.to_string()).unwrap())
+        .collect();
+    let decode = |e: &nostr_sdk::Event| {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        let b = STANDARD.decode(&e.content).ok()?;
+        <deposits_core::SignedLedgerUpdate as deposits_core::TlvDecode>::tlv_decode(&b).ok()
+    };
+    let of = |who: [u8; 3], seq: u64| {
+        (events.iter())
+            .filter(|e| e.kind.as_u16() == 9100)
+            .find(|e| decode(e).is_some_and(|u| u.operator_id.serialize()[1..4] == who && u.sequence_number == seq))
+            .unwrap()
+            .clone()
+    };
+    let id = hex::encode(decode(&of([0xa4, 0x17, 0x59], 18)).unwrap().ledger_id);
+    let (hidden, like) = (of([0xa4, 0x17, 0x59], 18), of([0xc1, 0xe2, 0x95], 18));
+    let stranger = Keys::generate();
+    // every event that holds it, and in each one's second a relay gives the lowest ids first: copies
+    // that come before it there
+    let holding: Vec<nostr_sdk::Event> = (events.iter())
+        .filter(|e| e.kind.as_u16() == 9100 && e.content == hidden.content)
+        .cloned()
+        .collect();
+    let mut copies = Vec::new();
+    let mut i = 0u64;
+    for h in &holding {
+        let mut here = 0;
+        while here < 600 {
+            let c = EventBuilder::new(like.kind, like.content.clone())
+                .tags(like.tags.iter().cloned())
+                .tag(Tag::parse(["r", &i.to_string()]).unwrap())
+                .custom_created_at(h.created_at)
+                .sign_with_keys(&stranger)
+                .unwrap();
+            i += 1;
+            if c.id < h.id {
+                copies.push(c);
+                here += 1;
+            }
+        }
+    }
+    let net = super::test_net::TestNet::new(100).await;
+    give(&net.relay, events.into_iter().chain(copies).collect());
+    cap(&net.relay, 500);
+    let judge = net.node(77).await;
+    let author = decode(&hidden).unwrap().operator_id;
+    let (us, whole) = judge.node.relay_for_judge(&id).await;
+    assert!(!whole, "its update at 18 hidden: no verdict");
+    assert!(!us.iter().any(|u| u.operator_id == author && u.sequence_number == 18), "and hidden it is");
+    let by = stranger.public_key();
+    super::test_net::lose(&net.relay, |e| e.pubkey == by);
+    let (us, whole) = judge.node.relay_for_judge(&id).await;
+    assert!(whole, "the copies gone, the next question reads it whole");
+    assert!(us.iter().any(|u| u.operator_id == author && u.sequence_number == 18));
+}
