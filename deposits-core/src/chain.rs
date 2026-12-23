@@ -62,9 +62,12 @@ fn continues_chain(
     use crate::messages::LedgerOperation;
     use crate::TlvDecode;
     let Some(parent) = parent else {
-        return genesis_operator.is_none_or(|op| child.operator_id == *op);
+        return genesis_operator.is_none_or(|op| crate::acceptance::same_party(&child.operator_id, op));
     };
-    if child.operator_id == parent.operator_id {
+    // one signer by x (DEP-02 "Keys are compared by x"): a parity copy of the parent or of the
+    // child is the update it copies. By 33 bytes a reader given the LedgerOpen only as its copy
+    // stopped at sequence 0 (a wallet's view, 2026-12-23)
+    if crate::acceptance::same_party(&child.operator_id, &parent.operator_id) {
         return true;
     }
     if matches!(

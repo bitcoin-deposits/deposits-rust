@@ -2188,3 +2188,31 @@ async fn copies_of_a_ledgers_updates_cost_a_reader_nothing() {
     assert_eq!((r.judged, r.goes_on()), (judged, None));
     same(&r);
 }
+
+/// A relay that holds a ledger's `LedgerOpen` only as its parity copy (anyone makes one and can have
+/// a relay hold it in the update's place): a wallet still reads the ledger, and what a judge reads of
+/// it still has its origin and its operator. cl-deposits' "a reader given only parity copies, the
+/// LedgerOpen's among them, reads the ledger".
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reader_given_only_the_copy_of_the_ledger_open_reads_the_ledger() {
+    let net = TestNet::new(100).await;
+    let c = ledger(&net, &members(), 2);
+    let mut copy = c.updates[0].clone();
+    let mut k = copy.operator_id.serialize();
+    k[0] ^= 1;
+    copy.operator_id = bitcoin::secp256k1::PublicKey::from_slice(&k).unwrap();
+    assert!(copy.verify_authentic().is_ok() && copy.chain_hash() == c.updates[0].chain_hash());
+    let mut held = vec![copy];
+    held.extend(c.updates[1..].iter().cloned());
+    publish_old(&net, &held).await;
+    let last = c.updates.last().unwrap().sequence_number;
+    let w = publisher(&net).await;
+    let view = LedgerView::read(&w, &id(&c), None).await;
+    let wallet = view.verified().map(|l| l.state.sequence);
+    let judge = net.node(77).await;
+    let ups = judge.node.fetch_settled_updates(&id(&c)).await;
+    let operator = deposits_core::custody::Custody::of(&ups).map(|c| c.operator());
+    println!("ORIGIN wallet reads to {wallet:?} of {last}; a judge reads {} updates, operator {operator:?}", ups.len());
+    assert_eq!(wallet, Some(last), "the wallet reads the ledger");
+    assert_eq!(operator, Some(kp(OP).public_key()), "the judge's read has its origin");
+}
