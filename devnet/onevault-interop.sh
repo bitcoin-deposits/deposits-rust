@@ -213,4 +213,9 @@ check "the Rust node takes the removal into its replica in place of op's update 
 # the Rust replica's tip: its sequence and who recorded it
 rust_tip() { tail -1 "$RDIR/wallet/ledgers/$L.jsonl" | jq_ "u=t.get('update', t); print(u.get('sequence_number'), bytes(u.get('operator_id')).hex())"; }
 check "its replica's tip is sequence $SEQ0, recorded by ${REC# } (a key of the vault), not by op" eq "$(rust_tip)" "$SEQ0 ${PK[${REC# }]}"
+# A restart: the replica is read back from its file, the vault's record at its tip
+DROPPED=$(rust_log | grep -c "Ledger $L seq $SEQ0: dropping" || true)
+stop_rust; sleep 1
+check "the Rust node restarts" start_rust
+check "and reads its replica back with the removal at its tip" eq "$(rust_tip) $(rust_log | grep -c "Ledger $L seq $SEQ0: dropping" || true)" "$SEQ0 ${PK[${REC# }]} $DROPPED"
 finish

@@ -267,6 +267,31 @@ fn custody_chain(ledger_id: &str, rows: Vec<SignedLedgerUpdate>) -> Vec<SignedLe
             kept.push(u.clone());
             continue;
         }
+        // DEP-23 §5, §8.4: a QuorumRemoval or an OperatorSeat, recorded by a key of the vault
+        // and chained onto our tail (the replica judged it before it was written). From an
+        // OperatorSeat its recorder operates the ledger.
+        let record = kept
+            .last()
+            .filter(|t| t.sequence_number + 1 == seq)
+            .and_then(|tail| {
+                here.iter().find_map(|u| {
+                    if u.previous_hash != tail.chain_hash() {
+                        return None;
+                    }
+                    match LedgerOperation::tlv_decode(&u.message) {
+                        Ok(LedgerOperation::QuorumRemoval { .. }) => Some((u.clone(), false)),
+                        Ok(LedgerOperation::OperatorSeat { .. }) => Some((u.clone(), true)),
+                        _ => None,
+                    }
+                })
+            });
+        if let Some((u, seat)) = record {
+            if seat {
+                custodian = u.operator_id;
+            }
+            kept.push(u);
+            continue;
+        }
         // A custody transfer: the run from a foreign update chained onto our tail.
         let run = kept
             .last()

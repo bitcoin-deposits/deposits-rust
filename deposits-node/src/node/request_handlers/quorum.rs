@@ -477,8 +477,11 @@ impl Node {
         operator: PublicKey,
         theirs: &str,
         height: u32,
+        until: Option<u32>,
     ) -> Result<(String, u32), String> {
-        let expires = height + JOIN_BLOCKS;
+        // The operator names the height it stages us until (`membership_until`); without one,
+        // about a week.
+        let expires = until.filter(|u| *u > height).unwrap_or(height + JOIN_BLOCKS);
         let no = |why: String| Err(format!("Failed to record QuorumJoin: {why}"));
         let mut failed = String::from("their quorums do not cosign at present");
         loop {
@@ -944,6 +947,11 @@ impl Node {
                 operator_pubkey,
                 &operator_ledger_id,
                 current_block,
+                request
+                    .params
+                    .get("membership_until")
+                    .and_then(|v| v.as_u64())
+                    .and_then(|u| u32::try_from(u).ok()),
             )
             .await
         {
