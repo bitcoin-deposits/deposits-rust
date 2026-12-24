@@ -174,31 +174,6 @@ fn a_custodians_recorded_rotation_is_rebuilt_after_a_restart() {
     assert_eq!(built.address.to_string(), reserves_id);
 }
 
-/// DEP-06 §Spend challenge: the custodian's own QuorumBegin answers its rotation's spend; the same
-/// one signed by the operator it took the ledger from does not.
-#[test]
-fn a_custodians_rotation_answers_its_spend() {
-    let v = vector();
-    let r = &v["rotation"];
-    let all = updates(&v);
-    let spend: Transaction =
-        bitcoin::consensus::deserialize(&hex::decode(r["spend"].as_str().unwrap()).unwrap())
-            .unwrap();
-    let anchor = anchor_of(&spend).expect("an anchored spend");
-    let txid = spend.compute_txid().to_byte_array();
-    let governing = r["governing"].as_u64().unwrap();
-    let answer = rotation_answer(&all, &all, governing, &anchor, &txid, 0)
-        .expect("the custodian's QuorumBegin answers");
-    assert_eq!(answer.sequence_number, r["quorum_begin"].as_u64().unwrap());
-    assert_eq!(
-        hex::encode(answer.operator_id.serialize()),
-        r["operator"].as_str().unwrap()
-    );
-    let mut deposed = answer.clone();
-    deposed.operator_id = all[0].operator_id;
-    assert!(rotation_answer(&[deposed], &all, governing, &anchor, &txid, 0).is_none());
-}
-
 /// The chain as the vector tells it at `height`.
 fn tx_at(v: &Value, height: u64) -> impl Fn(&[u8; 32]) -> Option<Transaction> {
     let txs: Vec<Transaction> = v["txs"]

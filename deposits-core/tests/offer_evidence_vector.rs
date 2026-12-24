@@ -65,6 +65,12 @@ fn offer_evidence_matches_cl() {
         };
         assert_eq!(hex::encode(proof.proof_hash()), c["hash"].as_str().unwrap(), "{name}");
         let chain = Says(&c["chain"]);
+        // A migration is judged by the vault its source's QuorumBegin declares, and this
+        // vector's are the tiered vaults of rulesets before DEP-23: its hashes are held, its
+        // verdicts are not.
+        if matches!(proof.evidence, FraudEvidence::UncreditedMigration { .. }) {
+            continue;
+        }
         let got = match proof.evidence {
             FraudEvidence::UncreditedOnchain { .. } => {
                 verify_uncredited_onchain(&proof, &history, &chain).map(Some)

@@ -337,6 +337,14 @@ fn unhonoured_obligation_matches_cl() {
                     w[1]
                 );
                 assert!(!proof.requires_embedding());
+                // A migration is judged by the vault its source's QuorumBegin declares, and this
+                // vector's are the tiered vaults of rulesets before DEP-23: its hashes are held,
+                // its verdicts are not.
+                if mig {
+                    hashes.insert((w[1].to_string(), w[2].to_string()), w[6].to_string());
+                    n += 1;
+                    continue;
+                }
                 let v = verify_unhonoured_obligation(
                     &proof,
                     &history,

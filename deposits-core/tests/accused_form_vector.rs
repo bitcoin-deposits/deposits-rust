@@ -25,6 +25,12 @@ fn accused_form_vector() {
     let mut wrong = Vec::new();
     for c in cases {
         let name = c["name"].as_str().unwrap();
+        // The unlinked dereliction proof is gone with DEP-23: its evidence has the linked form's
+        // fields now (pinned by linked_dereliction.json), so neither its verdicts nor its
+        // hashes are those of this vector.
+        if c["kind"] == "dereliction" {
+            continue;
+        }
         let history = updates(&c["history"]);
         let forms = c["forms"].as_array().unwrap();
         assert_eq!(forms.len(), 4);
@@ -32,11 +38,8 @@ fn accused_form_vector() {
         for f in forms {
             let form = f["form"].as_str().unwrap();
             let proof: FraudProof = serde_json::from_value(f["proof"].clone()).unwrap();
-            // The unlinked dereliction verifier is gone with DEP-23 (the linked one is pinned by
-            // linked_dereliction.json): of those cases the hashes and the fault key are held.
             let got = match c["kind"].as_str().unwrap() {
                 "equivocation" => Some(verify_equivocation(&proof, &history)),
-                "dereliction" => None,
                 k => panic!("{name}: kind {k}"),
             };
             if let Some(got) = got {
