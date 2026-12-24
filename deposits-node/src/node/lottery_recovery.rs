@@ -606,6 +606,13 @@ impl Node {
                 tracing::warn!("{}; read short, taken as it came", cut());
             }
             add_updates(&mut updates, read.updates);
+            // Both walks end short under a flood anyone can send (flood_stall_tests.rs): nobody could then
+            // claim the lottery, or arm a later round. This one asks the members by name.
+            if !lottery_updates_complete(&updates) {
+                if let Ok(dispute) = self.fetch_dispute_whole(ledger_id).await {
+                    add_updates(&mut updates, self.with_held(ledger_id, dispute));
+                }
+            }
         }
         // The grounds of a DisputeEnter are judged against the operator of the update at
         // its `last_valid_sequence` (`dispute_enter_grounds`), which no op-type tag

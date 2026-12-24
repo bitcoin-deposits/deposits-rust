@@ -416,7 +416,7 @@ For applications requiring N > 15, switch construction: a tournament bracket of 
 - [x] Create `LotteryScriptBuilder` with `DispatchStrategy` enum (`Linear` | `CombinedTable`)
 - [x] Auto-select strategy from N: Linear for N ≤ 5, CombinedTable for 6–10, Linear for 11–15
 - [x] Add preimage generation/storage in `recovery arm`
-- [x] Add `recovery confiscate` command with quorum-precondition check
+- [x] Confiscation by the running nodes (the `recovery confiscate` command is withdrawn: it built a spend no judge allows)
 - [x] Add `recovery reveal` command (publishes preimage via Nostr)
 - [x] Add `recovery lottery-claim` command (calculates winner)
 - [x] Add timeout recovery scripts (CSV timelocks, long-tail thresholds)

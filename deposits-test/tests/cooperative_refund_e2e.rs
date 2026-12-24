@@ -30,6 +30,8 @@
 //!     as the other QuorumExpired fraud tests.
 //!
 //! Not in the default `cargo test` pass — `#[ignore]`'d.
+//! Needs the dangerous-testing build (`build_node_with_danger`): `reserves spend` is in no
+//! other, because its spend has no anchor and convicts whoever signs it.
 
 use deposits_core::messages::LedgerOperation;
 use deposits_core::tlv::TlvDecode;

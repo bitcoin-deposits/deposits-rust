@@ -68,6 +68,14 @@ pub(crate) struct FakeChain {
     pub handed: Mutex<Vec<Txid>>,
     /// Whoever broadcasts next dies there: 1 before it is handed over, 2 right after.
     pub dies: std::sync::atomic::AtomicU8,
+    /// Heights whose spends the next scan of them leaves out, and says nothing: a wrong answer, once.
+    pub lies: Mutex<std::collections::HashSet<u32>>,
+    /// Whether it gives no block above its tip (after [`Self::shorten`]).
+    pub short: std::sync::atomic::AtomicBool,
+    /// Whether it scans no block for spends, as esplora and electrum do not.
+    pub no_scans: std::sync::atomic::AtomicBool,
+    /// What it names, once, as the spender of an output once that is spent: a wrong answer.
+    pub wrong_spender: Mutex<Option<(OutPoint, Transaction)>>,
 }
 
 impl FakeChain {
@@ -111,6 +119,13 @@ impl FakeChain {
     pub fn evict(&self, txid: Txid) {
         let gone = self.state.lock().unwrap().txs.remove(&txid);
         assert!(gone.is_some_and(|(_, at)| at.is_none()));
+    }
+    /// A reorganisation to a chain shorter than this one: the blocks from `fork` up are other blocks,
+    /// and the tip is `tip`; no block above it is given.
+    pub fn shorten(&self, fork: u32, tip: u32) {
+        self.reorg(fork, None);
+        self.state.lock().unwrap().tip = tip;
+        self.short.store(true, std::sync::atomic::Ordering::Relaxed);
     }
     /// Advance without confirming what is waiting.
     pub fn skip(&self, n: u32) {
@@ -248,6 +263,9 @@ impl ChainBackend for FakeChain {
     }
     fn get_block_hash(&self, height: u32) -> Result<BlockHash, Error> {
         self.answers()?;
+        if self.short.load(std::sync::atomic::Ordering::Relaxed) && height > self.tip() {
+            return Err(Error::Wallet(format!("no block at {height}")));
+        }
         Ok(BlockHash::from_byte_array(self.hash_now(height)))
     }
     fn block_time(&self, height: u32) -> Result<Option<u64>, Error> {
@@ -257,6 +275,9 @@ impl ChainBackend for FakeChain {
         self.answers()?;
         let h: [u8; 32] = hash.to_byte_array();
         Ok((0..=self.tip()).rev().find(|n| self.hash_now(*n) == h))
+    }
+    fn scans_blocks(&self) -> bool {
+        !self.no_scans.load(std::sync::atomic::Ordering::Relaxed)
     }
     fn reads_blocks(&self) -> bool {
         true
@@ -375,14 +396,23 @@ impl ChainBackend for FakeChain {
         watched: &std::collections::HashSet<OutPoint>,
     ) -> Result<Vec<crate::chain_backend::ScannedSpend>, Error> {
         self.answers()?;
+        if self.no_scans.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(Error::Wallet("this chain backend cannot scan blocks for outpoint spends".into()));
+        }
         let missing = self.missing.load(std::sync::atomic::Ordering::Relaxed);
         if missing != 0 && (from..=to).contains(&missing) {
             return Err(Error::Wallet(format!("block {missing} was not given")));
         }
         let s = self.state.lock().unwrap();
+        let lied: std::collections::HashSet<u32> = {
+            let mut lies = self.lies.lock().unwrap();
+            let now: std::collections::HashSet<u32> = lies.iter().copied().filter(|h| (from..=to).contains(h)).collect();
+            lies.retain(|h| !now.contains(h));
+            now
+        };
         let mut found = Vec::new();
         for (tx, h) in s.txs.values() {
-            let Some(height) = h.filter(|h| (from..=to).contains(h)) else {
+            let Some(height) = h.filter(|h| (from..=to).contains(h) && !lied.contains(h)) else {
                 continue;
             };
             for i in &tx.input {
@@ -410,6 +440,11 @@ impl ChainBackend for FakeChain {
         _script: &bitcoin::Script,
         _from: u32,
     ) -> Result<Option<Transaction>, Error> {
+        let mut wrong = self.wrong_spender.lock().unwrap();
+        if wrong.as_ref().is_some_and(|(o, _)| o == outpoint) && self.spender(*outpoint).is_some() {
+            return Ok(wrong.take().map(|(_, tx)| tx));
+        }
+        drop(wrong);
         Ok(self.spender(*outpoint))
     }
     /// As a mempool: every input exists and is unspent, or spent only by unconfirmed
@@ -912,6 +947,10 @@ impl TestNet {
             age: Default::default(),
             missing: Default::default(),
             blind: Default::default(),
+            lies: Default::default(),
+            short: Default::default(),
+            no_scans: Default::default(),
+            wrong_spender: Default::default(),
         });
         let chain_url = format!(
             "http://127.0.0.1:9/fake{}",

@@ -364,7 +364,9 @@ async fn a_migration_whose_output_is_not_read_is_undecided() {
 async fn a_deposed_operator_that_goes_on_sells_nothing_of_the_winners() {
     use deposits_core::fraud::{self, FraudBroadcast};
     const ACQUIRED: u32 = 1990;
-    let w = World::new(4, OWED, 49_000_000).await;
+    // Three former members, so the winner seats every one of them or nobody. Of four it takes the first
+    // three that answer, and the one this is about was not always among them.
+    let w = World::new(3, OWED, 49_000_000).await;
     let (deposed, bad) = (kp(1), &w.ms[2]);
     let (id, net) = (w.id.clone(), &w.net);
     let enters = |o: &LedgerOperation| matches!(o, LedgerOperation::DisputeEnter { .. });

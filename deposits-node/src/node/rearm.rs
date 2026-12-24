@@ -937,6 +937,14 @@ pub(crate) struct RearmDriver {
     done: std::sync::Mutex<std::collections::HashSet<(String, u32, &'static str)>>,
 }
 
+#[cfg(test)]
+impl RearmDriver {
+    /// Forget which rounds this node has proposed, so that it proposes again (tests).
+    pub(crate) fn forget_proposed(&self) {
+        self.done.lock().unwrap().clear();
+    }
+}
+
 /// Whether we drive later arm rounds at all: unless `DEPOSITS_REARM_DRIVE` is `0`. Until December 2026
 /// only when it was `1`, and nobody set it: the lottery of a quorum of ours whose winner went away was
 /// never armed again.

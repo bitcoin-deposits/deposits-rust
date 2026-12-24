@@ -1138,6 +1138,8 @@ impl Node {
         if updates.is_empty() {
             return Err("failed to fetch ledger updates from relay".to_string());
         }
+        // A flood may hide the ledger's own chain, which we hold: its builder reads it from there too.
+        updates = self.with_held(ledger_id, updates);
         // DEP-03 §"The dispute": only the current dispute's DisputeEnters and arms count.
         updates = deposits_core::fork_support::dispute_in_force(&updates, self.tip(), self.tip());
         updates.sort_by_key(|u| (u.sequence_number, u.operator_id));

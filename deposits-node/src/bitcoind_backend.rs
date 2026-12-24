@@ -333,6 +333,10 @@ impl ChainBackend for BitcoindRpcBackend {
         Ok(v.get("avgfeerate").and_then(|f| f.as_u64()))
     }
 
+    fn scans_blocks(&self) -> bool {
+        true
+    }
+
     fn reads_blocks(&self) -> bool {
         true
     }
