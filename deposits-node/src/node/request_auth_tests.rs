@@ -720,3 +720,55 @@ async fn a_refund_is_refused_unless_the_reserves_are_seen_empty() {
     assert!(judge(addr(&kp(5)).to_string()).is_err());
     assert!(judge("not an address".into()).is_err());
 }
+
+/// DEP-04's account (`v` tag) and the keys of its subkey list are hex, and hex is read without
+/// regard to case: an account written in capitals is the account the denylist names, and a subkey
+/// its list revokes in capitals is revoked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_account_and_its_subkeys_are_keys_however_their_hex_is_written() {
+    use bitcoin::hashes::{sha256, Hash};
+    use bitcoin::secp256k1::{Message, Secp256k1};
+    let net = TestNet::new(100).await;
+    let m = net.node(10).await;
+    let (account, subkey) = (kp(50), kp(51));
+    let hexed = |k: &Keypair| hex::encode(k.x_only_public_key().0.serialize());
+    let sender = hexed(&subkey);
+    let digest = sha256::Hash::hash(format!("nostr301:{sender}").as_bytes());
+    let sig = Secp256k1::new()
+        .sign_schnorr_no_aux_rand(&Message::from_digest(digest.to_byte_array()), &account);
+    let request = |v: String| LedgerRequest {
+        action: "deposit_open".into(),
+        ledger_id: "00".repeat(32),
+        params: serde_json::Value::Null,
+        event_id: "aa".repeat(32),
+        sender: sender.clone(),
+        timestamp: now(),
+        gift_wrap_sender: None,
+        subkey_account: Some(v),
+        subkey_attestation: Some(hex::encode(sig.serialize())),
+        addressee: None,
+    };
+    let lists = crate::nostr::NostrTransport::new(account.secret_key(), vec![net.relay.clone()])
+        .await
+        .unwrap();
+    let resolve = |v: String| {
+        let (m, request) = (&m, &request);
+        async move { m.node.resolve_attested_sender(&request(v)).await }
+    };
+
+    lists.publish_subkey_list(&[sender.clone()], &[]).await.unwrap();
+    assert_eq!(resolve(hexed(&account)).await, Ok(hexed(&account)));
+    m.node.deposit_denylist.write().unwrap().insert(hexed(&account));
+    let capitals = resolve(hexed(&account).to_uppercase()).await.unwrap();
+    assert!(
+        m.node.deposit_denylist.read().unwrap().contains(&capitals),
+        "a denied account, its `v` in capitals, is not on the denylist as {capitals}"
+    );
+
+    lists.publish_subkey_list(&[sender.clone()], &[sender.to_uppercase()]).await.unwrap();
+    let revoked = resolve(hexed(&account)).await;
+    assert!(revoked.as_ref().is_err_and(|e| e.contains("revoked")), "{revoked:?}");
+
+    lists.publish_subkey_list(&[sender.to_uppercase()], &[]).await.unwrap();
+    assert_eq!(resolve(hexed(&account)).await, Ok(hexed(&account)), "listed in capitals");
+}

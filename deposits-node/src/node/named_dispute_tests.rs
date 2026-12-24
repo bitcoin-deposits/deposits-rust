@@ -2599,7 +2599,7 @@ async fn an_update_the_operator_signs_alone_stops_no_confiscation() {
     s.settle().await;
     // what a ruleset whose entries need no grounds asks for
     let found = s.ms[1].node.fetch_quorum_expired_inline_evidence(&s.id);
-    assert!(found.await.is_some());
+    assert!(found.await.unwrap().is_some());
     let (tx, h) = s.confiscate(0).await;
     assert_eq!(tx.lock_time.to_consensus_u32(), 0, "by its majority");
     let judge = s.net.node(77).await;
@@ -3494,4 +3494,85 @@ async fn a_member_is_seated_on_the_vault_spent_and_a_reader_is_not() {
     let mut other = tx.clone();
     other.input[0].previous_output.vout += 1;
     assert!(!s.ms[1].node.seated_on_spent_vault(&s.id, &other));
+}
+
+/// A member (or the accused operator) names every key of the ledger in its other parity form, each on an
+/// update nobody cosigned, and a losing member's late entry forks off lower. The restored headers then
+/// carry forms the manifest does not, and an honest signer of a confirmed confiscation stood convicted
+/// before every judge (review 2026-12-23). Compared by party, each verdict is the one without them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn naming_the_other_forms_convicts_no_honest_signer() {
+    for (who, named, late) in [
+        ("a member", true, true),
+        ("a member", true, false),
+        ("the operator", true, true),
+        ("nobody", false, true),
+    ] {
+        let s = Spread::new().await;
+        for i in 0..3 {
+            s.dispute(i, s.tip).await;
+        }
+        s.mine(1);
+        let (tx, h) = s.confiscate(0).await;
+        let judge = s.net.node(77).await;
+        let read = || judge.node.nostr.fetch_ledger_updates_range(&s.id, 0, u64::MAX);
+        let all = read().await.unwrap();
+        let mut keys: Vec<bitcoin::secp256k1::PublicKey> = Vec::new();
+        for u in &all {
+            let cosigners = u.cosignatures.iter().map(|c| c.cosigner_pubkey);
+            for k in std::iter::once(u.operator_id).chain(cosigners) {
+                if !keys.contains(&k) {
+                    keys.push(k);
+                }
+            }
+        }
+        if named {
+            let by = if who == "the operator" { kp(1) } else { s.ms[2].kp };
+            let seat = super::test_net::ops(&s.chain.updates)
+                .into_iter()
+                .find(|o| matches!(o, LedgerOperation::QuorumAddMember { .. }))
+                .unwrap();
+            let mut theirs = Chain {
+                id: s.chain.id,
+                opener: by.public_key(),
+                reserves: String::new(),
+                updates: Vec::new(),
+            };
+            for k in &keys {
+                let mut other = k.serialize();
+                other[0] ^= 1;
+                let mut op = seat.clone();
+                if let LedgerOperation::QuorumAddMember { quorum_member, .. } = &mut op {
+                    *quorum_member = bitcoin::secp256k1::PublicKey::from_slice(&other).unwrap();
+                }
+                theirs.push(&by, op, 1, &[]);
+            }
+            let publisher = s.net.node(90).await;
+            for u in &theirs.updates {
+                publisher.node.nostr.broadcast_ledger_update(u).await.unwrap();
+            }
+            let on_relay = |us: &[SignedLedgerUpdate]| {
+                theirs.updates.iter().all(|t| us.iter().any(|u| u.chain_hash() == t.chain_hash()))
+            };
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while !on_relay(&read().await.unwrap()) {
+                assert!(std::time::Instant::now() < until, "the relay never held them");
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        }
+        if late {
+            let before = read().await.unwrap().len();
+            enter_lower_late(&s, &all).await;
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while read().await.unwrap().len() == before {
+                assert!(std::time::Instant::now() < until, "the relay never held the late entry");
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        }
+        let case = format!("{who} names them {named}, late entry {late}");
+        assert_eq!(settled(&s, &judge, &tx, h).await, Some(true), "{case}: no replica");
+        assert_eq!(settled(&s, &s.ms[1], &tx, h).await, Some(true), "{case}: a member");
+        assert!(!convicts(&s, &judge, &tx, h, &s.ms[0]).await, "{case}: convicted");
+        assert!(judged(&s, &s.net.node(79).await, &tx, h).await.0, "{case}: not excused");
+    }
 }

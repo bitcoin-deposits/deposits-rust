@@ -25,11 +25,14 @@ parameter. The matching node-side verification lives in
 }
 ```
 
-- **`nonce`** — per-deposit replay counter. The wallet chooses; the node
-  binds it into the signed preimage. Future phase 3 will reject
-  `nonce ≤ last_seen` for the deposit.
+- **`nonce`** — the wallet chooses a fresh one per witness; the node binds
+  it into the signed preimage. An operator takes a nonce once per ledger and
+  deposit: it keeps a spent nonce, on disk, until the witness's expiry, and
+  refuses it again, after a restart too. One witness, one request.
 - **`expiry`** — absolute block height after which the signature is no
-  longer accepted. The node rejects if `expiry < current_chain_tip`.
+  longer accepted. The node refuses one below its tip, and one past its tip
+  plus the quorum's `max_op_expiry_blocks` (1008 when none is recorded): a
+  wallet signs its tip + 144. Nothing signs `0xFFFFFFFF`.
 - **`signatures`** — one entry per signing key the descriptor needs.
   Single-key descriptors carry one; threshold descriptors carry one
   per signing participant. Keys not present in the descriptor are
@@ -43,44 +46,28 @@ the dep-16 receive path is ECDSA-only as of phase 5.
 
 ## What gets signed
 
-The signature is over the BIP-340 tagged hash of the **receive operation
-preimage**:
+The signature is over the DEP-17 sighash (`tagged_hash("dep17/operation",
+preimage)`) of the operation `receive` of the deposit's id, zero-padded to 32
+bytes, with these arguments (sorted by name in the preimage, as every DEP-17
+operation's are):
 
-```
-sighash = SHA256( SHA256("dep17/operation") ||
-                  SHA256("dep17/operation") ||
-                  preimage_bytes )
-```
+| argument | value | for |
+|---|---|---|
+| `ledger_id` | bytes (32) | every request |
+| `network` | symbol: `mainnet`, `testnet`, `testnet4`, `signet` or `regtest` | every request |
+| `kind` | symbol: `invoice`, `offer` or `transfer` | every request |
+| `amount_msats` | int | `make_invoice` (`amount_msats`, or `amount_sats` × 1000) |
+| `max_sats`, `min_sats`, `blocks_valid` | int | `make_offer`, as asked |
+| `descriptor` | bytes (the request's `descriptor`, ASCII) | `make_offer` |
+| `transfer_id` | bytes | the destination of a `TransferLock` |
 
-The preimage construction is deterministic and version-tagged. To produce
-it, build the following bytes in order (all big-endian):
-
-```
-1 byte:    0x01                     // version
-32 bytes:  deposit_id || zeros      // zero-extended from 16-byte protocol id
-4 bytes:   u32 BE: length of "receive"
-7 bytes:   ASCII "receive"          // op_type symbol
-4 bytes:   u32 BE: args count
-            // For invoice / make_offer (no transfer): args count = 0
-            // For transfer-release receive: args count = 1, with:
-            //   4 bytes: u32 BE: length of "transfer_id" = 11
-            //   11 bytes: ASCII "transfer_id"
-            //   1 byte: 0x03   (value tag: Bytes)
-            //   4 bytes: u32 BE: length of transfer_id bytes
-            //   N bytes: transfer_id bytes (32 in the current protocol)
-8 bytes:   u64 BE: nonce
-4 bytes:   u32 BE: expiry
-```
-
-Then `sighash = tagged_hash("dep17/operation", preimage_bytes)`.
-
-The wallet signs `sighash` with libsecp256k1 ECDSA, serializes to
-64-byte compact form, hex-encodes, and puts it in `signatures` keyed by
-the compressed public key (33 bytes hex).
-
-The reference implementation is `deposits_core::dep16::operations::receive_op`
-plus `miniscript::calculus::operation_preimage` + `operation_sighash` —
-this spec is just those functions written out.
+The witness cannot bind what the operator chooses after the request (an
+invoice's payment hash, an offer's id, address and deadline); the spent nonce
+keeps it to one request. `deposits_core::dep16::operations::receive_op` builds
+the operation; `deposits-web/wallet/vendor/dep17.js` `buildReceiveOp` and
+cl-deposits `cf:receive-preimage` build the same bytes, pinned by
+`dep17_receive_op_sighash_pinned` and the shared vector
+`deposits-protocol/tests/vectors/receive_witness.json`.
 
 ## Multi-signer descriptors
 
@@ -104,83 +91,11 @@ rejected" and surface to the user.
 - `receive_witness` parameter missing
 - JSON shape doesn't match (missing field, wrong type)
 - `expiry < current_chain_tip` (signature has aged out)
+- `expiry` past the tip + `max_op_expiry_blocks`
+- its nonce was spent already on this ledger and deposit
+- signed for another ledger, network, kind or request
 - A signature hex is not 64 bytes after decode
 - A key hex is not 33 bytes after decode
 - No combination of provided signatures satisfies the descriptor's
   threshold (ECDSA verify failed against the preimage, or the descriptor
   needed more signers than were provided)
-
-## End-to-end example
-
-Inputs:
-- `deposit_id` = `0xCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC` (16 bytes)
-- Descriptor: `wsh(prove(pk(<K>)))` where K = single owner key
-- `nonce` = 1
-- `expiry` = `0xFFFFFFFF` (effectively never expires)
-- Not a transfer-release (so `transfer_id` arg absent)
-
-Preimage bytes (89 bytes total):
-
-```
-01                                                                    // version
-CC CC CC CC CC CC CC CC CC CC CC CC CC CC CC CC                      // deposit_id (16 bytes)
-00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00                      // zero-padding to 32 bytes
-00 00 00 07                                                          // op_type length = 7
-72 65 63 65 69 76 65                                                 // "receive"
-00 00 00 00                                                          // args count = 0
-00 00 00 00 00 00 00 01                                              // nonce = 1
-FF FF FF FF                                                          // expiry
-```
-
-`sighash = tagged_hash("dep17/operation", preimage_bytes)`, where
-`tagged_hash(tag, msg) = SHA256(SHA256(tag) || SHA256(tag) || msg)`.
-
-Wallet signs `sighash` with libsecp256k1 ECDSA, gets a 64-byte compact
-signature. Wraps in:
-
-```json
-{
-  "nonce": 1,
-  "expiry": 4294967295,
-  "signatures": {
-    "02xxxxxxxx...": "yyyyyyyy..."
-  }
-}
-```
-
-Sends as the `receive_witness` field of the make_invoice / make_offer
-request params.
-
-## Transfer-release variant
-
-When the request is a transfer release (NOT make_invoice / make_offer),
-the receive op carries `transfer_id` in args. Same preimage construction
-except the args section is:
-
-```
-00 00 00 01                                  // args count = 1
-00 00 00 0B                                  // arg name length = 11
-74 72 61 6E 73 66 65 72 5F 69 64             // "transfer_id"
-03                                           // value tag: Bytes
-00 00 00 20                                  // bytes length = 32 (current protocol)
-<32 bytes>                                   // transfer_id
-```
-
-`transfer_id` length is whatever the transfer protocol uses (32 bytes
-today, but the encoding is length-prefixed so a future change doesn't
-break this format). The wallet receives `transfer_id` from the transfer
-release context; it's not chosen by the wallet.
-
-## Reference implementations
-
-Node-side verification:
-- `deposits_core::dep16::Dep16Authorizer::authorize_receive`
-- `deposits_core::dep16::operations::receive_op`
-- `deposits_core::dep16::operations::receive_op_sighash`
-
-Underlying calculus:
-- `miniscript::calculus::operation_preimage` (preimage encoding)
-- `miniscript::calculus::operation_sighash` (tagged hash)
-
-A worked example using these functions is in
-`deposits-core/examples/receive_auth.rs`.

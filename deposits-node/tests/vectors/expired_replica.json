@@ -1,0 +1,258 @@
+{
+ "description": "DEP-05, A replica that is behind: what a member does about an expired quorum on the replica it holds. shown_current: the relays hold nothing of the operator's past our tip. next: whether an update of its follows our tip (unread: the read did not finish). late: the blocks to catch up have passed. advancing: our tip moved within 6 blocks. vault: the newest vault our replica records that the chain knows. waits: late is how many blocks past quorum_expiry they have, for a quorum of members seated with declared_arm_blocks (null: none declared), where the member waits wait blocks before an expiry dispute (expiry_dispute_wait.json): 144 more, but never past the bound on that wait, so the arm window of a dispute entered then still closes before one signature opens the vault.",
+ "cases": [
+  {
+   "name": "current, nothing follows",
+   "shown_current": true,
+   "next": "none",
+   "late": false,
+   "advancing": false,
+   "vault": "unspent",
+   "then": "dispute"
+  },
+  {
+   "name": "current, nothing follows, late",
+   "shown_current": true,
+   "next": "none",
+   "late": true,
+   "advancing": false,
+   "vault": "unspent",
+   "then": "dispute"
+  },
+  {
+   "name": "current, nothing follows, the chain unread",
+   "shown_current": true,
+   "next": "none",
+   "late": false,
+   "advancing": false,
+   "vault": "unread",
+   "then": "chain unread"
+  },
+  {
+   "name": "current, nothing follows, the vault spent",
+   "shown_current": true,
+   "next": "none",
+   "late": false,
+   "advancing": false,
+   "vault": "spent",
+   "then": "catch up"
+  },
+  {
+   "name": "the relays did not finish",
+   "shown_current": true,
+   "next": "unread",
+   "late": false,
+   "advancing": false,
+   "vault": "unspent",
+   "then": "relays unread"
+  },
+  {
+   "name": "the relays did not finish, late",
+   "shown_current": false,
+   "next": "unread",
+   "late": true,
+   "advancing": false,
+   "vault": "unspent",
+   "then": "relays unread"
+  },
+  {
+   "name": "a far sequence, early",
+   "shown_current": false,
+   "next": "none",
+   "late": false,
+   "advancing": false,
+   "vault": "unspent",
+   "then": "catch up"
+  },
+  {
+   "name": "a far sequence, late, the vault unspent",
+   "shown_current": false,
+   "next": "none",
+   "late": true,
+   "advancing": false,
+   "vault": "unspent",
+   "then": "dispute"
+  },
+  {
+   "name": "a far sequence, late, our tip still moving",
+   "shown_current": false,
+   "next": "none",
+   "late": true,
+   "advancing": true,
+   "vault": "unspent",
+   "then": "dispute"
+  },
+  {
+   "name": "a far sequence, late, the vault spent",
+   "shown_current": false,
+   "next": "none",
+   "late": true,
+   "advancing": false,
+   "vault": "spent",
+   "then": "catch up"
+  },
+  {
+   "name": "a far sequence, late, the chain unread",
+   "shown_current": false,
+   "next": "none",
+   "late": true,
+   "advancing": false,
+   "vault": "unread",
+   "then": "chain unread"
+  },
+  {
+   "name": "the next one follows, early",
+   "shown_current": false,
+   "next": "follows",
+   "late": false,
+   "advancing": false,
+   "vault": "unspent",
+   "then": "catch up"
+  },
+  {
+   "name": "the next one follows, late, our tip moving",
+   "shown_current": false,
+   "next": "follows",
+   "late": true,
+   "advancing": true,
+   "vault": "unspent",
+   "then": "catch up"
+  },
+  {
+   "name": "the next one follows, late, refused, the vault unspent",
+   "shown_current": false,
+   "next": "follows",
+   "late": true,
+   "advancing": false,
+   "vault": "unspent",
+   "then": "dispute"
+  },
+  {
+   "name": "the next one follows, late, refused, the vault spent",
+   "shown_current": false,
+   "next": "follows",
+   "late": true,
+   "advancing": false,
+   "vault": "spent",
+   "then": "catch up"
+  },
+  {
+   "name": "the next one follows, late, refused, the chain unread",
+   "shown_current": false,
+   "next": "follows",
+   "late": true,
+   "advancing": false,
+   "vault": "unread",
+   "then": "chain unread"
+  },
+  {
+   "name": "the next one follows though the newest looked current",
+   "shown_current": true,
+   "next": "follows",
+   "late": false,
+   "advancing": false,
+   "vault": "unspent",
+   "then": "catch up"
+  }
+ ],
+ "waits": [
+  {
+   "name": "the default",
+   "members": 3,
+   "declared_arm_blocks": [
+    null,
+    null,
+    null
+   ],
+   "wait": 144,
+   "late": 288
+  },
+  {
+   "name": "a short wait",
+   "members": 3,
+   "declared_arm_blocks": [
+    null,
+    null,
+    null
+   ],
+   "wait": 3,
+   "late": 147
+  },
+  {
+   "name": "cut to the bound",
+   "members": 3,
+   "declared_arm_blocks": [
+    null,
+    null,
+    null
+   ],
+   "wait": 600,
+   "late": 712
+  },
+  {
+   "name": "a wait at the bound leaves none to catch up",
+   "members": 3,
+   "declared_arm_blocks": [
+    null,
+    null,
+    null
+   ],
+   "wait": 712,
+   "late": 712
+  },
+  {
+   "name": "one member",
+   "members": 1,
+   "declared_arm_blocks": [
+    null
+   ],
+   "wait": 144,
+   "late": 288
+  },
+  {
+   "name": "four members have longer",
+   "members": 4,
+   "declared_arm_blocks": [
+    null,
+    null,
+    null,
+    null
+   ],
+   "wait": 600,
+   "late": 744
+  },
+  {
+   "name": "and are cut to their own bound",
+   "members": 4,
+   "declared_arm_blocks": [
+    null,
+    null,
+    null,
+    null
+   ],
+   "wait": 4000,
+   "late": 4024
+  },
+  {
+   "name": "a long arm window",
+   "members": 3,
+   "declared_arm_blocks": [
+    null,
+    500,
+    20
+   ],
+   "wait": 144,
+   "late": 218
+  },
+  {
+   "name": "one that leaves no time at all",
+   "members": 2,
+   "declared_arm_blocks": [
+    800,
+    null
+   ],
+   "wait": 0,
+   "late": 0
+  }
+ ]
+}

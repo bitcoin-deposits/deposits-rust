@@ -1210,6 +1210,10 @@ fn read_fault(updates: &[SignedLedgerUpdate], ledger_id: &str) -> Result<FaultRe
         .filter(|u| hex::encode(u.ledger_id) == ledger_id && u.verify_authentic().is_ok())
         .cloned()
         .collect();
+    // One update per update, under the key the ledger's records name: the chain its opener signed
+    // is found by the opener's key, and on a relay that holds the updates only as parity copies
+    // there was none ("does not start with the LedgerOpen that derives its id").
+    let of_it = deposits_core::acceptance::one_per_update(of_it);
     let (opener, reserves, genesis) =
         ledger_open_of(&of_it, ledger_id).ok_or("No LedgerOpen that derives this ledger's id")?;
     let history = verified_ledger(&of_it, ledger_id)?.history;
@@ -2645,9 +2649,19 @@ pub async fn recovery_claim_new(args: &[String]) -> Result<(), Box<dyn std::erro
     // The ledger's ruleset as its latest QuorumBegin / QuorumUpgrade names it (by sequence).
     let mut ruleset_named: Option<(u64, String)> = None;
 
-    for event in events.iter() {
-        if let Ok(tlv_bytes) = BASE64.decode(&event.content) {
-            if let Ok(update) = SignedLedgerUpdate::decode_authentic(&tlv_bytes) {
+    // One update per update, under the key the ledger's records name: a candidate's score hashes
+    // its 33-byte key, so a stranger's parity copy of an arm was one more candidate, and when it
+    // scored lowest the winner was a key nobody signs as.
+    let read: Vec<SignedLedgerUpdate> = deposits_core::acceptance::one_per_update(
+        events
+            .iter()
+            .filter_map(|e| BASE64.decode(&e.content).ok())
+            .filter_map(|b| SignedLedgerUpdate::decode_authentic(&b).ok())
+            .collect(),
+    );
+    for update in read {
+        {
+            {
                 if let Ok(op) = LedgerOperation::tlv_decode(&update.message) {
                     let named = match &op {
                         LedgerOperation::QuorumBegin {
@@ -6000,7 +6014,13 @@ pub async fn recovery_confiscate_plan(args: &[String]) -> Result<(), Box<dyn std
 
     // ── 1. Discover the fraud proof ──
     println!("\n── 1. Fraud proof ──");
-    let on_relay = node.fetch_fraud_proof_type_for_ledger(&ledger_id).await;
+    let on_relay = match node.fetch_fraud_proof_type_for_ledger(&ledger_id).await {
+        Ok(t) => t,
+        Err(e) => {
+            println!("  on-relay type:    {e}");
+            None
+        }
+    };
     let proof_type: Option<deposits_core::fraud::FraudProofType> =
         match (proof_type_override, on_relay) {
             (Some(ovr), Some(rly)) => {

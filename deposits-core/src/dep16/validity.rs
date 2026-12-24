@@ -43,6 +43,9 @@ pub fn descriptor_violation(text: &str) -> Option<String> {
             c
         ));
     }
+    if let Some(w) = unrecorded_reading(text) {
+        return Some(format!("`{w}` reads what no ledger records"));
+    }
     // Words: keys must be compressed points, and count `name =` bindings.
     let mut bindings = 0usize;
     let mut i = 0;
@@ -115,7 +118,27 @@ pub fn descriptor_violation(text: &str) -> Option<String> {
             return Some(why);
         }
     }
+    if super::authorizer::keyless_pk_h(&d) {
+        return Some("a pk_h names no key of the descriptor: no witness satisfies it".to_string());
+    }
     None
+}
+
+/// What no ledger records (a rolling window, the spending by path, the last credit), and what reads
+/// it: a descriptor in which one of these words stands is not valid (DEP-16 §Descriptor validity).
+pub const UNRECORDED_READINGS: [&str; 6] = [
+    "rolling_window",
+    "cumulative_spent_via",
+    "blocks_since_received",
+    "rolling_amount_below",
+    "rolling_amount_below_pct",
+    "blocks_since_received_at_least",
+];
+
+/// The first word of `text` that names a reading no ledger records, if any.
+fn unrecorded_reading(text: &str) -> Option<&str> {
+    text.split(|c: char| !(c == '_' || c.is_ascii_alphanumeric()))
+        .find(|w| UNRECORDED_READINGS.contains(w))
 }
 
 fn thresh_violation<Pk: miniscript::MiniscriptKey>(t: &BTerm<Pk>) -> Option<String> {

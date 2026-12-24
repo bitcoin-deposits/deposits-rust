@@ -78,7 +78,7 @@ pub fn named_arm<'a>(
         .iter()
         .filter(|u| {
             u.sequence_number == *seq
-                && u.operator_id == *armer
+                && crate::acceptance::same_party(&u.operator_id, armer)
                 && is_arm(u)
                 && digest.is_none_or(|d| d == u.operator_digest())
         })

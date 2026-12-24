@@ -184,16 +184,43 @@ export function buildTransferLockOp({transfer_nonce, source_deposit_id, destinat
   };
 }
 
-// Receive-side authorization. Used by `make_invoice` / `make_offer` for
-// deposits with `receive_requires_sig`, and the destination-side check
-// in a transfer-release. Op shape mirrors `deposits_core::dep16::operations::
-// receive_op`: op_type='receive', args carries optional transfer_id only.
+// Receive-side authorization (DEP-08 §Receive Authorization). A receive witness
+// signs one request on one ledger of one network: `make_invoice` for an amount,
+// `make_offer` with its terms, or the destination of one TransferLock. Op shape
+// mirrors `deposits_core::dep16::operations::receive_op`: op_type='receive', args
+// ledger_id (bytes), network (symbol: mainnet, testnet, testnet4, signet, regtest),
+// kind (symbol invoice | offer | transfer) and what is asked: amount_msats (int);
+// max_sats, min_sats, blocks_valid (ints) and descriptor (bytes); transfer_id
+// (bytes). An operator takes a witness's nonce once, and refuses an expiry past
+// its tip + max_op_expiry_blocks: sign tip + 144.
 //
-// Wire format documented in RECEIVE-WITNESS.md at the workspace root.
-export function buildReceiveOp({deposit_id, nonce, expiry, transfer_id}) {
-  const args = {};
-  if (transfer_id !== undefined && transfer_id !== null) {
-    args.transfer_id = { tag: 'bytes', value: transfer_id };
+// request: {kind: 'invoice', amount_msats} | {kind: 'offer', max_sats, min_sats,
+// blocks_valid, descriptor} | {kind: 'transfer', transfer_id}.
+export function buildReceiveOp({deposit_id, nonce, expiry, ledger_id, network, request}) {
+  if (!(ledger_id instanceof Uint8Array) || ledger_id.length !== 32) throw new Error('receive op: ledger_id must be 32 bytes');
+  if (typeof network !== 'string' || !network) throw new Error('receive op: network required');
+  if (!Number.isInteger(expiry) || expiry < 0 || expiry > 0xFFFFFFFF) throw new Error('receive op: expiry (tip + 144) required');
+  const int = (v) => ({ tag: 'int', value: BigInt(v) });
+  const args = {
+    ledger_id: { tag: 'bytes', value: ledger_id },
+    network: { tag: 'symbol', value: network },
+    kind: { tag: 'symbol', value: request && request.kind },
+  };
+  switch (request && request.kind) {
+    case 'invoice':
+      args.amount_msats = int(request.amount_msats);
+      break;
+    case 'offer':
+      args.max_sats = int(request.max_sats);
+      args.min_sats = int(request.min_sats);
+      args.blocks_valid = int(request.blocks_valid);
+      args.descriptor = { tag: 'bytes', value: new TextEncoder().encode(request.descriptor) };
+      break;
+    case 'transfer':
+      args.transfer_id = { tag: 'bytes', value: request.transfer_id };
+      break;
+    default:
+      throw new Error('receive op: request.kind must be invoice, offer or transfer');
   }
   return {
     op_type: 'receive',
@@ -202,6 +229,11 @@ export function buildReceiveOp({deposit_id, nonce, expiry, transfer_id}) {
     nonce,
     expiry,
   };
+}
+
+// The name a receive witness signs for a network (the wallet's names are rust-bitcoin's).
+export function receiveNetworkName(network) {
+  return network === 'bitcoin' ? 'mainnet' : network;
 }
 
 // ---- signing --------------------------------------------------------------

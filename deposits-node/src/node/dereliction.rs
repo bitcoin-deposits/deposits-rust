@@ -112,13 +112,16 @@ pub(crate) fn plan_dereliction_proofs(
         // by x (DEP-02): an act under the other parity form of a member's key is that member's
         if deposits_core::acceptance::same_party(&m.pubkey, our_key)
             || acted.iter().any(|a| deposits_core::acceptance::same_party(a, &m.pubkey))
-            || !seated.contains(&m.pubkey)
+            || !seated.iter().any(|s| deposits_core::acceptance::same_party(s, &m.pubkey))
             || !seen_members.insert(m.pubkey)
         {
             continue;
         }
         let Some(vis) = ascending.iter().find(|u| {
-            u.block_height >= anchor && u.cosignatures.iter().any(|c| c.cosigner_pubkey == m.pubkey)
+            u.block_height >= anchor
+                && u.cosignatures
+                    .iter()
+                    .any(|c| deposits_core::acceptance::same_party(&c.cosigner_pubkey, &m.pubkey))
         }) else {
             continue;
         };
@@ -133,7 +136,10 @@ pub(crate) fn plan_dereliction_proofs(
             };
             let Some(active) = history
                 .iter()
-                .filter(|u| u.operator_id == m.pubkey && u.block_height >= deadline)
+                .filter(|u| {
+                    deposits_core::acceptance::same_party(&u.operator_id, &m.pubkey)
+                        && u.block_height >= deadline
+                })
                 .max_by_key(|u| u.sequence_number)
             else {
                 continue;

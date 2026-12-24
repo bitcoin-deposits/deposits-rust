@@ -248,7 +248,8 @@ fn custody_chain(ledger_id: &str, rows: Vec<SignedLedgerUpdate>) -> Vec<SignedLe
     let acquires_for = |u: &SignedLedgerUpdate| {
         matches!(
             LedgerOperation::tlv_decode(&u.message),
-            Ok(LedgerOperation::DisputeAcquire { new_custodian, .. }) if new_custodian == u.operator_id
+            Ok(LedgerOperation::DisputeAcquire { new_custodian, .. })
+                if deposits_core::acceptance::same_party(&new_custodian, &u.operator_id)
         )
     };
     let mut kept: Vec<SignedLedgerUpdate> = Vec::new();
@@ -259,7 +260,10 @@ fn custody_chain(ledger_id: &str, rows: Vec<SignedLedgerUpdate>) -> Vec<SignedLe
             continue;
         }
         let here = &at[&seq];
-        if let Some(u) = here.iter().find(|u| u.operator_id == custodian) {
+        if let Some(u) = here
+            .iter()
+            .find(|u| deposits_core::acceptance::same_party(&u.operator_id, &custodian))
+        {
             kept.push(u.clone());
             continue;
         }
@@ -449,6 +453,9 @@ pub struct DepositsHandler {
     /// (`(tip, read)`: does it hold the operator's next?), still running when a pass gave it up.
     #[allow(clippy::type_complexity)]
     pub lapse_reads: Mutex<HashMap<String, (u64, tokio::task::JoinHandle<Result<bool, String>>)>>,
+    /// Ledger id -> our replica's tip and the height we first saw it there, while its quorum has
+    /// expired ([`crate::node::Node::replica_advancing`]).
+    pub lapse_tips: Mutex<HashMap<String, (u64, u32)>>,
     /// Per ledger: the challenges published before this time are read; and those (txid, anchor).
     #[allow(clippy::type_complexity)]
     pub challenges_read: Mutex<HashMap<String, (u64, Vec<(Vec<u8>, Vec<u8>)>)>>,
@@ -743,6 +750,7 @@ impl DepositsHandler {
             challenge_answer_pass: Mutex::new(None),
             challenges_read: Mutex::new(HashMap::new()),
             lapse_reads: Mutex::new(HashMap::new()),
+            lapse_tips: Mutex::new(HashMap::new()),
             rotation_lookups: Mutex::new(std::collections::HashSet::new()),
             scanned_non_conforming: Mutex::new(HashMap::new()),
             last_file_modtimes: Mutex::new(HashMap::new()),
@@ -2403,7 +2411,7 @@ impl DepositsHandler {
         };
         // A custodian that has seated no quorum yet is not among them: it wrote what is in memory.
         let tip = all.last().map(|u| u.operator_id);
-        let unseated = tip.filter(|by| *by != custody.operator());
+        let unseated = tip.filter(|by| !deposits_core::acceptance::same_party(by, &custody.operator()));
         let mut at = 0;
         all.retain(|u| {
             at += 1;

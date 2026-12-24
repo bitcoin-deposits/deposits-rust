@@ -34,7 +34,7 @@ use serde::{Deserialize, Serialize};
 ///
 /// This is the hashable part — `proof_hash()` produces the 32-byte value
 /// that gets embedded into a ledger chain.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct FraudProof {
     /// Type of fraud being proven.
     pub proof_type: FraudProofType,
@@ -44,6 +44,50 @@ pub struct FraudProof {
     pub ledger_id: String,
     /// Evidence specific to the proof type.
     pub evidence: FraudEvidence,
+}
+
+/// Why a proof's JSON is no proof by DEP-06 "Hex in a proof is lower-case".
+pub const UPPER_CASE_HEX: &str = "hex in a proof is lower-case";
+
+/// Whether a string of `v`, at any depth, is hex digits and nothing else, not empty, and has a
+/// digit in upper case. By what the string holds, not by the field it is in: both programs refuse
+/// the same set.
+fn has_upper_case_hex(v: &serde_json::Value) -> bool {
+    match v {
+        serde_json::Value::String(s) => {
+            !s.is_empty()
+                && s.bytes().all(|b| b.is_ascii_hexdigit())
+                && s.bytes().any(|b| b.is_ascii_uppercase())
+        }
+        serde_json::Value::Array(a) => a.iter().any(has_upper_case_hex),
+        serde_json::Value::Object(o) => o.values().any(has_upper_case_hex),
+        _ => false,
+    }
+}
+
+/// The one place a proof is read from JSON (a broadcast's, a `DisputeEnter`'s carried proof, an
+/// `ObligationRecord`'s, a proof another carries): the rule is on the JSON, before anything is read
+/// from it, and nothing lower-cases and goes on. Two texts that differ in the case of a hex digit
+/// were one fault with two proof hashes, and for a field `same_fault` does not write one way, two
+/// faults.
+impl<'de> Deserialize<'de> for FraudProof {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        #[derive(Deserialize)]
+        struct Read {
+            proof_type: FraudProofType,
+            accused: String,
+            ledger_id: String,
+            evidence: FraudEvidence,
+        }
+        let v = serde_json::Value::deserialize(d)?;
+        if has_upper_case_hex(&v) {
+            return Err(D::Error::custom(UPPER_CASE_HEX));
+        }
+        let Read { proof_type, accused, ledger_id, evidence } =
+            serde_json::from_value(v).map_err(D::Error::custom)?;
+        Ok(FraudProof { proof_type, accused, ledger_id, evidence })
+    }
 }
 
 /// The five types of fraud from the protocol specification.
@@ -691,6 +735,67 @@ impl FraudProof {
         out
     }
 
+    /// The key every form of one proof shares (DEP-06 "The accused is a party, not 33 bytes";
+    /// vector `accused_form.json`): the `proof_hash` of the proof with `accused` written as
+    /// 02 || x, and every update its evidence carries (also inside a proof it carries) encoded, in
+    /// lower-case hex, with its operator key as 02 || x and every cosigner key as 02 || x if that
+    /// leaves the cosignatures' sorted order as it was (all of them, or else none). Evidence that
+    /// is no update's hex stays as it is, a proof carried as text included. Whatever counts, keeps
+    /// or deduplicates proofs goes by this, not by `proof_hash`.
+    pub fn same_fault(&self) -> [u8; 32] {
+        use crate::tlv::{TlvDecode, TlvEncode};
+        use bitcoin::secp256k1::{Parity, PublicKey};
+        let even = |k: &PublicKey| k.x_only_public_key().0.public_key(Parity::Even);
+        fn walk(v: &mut serde_json::Value, f: &dyn Fn(&str) -> Option<String>) {
+            match v {
+                serde_json::Value::String(s) => {
+                    if let Some(n) = f(s) {
+                        *s = n;
+                    }
+                }
+                serde_json::Value::Array(a) => a.iter_mut().for_each(|x| walk(x, f)),
+                serde_json::Value::Object(o) => o.values_mut().for_each(|x| walk(x, f)),
+                _ => {}
+            }
+        }
+        let update = |h: &str| -> Option<String> {
+            let bytes = hex::decode(h).ok()?;
+            let mut u = crate::types::SignedLedgerUpdate::tlv_decode(&bytes).ok()?;
+            if u.tlv_encode() != bytes {
+                return None;
+            }
+            u.operator_id = even(&u.operator_id);
+            let order = |ks: Vec<[u8; 33]>| {
+                let mut idx: Vec<usize> = (0..ks.len()).collect();
+                idx.sort_by(|&a, &b| ks[a].cmp(&ks[b]));
+                idx
+            };
+            let was = order(u.cosignatures.iter().map(|c| c.cosigner_pubkey.serialize()).collect());
+            let now = order(u.cosignatures.iter().map(|c| even(&c.cosigner_pubkey).serialize()).collect());
+            if was == now {
+                for c in u.cosignatures.iter_mut() {
+                    c.cosigner_pubkey = even(&c.cosigner_pubkey);
+                }
+            }
+            Some(hex::encode(u.tlv_encode()))
+        };
+        let Ok(mut v) = serde_json::to_value(self) else {
+            return self.proof_hash();
+        };
+        if let Some(e) = v.get_mut("evidence") {
+            // (a carried proof's own accused stays as that proof has it)
+            walk(e, &update);
+        }
+        let mut p: FraudProof = match serde_json::from_value(v) {
+            Ok(p) => p,
+            Err(_) => return self.proof_hash(),
+        };
+        if let Some(k) = hex::decode(&self.accused).ok().and_then(|b| PublicKey::from_slice(&b).ok()) {
+            p.accused = hex::encode(even(&k).serialize());
+        }
+        p.proof_hash()
+    }
+
     /// Compute the 32-byte hash for embedding into a ledger chain.
     ///
     /// Uses BIP-340 tagged hashing for domain separation.
@@ -919,6 +1024,16 @@ pub fn same_x(a: &bitcoin::secp256k1::PublicKey, b: &bitcoin::secp256k1::PublicK
     a.x_only_public_key().0 == b.x_only_public_key().0
 }
 
+/// Whether a proof's `accused` (a 33-byte key in hex) is `key`'s party: by x (DEP-06 "The accused is
+/// a party, not 33 bytes"). A proof that names the accused with the other parity byte, or carries an
+/// update as a parity copy, is a proof of the same fault against the same party.
+pub fn accused_is(accused: &str, key: &bitcoin::secp256k1::PublicKey) -> bool {
+    hex::decode(accused)
+        .ok()
+        .and_then(|b| bitcoin::secp256k1::PublicKey::from_slice(&b).ok())
+        .is_some_and(|a| same_x(&a, key))
+}
+
 /// The key a `LedgerOpen` names inside its hash where that is its signer's (by x): the opener in
 /// the form the ledger gives it, whatever the header's parity byte says; else the header's.
 fn opener_of(open: &crate::types::SignedLedgerUpdate) -> bitcoin::secp256k1::PublicKey {
@@ -988,11 +1103,7 @@ fn check_cosigner(
         cosigners_of_operator(history, pu.sequence_number, height).ok_or_else(|| {
             Unproven::NoVerdict("the ledger's chain is not held from its start".into())
         })?;
-    if !proof
-        .accused
-        .eq_ignore_ascii_case(&hex::encode(operator.serialize()))
-        || !same_x(&pu.operator_id, &operator)
-    {
+    if !accused_is(&proof.accused, &operator) || !same_x(&pu.operator_id, &operator) {
         return Err("the accused did not operate the ledger at proof_sequence".into());
     }
     if !seats.contains(cosigner) {
@@ -1236,7 +1347,7 @@ fn verify_stale_cosignature_plain(
     }
     // (6) and it is the member that is accused (DEP-06, list 3: the co-signer backdated its
     // attestation). The operator did not sign the hash, nor can it know the member's tip.
-    if proof.accused != hex::encode(s.operator_id.serialize()) {
+    if !accused_is(&proof.accused, &s.operator_id) {
         return Err("the accused is not the member that declared the hash".into());
     }
 
@@ -1686,7 +1797,7 @@ fn verify_inactive_quorum_member_rooted_plain(
             "the QuorumBegin is not the one governing the defrauded ledger at the fault".into(),
         );
     }
-    if !quorum_members.iter().any(|m| m.pubkey == mk) {
+    if !quorum_members.iter().any(|m| same_x(&m.pubkey, &mk)) {
         return Err("the accused held no seat on the defrauded ledger's quorum".into());
     }
     if !quorum_members.iter().any(|m| same_x(&m.pubkey, &disc.operator_id)) {
@@ -1744,7 +1855,7 @@ fn verify_inactive_quorum_member_rooted_plain(
                 quorum_member,
                 dispute_response_blocks,
                 ..
-            }) if quorum_member == mk => Some(dispute_response_blocks),
+            }) if same_x(&quorum_member, &mk) => Some(dispute_response_blocks),
             _ => None,
         })
         .flatten()
@@ -2066,7 +2177,7 @@ fn verify_equivocation_rooted_plain(
 
     // (7) Accused matches the operator that signed.
     let accused_bytes = hex::decode(&proof.accused).map_err(|e| format!("accused hex: {}", e))?;
-    if accused_bytes != update_a.operator_id.serialize() {
+    if !accused_is(&proof.accused, &update_a.operator_id) {
         return Err(format!(
             "outer accused {} ≠ updates' operator_id {} — impersonation \
              check",
@@ -2283,12 +2394,12 @@ fn verify_non_conforming_cosignature_rooted_plain(
             accused_bytes.len()
         ));
     }
-    let accused_is_operator = fault_update.operator_id.serialize() == accused_bytes[..];
+    let accused_is_operator = accused_is(&proof.accused, &fault_update.operator_id);
     if !accused_is_operator {
         let Some(entry) = fault_update
             .cosignatures
             .iter()
-            .find(|e| e.cosigner_pubkey.serialize() == accused_bytes[..])
+            .find(|e| accused_is(&proof.accused, &e.cosigner_pubkey))
         else {
             return Err(format!(
                 "accused {} is not operator nor cosigner on fault update at seq {} \
@@ -2366,7 +2477,7 @@ fn verify_non_conforming_cosignature_rooted_plain(
 
     // (5) Judge. The fault's signer must be the ledger's operator
     //     at that sequence: an update anyone else signed is not the ledger's.
-    if state.parent_pubkey != fault_update.operator_id {
+    if !same_x(&state.parent_pubkey, &fault_update.operator_id) {
         return Err(format!(
             "the fault update's signer does not operate the ledger at seq {}: \
              its operator there is {} — not this ledger's update, fail closed",
@@ -2593,7 +2704,7 @@ fn verify_non_conforming_update_rooted_plain(
     //     the accused's key could have produced the signature verified at
     //     (5), so this binds the fraud to them (no impersonation).
     let accused_bytes = hex::decode(&proof.accused).map_err(|e| format!("accused hex: {}", e))?;
-    if accused_bytes != fault.operator_id.serialize() {
+    if !accused_is(&proof.accused, &fault.operator_id) {
         return Err(format!(
             "outer accused {} ≠ fault update's operator_id {} — impersonation check",
             &proof.accused[..16.min(proof.accused.len())],
@@ -2781,7 +2892,7 @@ fn verify_non_conforming_update_from_plain(
         return Ok(Err("outer ledger_id does not match the fault update".into()));
     }
     let accused = hex::decode(&proof.accused).map_err(|e| format!("accused hex: {}", e))?;
-    if accused != fault.operator_id.serialize() {
+    if !accused_is(&proof.accused, &fault.operator_id) {
         return Ok(Err("the accused did not sign the fault update".into()));
     }
     if let Err(e) = fault.verify_operator_signature() {
@@ -3154,7 +3265,7 @@ fn check_accused_operates(
     fault: &crate::types::SignedLedgerUpdate,
     accused: &bitcoin::secp256k1::PublicKey,
 ) -> Result<(), String> {
-    if state.parent_pubkey != *accused {
+    if !same_x(&state.parent_pubkey, accused) {
         return Err(format!(
             "the accused does not operate the ledger at that sequence: at seq {} \
              the ledger's operator is {}, not the accused {}",
@@ -3832,7 +3943,7 @@ fn verify_winner_collateral_deviation_plain(
         .map_err(|e| format!("winner_armed_update decode: {}", e))?;
     // The accused made both: its signature is on the arm, and the claim is its own. Anyone can
     // write an arm in its name, or set its real one beside another winner's claim.
-    if proof.accused != hex::encode(armed.operator_id.serialize()) {
+    if !accused_is(&proof.accused, &armed.operator_id) {
         return Err("the accused did not sign the arm".into());
     }
     armed
@@ -4130,10 +4241,7 @@ fn judge_uncredited_onchain_plain(
     let script = offer_address_script(funding_address)?;
 
     // (0) the offer: the accused's, its descriptor the deposit's, its signatures valid.
-    if !proof
-        .accused
-        .eq_ignore_ascii_case(&hex::encode(accused_op_pk.serialize()))
-    {
+    if !accused_is(&proof.accused, &accused_op_pk) {
         return Err("the offer is not the accused's".into());
     }
     let deposit_id_bytes: [u8; 16] = hex::decode(deposit_id)
@@ -4923,7 +5031,7 @@ fn verify_unhonoured_obligation_plain(
     };
     use bitcoin::hashes::Hash;
     if !in_history(&au)
-        || hex::encode(new_custodian.serialize()) != proof.accused
+        || !accused_is(&proof.accused, &new_custodian)
         || confiscation_txid != Some(tx.compute_txid().to_byte_array())
     {
         return Err(
@@ -4966,7 +5074,7 @@ fn verify_unhonoured_obligation_plain(
         return Err("the confiscation paid every entry: no residue".into());
     }
     if pu.verify_operator_signature().is_err()
-        || hex::encode(pu.operator_id.serialize()) != proof.accused
+        || !accused_is(&proof.accused, &pu.operator_id)
         || pu.ledger_id != au.ledger_id
         || !in_history(&pu)
     {
@@ -5273,7 +5381,7 @@ fn verify_uncredited_migration_plain(
         .and_then(|op| crate::types::AcceptState::of(&op))
         .filter(|_| {
             au.verify_operator_signature().is_ok()
-                && hex::encode(au.operator_id.serialize()) == proof.accused
+                && accused_is(&proof.accused, &au.operator_id)
         })
         .ok_or("the notice carries no DormancyAccept of the accused's")?;
     if !ours(au) {

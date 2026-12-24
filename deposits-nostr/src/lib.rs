@@ -447,6 +447,59 @@ pub fn update_is_of(
     ledger_id.starts_with(&id) || (ledger_id.len() < id.len() && id.starts_with(ledger_id))
 }
 
+/// A Kind 9106 `CustodyLotteryReveal` event of `content` (its JSON), unsigned: tagged `d` (the
+/// 16-hex ledger tag), `l` (the full ledger id) and `member`. Signed by the member's operator key
+/// (vectors/reveal_author.json).
+pub fn custody_lottery_reveal_builder(
+    ledger_id: &str,
+    member_pubkey_hex: &str,
+    content: &str,
+) -> EventBuilder {
+    EventBuilder::new(Kind::Custom(KIND_CUSTODY_LOTTERY_REVEAL), content)
+        .tag(Tag::custom(TagKind::SingleLetter(TAG_LEDGER_ID), [ledger_tag(ledger_id)]))
+        .tag(Tag::custom(TagKind::SingleLetter(TAG_LEDGER_REQ), [ledger_id]))
+        .tag(Tag::custom(TagKind::custom("member"), [member_pubkey_hex]))
+}
+
+/// The advertisements (Kind 39100) of one disputant read for the delegate keys they name.
+pub const ADS_PER_DISPUTANT: usize = 64;
+
+/// What [`NostrTransport::read_custody_lottery_reveals`] read.
+#[derive(Debug, Default)]
+pub struct RevealRead {
+    pub reveals: Vec<CustodyLotteryReveal>,
+    /// The disputants whose read by name (or of whose advertisements) failed (a relay cut it, or
+    /// none answered): with everyone's read not whole either, a reveal of theirs not in hand is
+    /// "unheard", never "did not reveal". A read by name that reached its cap is not here: what a
+    /// disputant heaps under its own name is its own loss.
+    pub unheard: Vec<nostr_sdk::PublicKey>,
+    /// Whether everyone's read under the tag finished.
+    pub everyone_whole: bool,
+}
+
+/// The fewest events a relay a node reads MUST give in one answer to any filter (DEP-04, "A read
+/// that must be whole is by name"; decision 72, cl-deposits `*least-cap*`): a page shorter than
+/// asked and shorter than this is all the relay holds there. A read that sees a relay give fewer
+/// where more existed is not whole (that read only: an event dated in the past that arrives
+/// mid-read, or one its author deletes, looks the same, and anyone can send one).
+pub const RELAY_GIVES_AT_LEAST: usize = 20;
+
+/// Relays (by URL) seen giving fewer than [`RELAY_GIVES_AT_LEAST`] where more existed: logged once.
+fn too_small() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
+    static M: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
+    M.get_or_init(Default::default)
+}
+
+fn seen_too_small(url: &str, gave: usize) {
+    if too_small().lock().unwrap().insert(url.to_string()) {
+        tracing::warn!(
+            "relay {url} gave {gave} where more existed, fewer than the {RELAY_GIVES_AT_LEAST} a \
+             relay must give at once (or an event arrived or went mid-read): that read not whole"
+        );
+    }
+}
+
 /// What [`read_whole`] read. `finished`: there is no more; else the bounds given were reached.
 pub struct WholeRead {
     pub events: Vec<Event>,
@@ -468,8 +521,6 @@ pub async fn read_whole(
     max_bytes: usize,
 ) -> Result<WholeRead, Error> {
     const PAGE_TIME: std::time::Duration = std::time::Duration::from_secs(10);
-    /// No relay gives fewer than this of what it has when asked for more.
-    const RELAY_CAP: usize = 100;
     let cut = |why: &str| Error::Nostr(format!("relay read not finished: {why}"));
     let mut out = WholeRead { events: Vec::new(), finished: true };
     let mut seen = std::collections::HashSet::new();
@@ -479,13 +530,40 @@ pub async fn read_whole(
             continue;
         }
         asked = true;
+        let url = relay.url().to_string();
+        // A relay gives at least RELAY_GIVES_AT_LEAST at once; beyond that nothing is assumed, nor
+        // the same to every filter or every time, and nothing it gave before decides "whole".
+        // Requests to this relay in this read, and the most it may take: one too small to read
+        // whole says so soon, not after thousands of pages.
+        let (mut reqs, most_reqs) = (0usize, 16 + 3 * max_events.div_ceil(32));
+        // The oldest seconds already asked for alone.
+        let mut confirmed = std::collections::HashSet::new();
         let (mut here, mut bytes) = (std::collections::HashSet::new(), 0);
         let mut until: Option<Timestamp> = None;
         let (mut page, mut starved) = (8usize, 0);
         // A page of this many was cut: never asked for again.
         let mut too_many = usize::MAX;
+        macro_rules! take {
+            ($events:expr) => {
+                for e in $events {
+                    if here.insert(e.id) {
+                        bytes += e.content.len();
+                        if seen.insert(e.id) {
+                            out.events.push(e);
+                        }
+                    }
+                }
+            };
+        }
         loop {
             if here.len() >= max_events || bytes >= max_bytes {
+                out.finished = false;
+                break;
+            }
+            if reqs >= most_reqs {
+                tracing::warn!(
+                    "relay {url}: {reqs} requests did not read it whole: cannot tell"
+                );
                 out.finished = false;
                 break;
             }
@@ -495,10 +573,8 @@ pub async fn read_whole(
                 f = f.until(t);
             }
             let asked_at = std::time::Instant::now();
-            let Ok(got) = relay
-                .fetch_events(vec![f], PAGE_TIME, nostr_sdk::FilterOptions::ExitOnEOSE)
-                .await
-            else {
+            reqs += 1;
+            let Ok(got) = fetch_page(&relay, f, PAGE_TIME).await else {
                 // What we gave up on is still on its way, and the next page waits behind it.
                 starved += usize::from(limit <= 1);
                 if starved == 3 || !relay.is_connected() {
@@ -511,35 +587,79 @@ pub async fn read_whole(
             let Some(oldest) = got.iter().map(|e| e.created_at).min() else {
                 break;
             };
-            let (n, mut fresh) = (got.len(), false);
+            let n = got.len();
             let took = asked_at.elapsed().as_secs_f64();
             // As many as should come in half the time a page has, at the size of these.
             let fit = ((n as f64 * PAGE_TIME.as_secs_f64() / 2.0 / took.max(0.001)) as usize).max(1);
             let more = (n * 4).min(fit * 3 / 2).min(too_many - 1);
-            for e in got {
-                if here.insert(e.id) {
-                    fresh = true;
-                    bytes += e.content.len();
-                    if seen.insert(e.id) {
-                        out.events.push(e);
+            let before = here.len();
+            take!(got);
+            let fresh = here.len() > before;
+            if n < limit && n < RELAY_GIVES_AT_LEAST {
+                // Fewer than asked and than any relay gives at once: all it holds there. Below it
+                // must be nothing; if something is, the relay gave fewer than it must.
+                if oldest.as_u64() == 0 {
+                    break;
+                }
+                reqs += 1;
+                let below = base.clone().limit(1).until(oldest - 1u64);
+                let Ok(older) = fetch_page(&relay, below, PAGE_TIME).await else {
+                    return Err(cut("a page was cut"));
+                };
+                if older.is_empty() {
+                    break;
+                }
+                // Not whole: the relay gave fewer than it must, or that event arrived since. Said at
+                // once, not after a page an event; the next read asks again.
+                seen_too_small(&url, n);
+                out.finished = false;
+                take!(older);
+                break;
+            } else if n < limit {
+                // Fewer than asked: all there is, or cut at a cap of RELAY_GIVES_AT_LEAST or more.
+                // Its oldest second, asked for alone: fewer than RELAY_GIVES_AT_LEAST, and no fewer
+                // than we hold of it, is all of that second; else it may hold more than we see
+                // (cl-deposits: a one-second page of *least-cap* or more is :crowded). Then what is
+                // older is read on, to an empty page.
+                if confirmed.insert(oldest) {
+                    reqs += 1;
+                    let one = base.clone().limit(limit).since(oldest).until(oldest);
+                    let Ok(second) = fetch_page(&relay, one, PAGE_TIME).await else {
+                        return Err(cut("a page was cut"));
+                    };
+                    let c = second.len();
+                    let in_page = (out.events.iter())
+                        .filter(|e| e.created_at == oldest && here.contains(&e.id))
+                        .count();
+                    take!(second);
+                    // Crowded, as cl's *least-cap*: that second alone came as full as a relay must
+                    // give, or with fewer than we already hold of it. Nothing remembered from
+                    // earlier in the read decides it (a relay may give a one-second ask less than
+                    // a page: 15 events were missed and called whole, the reviewer on d247dd0).
+                    if c < in_page && c < RELAY_GIVES_AT_LEAST {
+                        seen_too_small(&url, c);
+                    }
+                    if c >= RELAY_GIVES_AT_LEAST || c < in_page {
+                        out.finished = false;
                     }
                 }
-            }
-            if fresh {
+                if oldest.as_u64() == 0 {
+                    break;
+                }
+                until = Some(oldest - 1u64);
+            } else if fresh {
                 until = Some(oldest);
                 page = (limit * 4).min(512).min(fit).max(limit).min(too_many - 1);
-            } else if n < limit && n < RELAY_CAP {
-                break;
             } else if limit < page {
                 out.finished = false; // our own bound
                 break;
-            } else if n == limit && more > n {
+            } else if more > n {
                 // One second fills the page: anyone can date as many events into it as they like,
                 // and what else is in it must not be passed over.
                 page = more;
             } else {
-                // The relay gives no more of it (500 or so at most, whatever is asked), or more
-                // would not come in time: what is older is read, and the gap is said.
+                // The relay gives no more of it, or more would not come in time: what is older is
+                // read, and the gap is said.
                 out.finished = false;
                 if oldest.as_u64() == 0 {
                     break;
@@ -553,6 +673,191 @@ pub async fn read_whole(
         Ok(out)
     } else {
         Err(cut("no relay is connected"))
+    }
+}
+
+/// One page of what `relay` stores for `filter`: `Ok` only once the relay said that was all (EOSE).
+/// The pool's own `Relay::fetch_events` (nostr-relay-pool 0.37) stops reading when its notification
+/// channel lags or closes and then says `Ok` with whatever had come, as if the relay had finished:
+/// a reader that fell 2048 notifications behind, on a busy host or beside other reads on the same
+/// relay, took part of a page, or none of it, for all.
+pub async fn fetch_page(
+    relay: &nostr_sdk::Relay,
+    filter: Filter,
+    timeout: std::time::Duration,
+) -> Result<Vec<Event>, Error> {
+    fetch_page_of(relay, vec![filter], timeout).await
+}
+
+/// [`fetch_page`] of several filters in one subscription.
+pub async fn fetch_page_of(
+    relay: &nostr_sdk::Relay,
+    filters: Vec<Filter>,
+    timeout: std::time::Duration,
+) -> Result<Vec<Event>, Error> {
+    let mut rx = relay.notifications();
+    if !relay.is_connected() {
+        return Err(Error::Nostr("relay read not finished: not connected".into()));
+    }
+    let id = SubscriptionId::generate();
+    relay
+        .send_msg(nostr_sdk::ClientMessage::req(id.clone(), filters))
+        .map_err(|e| Error::Nostr(format!("relay read not finished: {e}")))?;
+    let got = read_page(&mut rx, &id, timeout).await;
+    let _ = relay.send_msg(nostr_sdk::ClientMessage::close(id));
+    got
+}
+
+/// What every connected relay of `client` holds for `filters`, newest first and each event once,
+/// and whether each of them finished (EOSE, see [`fetch_page`]). Not finished also when none is
+/// connected. The pool's `Client::fetch_events` says `Ok` with what had come on a lagged channel,
+/// a relay that timed out, or none connected: for a read whose emptiness or wholeness means
+/// something, this instead.
+pub async fn fetch_answered(
+    client: &Client,
+    filters: Vec<Filter>,
+    timeout: std::time::Duration,
+) -> (Vec<Event>, bool) {
+    let mut reads = tokio::task::JoinSet::new();
+    for relay in client.relays().await.into_values() {
+        if relay.is_connected() {
+            let filters = filters.clone();
+            reads.spawn(async move { fetch_page_of(&relay, filters, timeout).await });
+        }
+    }
+    let mut finished = !reads.is_empty();
+    let (mut seen, mut out) = (std::collections::HashSet::new(), Vec::new());
+    while let Some(got) = reads.join_next().await {
+        match got {
+            Ok(Ok(events)) => {
+                for e in events {
+                    if seen.insert(e.id) {
+                        out.push(e);
+                    }
+                }
+            }
+            _ => finished = false,
+        }
+    }
+    out.sort_by_key(|e| (std::cmp::Reverse(e.created_at), e.id));
+    (out, finished)
+}
+
+/// [`fetch_answered`] for a read that is best effort by design (what anyone may publish, whose
+/// deciding authors are not known in advance): a page that did not finish (a lagged channel, a
+/// relay cut off) is asked again, at most `tries` times, and then what came is taken and
+/// `finished` false is returned for the caller to log as a short read. Never "nothing there"
+/// from a read that failed: the events that came are kept.
+pub async fn fetch_best_effort(
+    client: &Client,
+    filters: Vec<Filter>,
+    timeout: std::time::Duration,
+    tries: usize,
+) -> (Vec<Event>, bool) {
+    // Each filter read as [`read_whole`] reads it, at most its limit: `finished` means whole, never
+    // a page as full as a relay gives. Within `timeout` times `tries` for each: a relay that never
+    // finishes holds a best-effort read no longer than that.
+    let (mut seen, mut out, mut whole) = (std::collections::HashSet::new(), Vec::new(), true);
+    let budget = timeout * tries.max(1) as u32;
+    for f in filters {
+        let most = f.limit.unwrap_or(500).max(1);
+        let base = f.remove_limit();
+        let started = std::time::Instant::now();
+        let mut done = false;
+        while let Some(left) = budget.checked_sub(started.elapsed()) {
+            match tokio::time::timeout(left, read_whole(client, &base, most, 64 << 20)).await {
+                Ok(Ok(read)) => {
+                    out.extend(read.events.into_iter().filter(|e| seen.insert(e.id)));
+                    done = read.finished;
+                    break;
+                }
+                Ok(Err(e)) => tracing::debug!("best-effort read asked again: {e}"),
+                Err(_) => break,
+            }
+        }
+        whole &= done;
+    }
+    out.sort_by_key(|e| (std::cmp::Reverse(e.created_at), e.id));
+    (out, whole)
+}
+
+/// [`fetch_answered`], `Err` unless every connected relay sent its EOSE: one page of a walk that
+/// pages on by `until` (it does not tell a page a relay cut at its cap from a short one; the walk's
+/// next page does).
+pub async fn fetch_eose(
+    client: &Client,
+    filters: Vec<Filter>,
+    timeout: std::time::Duration,
+) -> Result<Vec<Event>, Error> {
+    match fetch_answered(client, filters, timeout).await {
+        (events, true) => Ok(events),
+        (_, false) => Err(Error::Nostr(
+            "relay read not finished: a relay did not answer whole, or none is connected".into(),
+        )),
+    }
+}
+
+/// All that every connected relay holds for `filter`, at most its limit: `Err` unless
+/// [`read_whole`] finished, so a page as full as a relay gives is "more may exist", never all.
+/// `filter` must ask with a limit.
+pub async fn fetch_whole(
+    client: &Client,
+    filter: Filter,
+    _timeout: std::time::Duration,
+) -> Result<Vec<Event>, Error> {
+    let Some(limit) = filter.limit else {
+        return Err(Error::Nostr("a whole read asks with a limit".into()));
+    };
+    let read = read_whole(client, &filter.remove_limit(), limit.max(1), 64 << 20).await?;
+    if !read.finished {
+        return Err(Error::Nostr(format!(
+            "relay read not finished: {} read and more may exist",
+            read.events.len()
+        )));
+    }
+    let mut events = read.events;
+    events.sort_by_key(|e| (std::cmp::Reverse(e.created_at), e.id));
+    Ok(events)
+}
+
+/// The events of subscription `id` from `rx` until its EOSE: `Err` if the relay closed it, the
+/// connection went, `rx` lagged or closed, or `timeout` passed first.
+async fn read_page(
+    rx: &mut tokio::sync::broadcast::Receiver<nostr_sdk::pool::RelayNotification>,
+    id: &SubscriptionId,
+    timeout: std::time::Duration,
+) -> Result<Vec<Event>, Error> {
+    use nostr_sdk::{pool::RelayNotification, RelayMessage, RelayStatus};
+    use tokio::sync::broadcast::error::RecvError;
+    let cut = |why: String| Error::Nostr(format!("relay read not finished: {why}"));
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut events = Vec::new();
+    loop {
+        let n = match tokio::time::timeout_at(deadline, rx.recv()).await {
+            Err(_) => return Err(cut("timed out before EOSE".into())),
+            Ok(Err(RecvError::Lagged(n))) => return Err(cut(format!("{n} notifications lost"))),
+            Ok(Err(RecvError::Closed)) => return Err(cut("the relay's notifications ended".into())),
+            Ok(Ok(n)) => n,
+        };
+        match n {
+            RelayNotification::Message { message } => match message {
+                RelayMessage::Event { subscription_id, event } if subscription_id == *id => {
+                    events.push(*event)
+                }
+                RelayMessage::EndOfStoredEvents(s) if s == *id => return Ok(events),
+                RelayMessage::Closed { subscription_id, message } if subscription_id == *id => {
+                    return Err(cut(format!("the relay closed it: {message}")))
+                }
+                _ => (),
+            },
+            RelayNotification::RelayStatus { status } => {
+                if matches!(status, RelayStatus::Disconnected | RelayStatus::Terminated) {
+                    return Err(cut("the connection went".into()));
+                }
+            }
+            RelayNotification::Shutdown => return Err(cut("shut down".into())),
+            _ => (),
+        }
     }
 }
 
@@ -1038,6 +1343,41 @@ pub struct CustodyLotteryReveal {
     /// Timestamp.
     #[serde(skip)]
     pub timestamp: u64,
+
+    /// The event's author (x-only, hex).
+    #[serde(skip)]
+    pub author: String,
+}
+
+impl CustodyLotteryReveal {
+    /// Whether this is `member`'s own reveal of `preimage` in `ledger_id`
+    /// (vectors/reveal_author.json): authored by one of `keys` (the member's operator key, or a
+    /// delegate its own advertisements name), its content signed by `member` over
+    /// [`custody_lottery_reveal_digest`], for this ledger, of this preimage. A reveal naming the
+    /// member under anyone else's key, or of another preimage, is not: a stranger's would stop the
+    /// member revealing.
+    pub fn is_own(
+        &self,
+        member: &bitcoin::secp256k1::PublicKey,
+        keys: &[nostr_sdk::PublicKey],
+        ledger_id: &str,
+        preimage: &[u8],
+    ) -> bool {
+        use bitcoin::secp256k1::{schnorr, Message, Secp256k1};
+        let by = keys.iter().any(|k| k.to_hex() == self.author);
+        let named = self.member_pubkey.eq_ignore_ascii_case(&hex::encode(member.serialize()));
+        let same = hex::decode(&self.preimage_hex).is_ok_and(|p| p == preimage);
+        let signed = hex::decode(&self.signature)
+            .ok()
+            .and_then(|b| schnorr::Signature::from_slice(&b).ok())
+            .is_some_and(|sig| {
+                let msg = Message::from_digest(custody_lottery_reveal_digest(ledger_id, preimage));
+                Secp256k1::verification_only()
+                    .verify_schnorr(&sig, &msg, &member.x_only_public_key().0)
+                    .is_ok()
+            });
+        by && named && same && signed && self.ledger_id == ledger_id
+    }
 }
 
 /// The digest a custody-lottery reveal's signature covers:
@@ -2854,12 +3194,7 @@ impl NostrTransport {
             filter = filter.authors([self.keys.public_key(), self.operator_author_pubkey()?]);
         }
         let relay = self.history_client.relay(url).await.map_err(of_relay)?;
-        let events = relay
-            .fetch_events(
-                vec![filter],
-                std::time::Duration::from_secs(15),
-                nostr_sdk::FilterOptions::ExitOnEOSE,
-            )
+        let events = fetch_page(&relay, filter, std::time::Duration::from_secs(15))
             .await
             .map_err(|e| Error::Nostr(format!("{url}: {e}")))?;
         let carried = events.iter().map(|e| BASE64.decode(&e.content).unwrap_or_default());
@@ -2997,6 +3332,38 @@ impl NostrTransport {
     ) -> Result<String, Error> {
         self.send_ledger_request_ext(ledger_id, action, params, None)
             .await
+    }
+
+    /// The signed event [`Self::send_ledger_request`] would send, not sent: to send again as it is
+    /// (a resend of one request is one event, with one id), by [`Self::send_signed_ledger_request`].
+    pub fn signed_ledger_request(
+        &self,
+        ledger_id: &str,
+        action: &str,
+        params: serde_json::Value,
+    ) -> Result<Event, Error> {
+        let content = serde_json::to_string(&params)
+            .map_err(|e| Error::Serialization(format!("Failed to serialize params: {}", e)))?;
+        EventBuilder::new(Kind::Custom(KIND_LEDGER_REQUEST), &content)
+            .tag(Tag::custom(
+                TagKind::SingleLetter(TAG_LEDGER_REQ),
+                [ledger_id],
+            ))
+            .tag(Tag::custom(TagKind::custom("action"), [action]))
+            .sign_with_keys(&self.keys)
+            .map_err(|e| Error::Nostr(format!("Failed to sign event: {}", e)))
+    }
+
+    /// Send `event`, a ledger request on `ledger_id` signed by [`Self::signed_ledger_request`],
+    /// listening for its answer first; returns its event id.
+    pub async fn send_signed_ledger_request(&self, ledger_id: &str, event: Event) -> Result<String, Error> {
+        let event_id = event.id.to_hex();
+        self.await_from(&event_id, ledger_id);
+        self.subscribe_to_response(&event_id).await?;
+        self.send_event_with_timeout(event)
+            .await
+            .map_err(|e| Error::Nostr(format!("Failed to send request: {}", e)))?;
+        Ok(event_id)
     }
 
     /// Like `send_ledger_request` but with a DEP-04 subkey delegation
@@ -3481,19 +3848,20 @@ impl NostrTransport {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
+        // Read whole: a read that came back short dated ours `now`, tied with a list published
+        // this second, and the relay kept whichever id is lower.
         let prior = {
-            let our_pk = self.keys.public_key();
             let filter = Filter::new()
                 .kind(Kind::Custom(KIND_SUBKEY_LIST))
-                .author(our_pk)
-                .limit(1);
-            let evs = self
-                .client
-                .fetch_events(vec![filter], Some(std::time::Duration::from_secs(3)))
+                .author(self.keys.public_key())
+                .limit(20);
+            // Replaceable (Kind 10301): a relay holds one per author, so no cap cuts it, and an
+            // answer with its EOSE is all there is (a relay that keeps older ones gives the
+            // newest first).
+            let evs = fetch_eose(&self.client, vec![filter], std::time::Duration::from_secs(5))
                 .await
-                .ok();
-            evs.and_then(|e| e.iter().map(|x| x.created_at.as_u64()).max())
-                .unwrap_or(0)
+                .map_err(|e| Error::Nostr(format!("the previous subkey list unread: {e}")))?;
+            evs.iter().map(|x| x.created_at.as_u64()).max().unwrap_or(0)
         };
         let created_at = std::cmp::max(now, prior + 1);
 
@@ -3524,9 +3892,9 @@ impl NostrTransport {
             .author(author)
             .limit(1);
 
-        let events = self
-            .client
-            .fetch_events(vec![filter], Some(std::time::Duration::from_secs(5)))
+        // Whole or not at all: a short read is "no list", every revocation dropped.
+        // Replaceable: one per author, see `publish_subkey_list`.
+        let events = fetch_eose(&self.client, vec![filter.limit(20)], std::time::Duration::from_secs(5))
             .await
             .map_err(|e| Error::Nostr(format!("Failed to fetch subkey list: {}", e)))?;
 
@@ -4081,23 +4449,27 @@ impl NostrTransport {
             signature: hex::encode(signature),
             event_id: String::new(),
             timestamp: 0,
+            author: String::new(),
         };
 
         let content = serde_json::to_string(&reveal)
             .map_err(|e| Error::Serialization(format!("Failed to serialize reveal: {}", e)))?;
 
-        let event = EventBuilder::new(Kind::Custom(KIND_CUSTODY_LOTTERY_REVEAL), &content)
-            .tag(Tag::custom(
-                TagKind::SingleLetter(TAG_LEDGER_ID),
-                [ledger_tag(ledger_id)],
-            ))
-            .tag(Tag::custom(
-                TagKind::SingleLetter(TAG_LEDGER_REQ),
-                [ledger_id],
-            ))
-            .tag(Tag::custom(TagKind::custom("member"), [member_pubkey_hex]))
-            .sign_with_keys(&self.keys)
-            .map_err(|e| Error::Nostr(format!("Failed to sign reveal event: {}", e)))?;
+        let builder = custody_lottery_reveal_builder(ledger_id, member_pubkey_hex, &content);
+        // Authored by the member's operator key (DEP-06 §Phase 3), as cl-deposits publishes it: a
+        // reader asks for each disputant's reveal by that key, and one under our messaging key is
+        // found by nobody's name, so a stranger's crowded second hid it.
+        let ours = hex::decode(member_pubkey_hex)
+            .ok()
+            .filter(|b| b.len() == 33)
+            .is_some_and(|b| self.operator_author_pubkey().is_ok_and(|o| o.to_bytes()[..] == b[1..]));
+        let event = if ours {
+            self.sign_as_operator(builder).await?
+        } else {
+            builder
+                .sign_with_keys(&self.keys)
+                .map_err(|e| Error::Nostr(format!("Failed to sign reveal event: {}", e)))?
+        };
 
         let event_id = event.id.to_hex();
 
@@ -4129,34 +4501,121 @@ impl NostrTransport {
         &self,
         ledger_id: &str,
     ) -> Result<Vec<CustodyLotteryReveal>, Error> {
+        Ok(self.read_custody_lottery_reveals(ledger_id, &[]).await.reveals)
+    }
+
+    /// The reveals of `ledger_id` (DEP-06 §Phase 3: a reveal is authored by its member's operator
+    /// key). Each of `authors` (the disputants) is read by name, and by the delegate key its own
+    /// operator-signed advertisements name (Kind 39100 `delegate_pubkey`), under which
+    /// deposits-rust published reveals before they were authored by the operator key: that read
+    /// decides, a stranger's crowded second neither holds it nor hides from it. Everyone's under
+    /// the tag is read too, best effort: it can only add a reveal, and is whole or not
+    /// (`everyone_whole`).
+    pub async fn read_custody_lottery_reveals(
+        &self,
+        ledger_id: &str,
+        authors: &[nostr_sdk::PublicKey],
+    ) -> RevealRead {
+        let kind = Kind::Custom(KIND_CUSTODY_LOTTERY_REVEAL);
+        let mut out = RevealRead::default();
+        let mut delegates: Vec<(nostr_sdk::PublicKey, nostr_sdk::PublicKey)> = Vec::new();
+        // Each disputant's advertisements by themselves, each with its own bound: read together, a
+        // co-disputant's thousand newer ads pushed another's older one, naming its delegate, past
+        // the bound (the reviewer, 5f9e6a6). One's own heap buries only one's own.
+        let mut ads_failed: Vec<nostr_sdk::PublicKey> = Vec::new();
+        for a in authors {
+            let ads = Filter::new().kind(Kind::Custom(KIND_LEDGER_ADVERTISE)).author(*a);
+            match read_whole(&self.client, &ads, ADS_PER_DISPUTANT, 16 << 20).await {
+                Ok(read) => {
+                    for e in read.events.into_iter().filter(|e| e.pubkey == *a) {
+                        // Only its `delegate_pubkey` (33-byte hex), whatever else the ad holds.
+                        let ad = serde_json::from_str::<serde_json::Value>(&e.content).ok();
+                        let d = (ad.as_ref().and_then(|a| a.get("delegate_pubkey")))
+                            .and_then(|d| d.as_str())
+                            .and_then(|d| hex::decode(d).ok())
+                            .filter(|b| b.len() == 33)
+                            .and_then(|b| nostr_sdk::PublicKey::from_slice(&b[1..]).ok());
+                        if let Some(d) = d.filter(|d| !delegates.contains(&(*a, *d))) {
+                            delegates.push((*a, d));
+                        }
+                    }
+                    // more than its bound: its own loss
+                }
+                Err(e) => {
+                    ads_failed.push(*a);
+                    tracing::warn!("advertisements of disputant {a} unread: {e}");
+                }
+            }
+        }
+        for a in authors {
+            let mut names = vec![*a];
+            names.extend(delegates.iter().filter(|(o, _)| o == a).map(|(_, d)| *d));
+            let (reveals, cut) = self.read_custody_lottery_reveals_by(ledger_id, &names).await;
+            // An unread advertisement may name a delegate this read missed.
+            if cut || ads_failed.contains(a) {
+                out.unheard.push(*a);
+            }
+            out.reveals.extend(reveals);
+        }
         let filters = vec![
             Filter::new()
-                .kind(Kind::Custom(KIND_CUSTODY_LOTTERY_REVEAL))
-                .custom_tag(TAG_LEDGER_ID, [ledger_tag(ledger_id)]),
-            Filter::new()
-                .kind(Kind::Custom(KIND_CUSTODY_LOTTERY_REVEAL))
-                .custom_tag(TAG_LEDGER_REQ, [ledger_id]),
+                .kind(kind)
+                .custom_tag(TAG_LEDGER_ID, [ledger_tag(ledger_id)])
+                .limit(500),
+            Filter::new().kind(kind).custom_tag(TAG_LEDGER_REQ, [ledger_id]).limit(500),
         ];
+        let (wide, finished) =
+            fetch_best_effort(&self.client, filters, std::time::Duration::from_secs(10), 3).await;
+        out.everyone_whole = finished;
+        let held: std::collections::HashSet<String> =
+            out.reveals.iter().map(|r| r.event_id.clone()).collect();
+        let more = Self::reveals_of(ledger_id, &wide);
+        out.reveals.extend(more.into_iter().filter(|r| !held.contains(&r.event_id)));
+        out
+    }
 
-        let events = self
-            .client
-            .fetch_events(filters, Some(std::time::Duration::from_secs(10)))
-            .await
-            .map_err(|e| Error::Nostr(format!("Failed to fetch reveals: {}", e)))?;
+    /// The reveals of `ledger_id` under each of `names`, by `d` and by `l`; second: whether one of
+    /// those reads failed (cut, or no relay answered). One that reached its cap is not "failed".
+    pub async fn read_custody_lottery_reveals_by(
+        &self,
+        ledger_id: &str,
+        names: &[nostr_sdk::PublicKey],
+    ) -> (Vec<CustodyLotteryReveal>, bool) {
+        let kind = Kind::Custom(KIND_CUSTODY_LOTTERY_REVEAL);
+        let (mut events, mut cut) = (Vec::new(), false);
+        for a in names {
+            for f in [
+                Filter::new().kind(kind).author(*a).custom_tag(TAG_LEDGER_REQ, [ledger_id]),
+                Filter::new().kind(kind).author(*a).custom_tag(TAG_LEDGER_ID, [ledger_tag(ledger_id)]),
+            ] {
+                match read_whole(&self.client, &f, ANSWERS_PER_MEMBER, ANSWER_BYTES_PER_MEMBER).await
+                {
+                    Ok(read) => events.extend(read.events),
+                    Err(e) => {
+                        cut = true;
+                        tracing::warn!("reveals of {} by {a}: {e}", &ledger_id[..16.min(ledger_id.len())]);
+                    }
+                }
+            }
+        }
+        (Self::reveals_of(ledger_id, &events), cut)
+    }
 
+    fn reveals_of(ledger_id: &str, events: &[Event]) -> Vec<CustodyLotteryReveal> {
+        let mut seen = std::collections::HashSet::new();
         let mut reveals = Vec::new();
-        for event in events.iter() {
+        for event in events.iter().filter(|e| seen.insert(e.id)) {
             if let Ok(mut reveal) = serde_json::from_str::<CustodyLotteryReveal>(&event.content) {
                 if reveal.ledger_id != ledger_id {
                     continue;
                 }
                 reveal.event_id = event.id.to_hex();
                 reveal.timestamp = event.created_at.as_u64();
+                reveal.author = event.pubkey.to_hex();
                 reveals.push(reveal);
             }
         }
-
-        Ok(reveals)
+        reveals
     }
 
     /// The signed rotations published for `ledger_id` (Kind 9107, DEP-03
@@ -4170,10 +4629,15 @@ impl NostrTransport {
                 .kind(Kind::Custom(KIND_ROTATION_TX))
                 .custom_tag(TAG_LEDGER_REQ, [ledger_id]),
         ];
-        let events = self
-            .client
-            .fetch_events(filters, Some(std::time::Duration::from_secs(10)))
-            .await
+        // Best effort (the gate's row): a rotation missed is a candidate not tried this pass.
+        let filters = filters.into_iter().map(|f| f.limit(500)).collect();
+        let (events, finished) =
+            fetch_best_effort(&self.client, filters, std::time::Duration::from_secs(10), 3).await;
+        if !finished {
+            tracing::warn!("rotations of {}: read short", &ledger_id[..16.min(ledger_id.len())]);
+        }
+        let events: Result<Vec<Event>, Error> = Ok(events);
+        let events = events
             .map_err(|e| Error::Nostr(format!("Failed to fetch rotations: {}", e)))?;
         Ok(events
             .iter()
@@ -4459,14 +4923,27 @@ impl NostrTransport {
         Ok(self.keys.public_key())
     }
 
-    /// Build + sign an event as the operator (signer when wired, else
-    /// `self.keys`). Same path `publish_ledger_advertisement` uses, factored so
-    /// ad retractions are authored by the identical key.
+    /// Build + sign an event as the operator: with the signer when one is wired (the daemon sets
+    /// one at init). Without one, with `self.keys` ONLY while no operator key is set, or the one set
+    /// is `self.keys`'s (a wallet, a tool, a test transport: its own key is the operator's);
+    /// an operator set to another key and no signer is an error, never an event under the wrong
+    /// key (finding 110). Same path `publish_ledger_advertisement` uses, factored so ad retractions
+    /// are authored by the identical key. Test: `sign_as_operator_tests`.
     async fn sign_as_operator(&self, builder: EventBuilder) -> Result<Event, Error> {
         #[cfg(feature = "signer")]
         {
             if let Some(signer) = self.signer.lock().ok().and_then(|g| g.clone()) {
                 return sign_with(&*signer, builder);
+            }
+        }
+        // No signer: only if our own key is the operator's (a wallet, a tool, a test transport).
+        // A daemon whose operator is another key and signs under its messaging key publishes,
+        // say, a reveal nobody finds by the operator's name (finding 110): an error, not that.
+        if let Some(op) = *self.operator_pubkey.lock().unwrap() {
+            if op != self.keys.public_key() {
+                return Err(Error::Nostr(
+                    "no operator signer: refusing to sign as the operator with another key".into(),
+                ));
             }
         }
         builder
@@ -4883,10 +5360,19 @@ impl NostrTransport {
                 SingleLetterTag::lowercase(Alphabet::O),
                 [operator_pubkey_hex],
             );
-        let events = self
-            .client
-            .fetch_events(vec![filter], Some(std::time::Duration::from_secs(10)))
-            .await
+        // A ledger left out is one a fraud proof is not acted on for.
+        let (events, finished) = fetch_best_effort(
+            &self.client,
+            vec![filter.limit(500)],
+            std::time::Duration::from_secs(10),
+            3,
+        )
+        .await;
+        if !finished {
+            tracing::warn!("ledgers operated by {}: read short", &operator_pubkey_hex[..16.min(operator_pubkey_hex.len())]);
+        }
+        let events: Result<Vec<Event>, Error> = Ok(events);
+        let events = events
             .map_err(|e| Error::Nostr(format!("Failed to fetch advertisements: {}", e)))?;
         let mut ids: Vec<String> = Vec::new();
         for event in events.iter() {
@@ -5411,12 +5897,10 @@ impl NostrTransport {
             }
 
             let asked = std::time::Instant::now();
-            let events = self
-                .history_client
-                .fetch_events(vec![filter], Some(TIMEOUT))
-                .await
-                .map_err(|e| Error::Nostr(format!("Failed to fetch events: {}", e)))?;
-            in_time &= asked.elapsed() < TIMEOUT;
+            // A page that did not end in EOSE is not whole, however fast it came.
+            let (events, answered) =
+                fetch_answered(&self.history_client, vec![filter], TIMEOUT).await;
+            in_time &= answered && asked.elapsed() < TIMEOUT;
 
             if events.is_empty() {
                 break;
@@ -6639,7 +7123,9 @@ impl NostrTransport {
                         "Gift unwrap: the rumor names another sender than its seal".to_string(),
                     ));
                 }
-                let real_sender = seal_pubkey_hex.to_string();
+                // the key written one way: the denylist and the authorisation checks look the
+                // sender up as text
+                let real_sender = seal_pubkey.to_hex();
                 let content = rumor["content"].as_str().unwrap_or("").to_string();
                 tracing::debug!(
                     "Gift-unwrapped request from {}...",
@@ -7094,6 +7580,28 @@ mod batch_tag_tests {
 }
 
 #[cfg(test)]
+mod sign_as_operator_tests {
+    use super::*;
+
+    /// No signer: our own key while no operator is set, or the one set is ours; an error when the
+    /// operator is another key.
+    #[tokio::test]
+    async fn without_a_signer_only_our_own_key_signs_as_the_operator() {
+        let secp = bitcoin::secp256k1::Secp256k1::new();
+        let ours = bitcoin::secp256k1::SecretKey::from_slice(&[7; 32]).unwrap();
+        let other = bitcoin::secp256k1::SecretKey::from_slice(&[8; 32]).unwrap();
+        let t = NostrTransport::new(ours, Vec::new()).await.unwrap();
+        let note = || EventBuilder::text_note("x");
+        let e = t.sign_as_operator(note()).await.unwrap();
+        assert_eq!(e.pubkey, t.keys.public_key(), "no operator set: our own key");
+        t.set_operator_pubkey(bitcoin::secp256k1::PublicKey::from_secret_key(&secp, &ours));
+        assert_eq!(t.sign_as_operator(note()).await.unwrap().pubkey, t.keys.public_key());
+        t.set_operator_pubkey(bitcoin::secp256k1::PublicKey::from_secret_key(&secp, &other));
+        assert!(t.sign_as_operator(note()).await.is_err(), "another operator, no signer");
+    }
+}
+
+#[cfg(test)]
 mod custody_lottery_reveal_tests {
     use super::*;
 
@@ -7110,6 +7618,7 @@ mod custody_lottery_reveal_tests {
             signature: "ff".repeat(64),
             event_id: "should-not-serialize".into(),
             timestamp: 999,
+            author: "not-serialized".into(),
         };
 
         let json = serde_json::to_string(&r).unwrap();
@@ -7417,5 +7926,77 @@ mod ledger_req_filter_tests {
             got.sort();
             assert_eq!(got, want, "n={}", n);
         }
+    }
+}
+
+#[cfg(test)]
+mod read_page_tests {
+    use super::*;
+    use nostr_sdk::{pool::RelayNotification, RelayMessage, RelayStatus};
+    use tokio::sync::broadcast;
+
+    fn event(n: u64) -> Event {
+        EventBuilder::new(Kind::Custom(KIND_LEDGER_UPDATE), n.to_string())
+            .sign_with_keys(&Keys::generate())
+            .unwrap()
+    }
+    fn of(id: &SubscriptionId, e: Event) -> RelayNotification {
+        RelayNotification::Message { message: RelayMessage::event(id.clone(), e) }
+    }
+    fn eose(id: &SubscriptionId) -> RelayNotification {
+        RelayNotification::Message { message: RelayMessage::eose(id.clone()) }
+    }
+    const T: std::time::Duration = std::time::Duration::from_millis(300);
+
+    /// A page is what came before its EOSE; another subscription's EOSE ends nothing.
+    #[tokio::test]
+    async fn a_page_ends_at_its_own_eose() {
+        let (tx, mut rx) = broadcast::channel(64);
+        let (id, other) = (SubscriptionId::generate(), SubscriptionId::generate());
+        tx.send(of(&id, event(1))).unwrap();
+        tx.send(eose(&other)).unwrap();
+        tx.send(of(&other, event(9))).unwrap();
+        tx.send(of(&id, event(2))).unwrap();
+        tx.send(eose(&id)).unwrap();
+        let got = read_page(&mut rx, &id, T).await.unwrap();
+        assert_eq!(got.iter().map(|e| e.content.as_str()).collect::<Vec<_>>(), ["1", "2"]);
+    }
+
+    /// Each way a page can end without its EOSE is no answer. Lagging was the pool's: its fetch
+    /// said Ok with what had come.
+    #[tokio::test]
+    async fn a_page_without_its_eose_is_no_answer() {
+        let id = SubscriptionId::generate();
+        let cases: Vec<(&str, Vec<RelayNotification>)> = vec![
+            ("nothing came", vec![]),
+            ("events, no EOSE", vec![of(&id, event(1)), of(&id, event(2))]),
+            ("disconnected", vec![of(&id, event(1)), RelayNotification::RelayStatus { status: RelayStatus::Disconnected }]),
+            ("terminated", vec![RelayNotification::RelayStatus { status: RelayStatus::Terminated }]),
+            ("shut down", vec![of(&id, event(1)), RelayNotification::Shutdown]),
+            ("closed by the relay", vec![RelayNotification::Message {
+                message: RelayMessage::closed(id.clone(), "error: too many"),
+            }]),
+        ];
+        for (what, sent) in cases {
+            let (tx, mut rx) = broadcast::channel(64);
+            for n in sent {
+                tx.send(n).unwrap();
+            }
+            let got = read_page(&mut rx, &id, T).await;
+            assert!(got.is_err(), "{what}: {:?}", got.map(|v| v.len()));
+        }
+        // lagged: more came than the channel holds, EOSE among them
+        let (tx, mut rx) = broadcast::channel(4);
+        for i in 0..10 {
+            tx.send(of(&id, event(i))).unwrap();
+        }
+        tx.send(eose(&id)).unwrap();
+        let got = read_page(&mut rx, &id, T).await;
+        assert!(got.is_err(), "lagged: {:?}", got.map(|v| v.len()));
+        // the channel closed
+        let (tx, mut rx) = broadcast::channel(4);
+        tx.send(of(&id, event(1))).unwrap();
+        drop(tx);
+        assert!(read_page(&mut rx, &id, T).await.is_err(), "closed");
     }
 }

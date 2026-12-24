@@ -137,6 +137,14 @@ impl JoinedCache {
     }
 }
 
+/// What [`Node::fetch_ledger_updates_window`] read.
+pub(crate) struct UpdatesWindow {
+    pub updates: Vec<deposits_core::types::SignedLedgerUpdate>,
+    pub newest_ts: Option<u64>,
+    /// Every page read was finished (EOSE); false when the walk stopped at one that was not.
+    pub whole: bool,
+}
+
 pub(crate) fn plan_reimport_page(
     fresh: usize,
     page_min_ts: Option<u64>,
@@ -187,7 +195,7 @@ pub(crate) fn reimport_reached_tip(
     local_next_seq > 0
         && fetched
             .iter()
-            .any(|u| u.sequence_number == local_next_seq && u.operator_id == *operator)
+            .any(|u| u.sequence_number == local_next_seq && deposits_core::acceptance::same_party(&u.operator_id, operator))
 }
 
 /// The `DisputeAcquire`s a backward reimport walk holds with the whole branch they stand on: each
@@ -209,7 +217,7 @@ pub(crate) fn whole_branches<'h>(
         .filter_map(|u| {
             let (txid, custodian) = super::acquire_binding::acquire_of(u)?;
             let author = u.operator_id;
-            (custodian != *operator).then_some((
+            (!deposits_core::acceptance::same_party(&custodian, operator)).then_some((
                 u,
                 super::acquire_binding::NamedClaim {
                     txid,
@@ -271,7 +279,7 @@ pub(crate) fn foreign_acquire_claims(
     let mut out: Vec<_> =
         super::acquire_binding::acquires_in(fetched, usize::MAX, fallback)
             .into_iter()
-            .filter(|a| a.claim.custodian != *operator && keep(a.vault.as_ref(), &a.claim))
+            .filter(|a| !deposits_core::acceptance::same_party(&a.claim.custodian, operator) && keep(a.vault.as_ref(), &a.claim))
             .map(|a| (a.vault, a.claim))
             .collect();
     out.sort_unstable_by_key(|(v, c)| format!("{v:?} {c:?}"));
@@ -295,7 +303,7 @@ pub(crate) fn acquire_moves_custody_away(
     // moves custody only by the binding judgment with its round bound, under every ruleset.
     super::acquire_binding::acquires_in(fetched, usize::MAX, fallback)
         .iter()
-        .filter(|a| a.claim.custodian != *operator)
+        .filter(|a| !deposits_core::acceptance::same_party(&a.claim.custodian, operator))
         .any(|a| {
             if a.min_round > 0 {
                 a.vault.as_ref().is_some_and(|v| {
@@ -549,11 +557,12 @@ impl Node {
                     [crate::nostr::ledger_tag(ledger_id.as_str())],
                 );
 
-            let events = match self
-                .nostr
-                .fetch_client()
-                .fetch_events(vec![filter], None)
-                .await
+            let events = match crate::nostr::fetch_eose(
+                self.nostr.fetch_client(),
+                vec![filter],
+                std::time::Duration::from_secs(60),
+            )
+            .await
             {
                 Ok(events) => events,
                 Err(e) => {
@@ -607,6 +616,12 @@ impl Node {
                     // the operator's signature is in the chain hash: another is another link
                     && a.operator_signature == b.operator_signature
             });
+
+            // What a relay sent: a parity copy is the update it copies, under the key the ledger's
+            // records name (`one_per_update`). Read as it came, a relay that holds a ledger's
+            // updates only as copies gave no chain signed by the opener's 33 bytes: "No valid chain
+            // found", and the ledger was marked tried and never imported.
+            let updates = deposits_core::acceptance::one_per_update(updates);
 
             // Find LedgerOpen to get metadata
             let ledger_open = ledger_open_of(&updates, ledger_id);
@@ -751,17 +766,20 @@ impl Node {
     ) -> Vec<deposits_core::types::SignedLedgerUpdate> {
         self.fetch_ledger_updates_window(ledger_id, op_types, None)
             .await
-            .0
+            .updates
     }
 
     /// The paginated fetch, from `since` (a `created_at`, inclusive) when given, else the
-    /// whole chain; also the newest `created_at` seen.
+    /// whole chain; also the newest `created_at` seen, and whether every page it read was
+    /// finished (`whole`): a walk cut at a page a relay did not finish is no answer to "is that
+    /// all". (The page cap, [`Self::RELAY_FETCH_MAX_PAGES`], is a bound its callers know of: a
+    /// long ledger's whole walk ends there by design, beside the `t`-filtered reads.)
     pub(crate) async fn fetch_ledger_updates_window(
         &self,
         ledger_id: &str,
         op_types: &[u8],
         since: Option<u64>,
-    ) -> (Vec<deposits_core::types::SignedLedgerUpdate>, Option<u64>) {
+    ) -> UpdatesWindow {
         use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
         use deposits_core::TlvDecode;
         use nostr_sdk::{Filter, Kind, Timestamp};
@@ -790,6 +808,7 @@ impl Node {
         let mut pages = 0u32;
         let mut stalls = 0u32;
         let mut newest_ts: Option<u64> = None;
+        let mut whole = true;
 
         loop {
             let mut filter = Filter::new()
@@ -812,12 +831,18 @@ impl Node {
                 filter = filter.since(Timestamp::from(ts));
             }
 
-            let events = match client
-                .fetch_events(vec![filter], Some(std::time::Duration::from_secs(15)))
-                .await
+            let events = match crate::nostr::fetch_eose(
+                client,
+                vec![filter],
+                std::time::Duration::from_secs(15),
+            )
+            .await
             {
                 Ok(e) => e,
-                Err(_) => break,
+                Err(_) => {
+                    whole = false;
+                    break;
+                }
             };
             if events.is_empty() {
                 break;
@@ -857,7 +882,8 @@ impl Node {
         // a parity copy is the update it copies: no reader picks the copy
         // a window need not hold the LedgerOpen: what the replica seats names the forms, as a whole read's
         let seats = self.held_seats(ledger_id);
-        (deposits_core::acceptance::one_per_update_from(all, &seats), newest_ts)
+        let updates = deposits_core::acceptance::one_per_update_from(all, &seats);
+        UpdatesWindow { updates, newest_ts, whole }
     }
 
     /// Whether a backward reimport walk of `ledger_id` holds, whole, the branch of a winner that
@@ -1106,11 +1132,12 @@ impl Node {
                 filter = filter.until(Timestamp::from(ts));
             }
 
-            let events = self
-                .nostr
-                .fetch_client()
-                .fetch_events(vec![filter], Some(std::time::Duration::from_secs(15)))
-                .await
+            let events = crate::nostr::fetch_eose(
+                self.nostr.fetch_client(),
+                vec![filter],
+                std::time::Duration::from_secs(15),
+            )
+            .await
                 .map_err(|e| Error::Protocol(format!("Failed to fetch: {}", e)))?;
 
             if events.is_empty() {
@@ -1175,7 +1202,7 @@ impl Node {
             if let (Some(height), Some(down_to)) = (ends_at_our_tip, resumed_at.or(page_min_ts)) {
                 let behind = local_operator.is_some_and(|op| {
                     (walk.updates().iter())
-                        .any(|u| u.operator_id == op && u.sequence_number > local_tip_seq)
+                        .any(|u| deposits_core::acceptance::same_party(&u.operator_id, &op) && u.sequence_number > local_tip_seq)
                 });
                 match self.walk_passed_our_tip(ledger_id, height, down_to, behind).await {
                     Some(true) => break,
@@ -1806,18 +1833,19 @@ impl Node {
             if let Some(ts) = until_ts {
                 filter = filter.until(Timestamp::from(ts));
             }
-            let events = self
-                .nostr
-                .fetch_client()
-                .fetch_events(vec![filter], Some(std::time::Duration::from_secs(15)))
-                .await
-                .map_err(|e| {
-                    self.handler.own_ledger_unreadable(
-                        ledger_id,
-                        format!("its relays could not be read ({e}); ask again shortly"),
-                    );
-                    Error::Protocol(format!("catch_up fetch: {}", e))
-                })?;
+            let events = crate::nostr::fetch_eose(
+                self.nostr.fetch_client(),
+                vec![filter],
+                std::time::Duration::from_secs(15),
+            )
+            .await
+            .map_err(|e| {
+                self.handler.own_ledger_unreadable(
+                    ledger_id,
+                    format!("its relays could not be read ({e}); ask again shortly"),
+                );
+                Error::Protocol(format!("catch_up fetch: {}", e))
+            })?;
             if events.is_empty() {
                 break;
             }
@@ -3760,6 +3788,11 @@ mod pagination_tests {
         assert!(reimport_reached_tip(&fetched, 67_860, &operator));
         // No local ledger: walk the whole chain.
         assert!(!reimport_reached_tip(&fetched, 0, &operator));
+        // nor does it matter which form of the operator's key the relay's copy names (DEP-02)
+        let mut other = operator.serialize();
+        other[0] ^= 1;
+        let other = bitcoin::secp256k1::PublicKey::from_slice(&other).unwrap();
+        assert!(reimport_reached_tip(&fetched, 67_860, &other));
     }
 
     /// A view is dropped for a rebuild from genesis only when the fetch can

@@ -493,6 +493,7 @@ impl Reader {
             let Some(b) = first.filter(|_| one) else {
                 break;
             };
+            let seated = crate::acceptance::as_seated(&ledger.state, &b.u);
             // (An update refused by the rules leaves the state as it was.)
             if take_step(ledger, &b.u, true).is_err() {
                 self.examined.refused.insert(b.encoding);
@@ -510,7 +511,7 @@ impl Reader {
             // there at first)
             self.writers.insert(x_only(&b.u.operator_id));
             self.writers.extend(names(&b.u).map(|k| x_only(&k)));
-            ledger.history.push(b.u.clone());
+            ledger.history.push(seated.unwrap_or_else(|| b.u.clone()));
         }
         if placed {
             let on_chain = &self.on_chain;
@@ -638,13 +639,16 @@ impl Reader {
                 self.writers.insert(x_only(&u.operator_id));
                 self.writers.extend(names(u).map(|k| x_only(&k)));
             }
-            self.turns = vec![0; l.history.len()];
+            // by chain hash, the first to come: the chain holds an update as its state seats its keys,
+            // which need not be how it was given
+            let mut turns: Vec<Option<usize>> = vec![None; l.history.len()];
             for b in &all {
                 let at = self.on_chain.get(&b.hash).and_then(|i| i.checked_sub(settled));
-                if let Some(i) = at.filter(|i| l.history[*i] == b.u) {
-                    self.turns[i] = b.turn;
+                if let Some(t) = at.and_then(|i| turns.get_mut(i)) {
+                    *t = Some(t.map_or(b.turn, |t| t.min(b.turn)));
                 }
             }
+            self.turns = turns.into_iter().map(|t| t.unwrap_or(0)).collect();
         }
         let on_chain = &self.on_chain;
         all.retain(|b| !on_chain.contains_key(&b.hash));

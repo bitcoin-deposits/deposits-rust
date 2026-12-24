@@ -36,7 +36,7 @@ pub(crate) struct Accusation {
 /// accused signs a new one of those with each update: one unpaid migration had a window for each.
 fn fault_key(b: &FraudBroadcast) -> String {
     use bitcoin::hashes::{sha256, Hash, HashEngine};
-    let whole = || hex::encode(b.proof.proof_hash());
+    let whole = || hex::encode(b.proof.same_fault());
     let FraudEvidence::UncreditedMigration {
         source_notice_update,
         source_qb_update,
@@ -53,6 +53,27 @@ fn fault_key(b: &FraudBroadcast) -> String {
         e.input(&u.chain_hash());
     }
     sha256::Hash::from_engine(e).to_string()
+}
+
+/// The accusations a file holds, each read by itself: one that is not read (a proof filed before
+/// DEP-06 "Hex in a proof is lower-case" with a digit in upper case, say) is lost and said so, and
+/// the others stand. Read as one map, one such entry emptied the file without a word.
+fn read_filed(bytes: &[u8]) -> Vec<Accusation> {
+    let all: HashMap<String, serde_json::Value> = match serde_json::from_slice(bytes) {
+        Ok(all) => all,
+        Err(e) => {
+            tracing::error!("accusations.json is not read, and every accusation it held is lost: {e}");
+            return Vec::new();
+        }
+    };
+    let mut out = Vec::new();
+    for (key, v) in all {
+        match serde_json::from_value::<Accusation>(v) {
+            Ok(a) => out.push(a),
+            Err(e) => tracing::error!("the accusation filed under {key} is not read, and is lost: {e}"),
+        }
+    }
+    out
 }
 
 /// By [`fault_key`]. `None` until read from disk.
@@ -74,13 +95,10 @@ impl crate::node::Node {
         let mut held = self.accusations.lock().unwrap();
         let path = self.accusations_path();
         let map = held.get_or_insert_with(|| {
-            let read: HashMap<String, Accusation> = std::fs::read(&path)
-                .ok()
-                .and_then(|b| serde_json::from_slice(&b).ok())
-                .unwrap_or_default();
+            let read = std::fs::read(&path).map(|b| read_filed(&b)).unwrap_or_default();
             // an older build filed them by proof: of several about one migration the first window counts
             let mut held = HashMap::<String, Accusation>::new();
-            for a in read.into_values() {
+            for a in read {
                 let key = fault_key(&a.broadcast);
                 if held.get(&key).is_none_or(|h| a.until < h.until) {
                     held.insert(key, a);

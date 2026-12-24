@@ -849,6 +849,9 @@ pub struct Node {
     /// Esplora endpoint for chain sync, retained so per-ledger wallets
     /// can build their own clients. Comes from `NodeConfig::electrum_url`.
     pub(crate) electrum_url: String,
+
+    /// DEP-08: the receive_witness nonces spent, kept until their expiry, on disk.
+    pub(crate) receive_nonces: receive_nonces::ReceiveNonces,
 }
 
 impl Node {
@@ -904,6 +907,8 @@ pub(crate) mod second_dispute_tests;
 #[cfg(test)]
 mod acquisition_tests;
 #[cfg(test)]
+mod lapse_tests;
+#[cfg(test)]
 mod expiry_wait_tests;
 #[cfg(test)]
 mod huge_sequence_tests;
@@ -913,6 +918,11 @@ mod named_dispute_tests;
 mod outcome_queue_tests;
 #[cfg(test)]
 mod pending_ids_tests;
+#[cfg(test)]
+mod receive_witness_tests;
+pub(crate) mod receive_nonces;
+#[cfg(test)]
+mod count_bounds_tests;
 #[cfg(test)]
 mod recovery_command_tests;
 #[cfg(test)]
@@ -941,6 +951,8 @@ mod wallet_verify_tests;
 mod rule_break_tests;
 #[cfg(test)]
 mod fork_point_read_tests;
+#[cfg(test)]
+mod cut_read_tests;
 #[cfg(test)]
 mod whole_read_tests;
 #[cfg(test)]

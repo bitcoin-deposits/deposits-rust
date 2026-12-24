@@ -1,0 +1,80 @@
+{
+ "what": "DEP-04, a read that must be whole: a relay a node reads MUST give at least least_cap events per answer to any filter (deposits-rust RELAY_GIVES_AT_LEAST, cl-deposits *least-cap*; decision 72). A page shorter than asked and than least_cap is all the relay holds there; a second of least_cap or more that the relay gives no more of is not read whole; a relay seen giving fewer than least_cap where more existed cannot be read whole. Each case: events of one filter, newer (if given) each in its own second, then in_one_second dated in one second, then older each in its own earlier second; the relay gives at most cap per answer (cap_alone, if given, to an ask for one second alone, with since; cap_after_two, if given, to every answer after its first two); whole: whether a reader may say it read them all.",
+ "least_cap": 20,
+ "cases": [
+  {
+   "name": "a single event",
+   "in_one_second": 1,
+   "older": 0,
+   "cap": 500,
+   "whole": true
+  },
+  {
+   "name": "19 in one second",
+   "in_one_second": 19,
+   "older": 0,
+   "cap": 500,
+   "whole": true
+  },
+  {
+   "name": "20 in one second, a relay giving 20",
+   "in_one_second": 20,
+   "older": 0,
+   "cap": 20,
+   "whole": false
+  },
+  {
+   "name": "20 in one second, a relay giving 500",
+   "in_one_second": 20,
+   "older": 0,
+   "cap": 500,
+   "whole": false
+  },
+  {
+   "name": "300 in one second over one older, cap 99",
+   "in_one_second": 300,
+   "older": 1,
+   "cap": 99,
+   "whole": false
+  },
+  {
+   "name": "300 in one second over one older, cap 500",
+   "in_one_second": 300,
+   "older": 1,
+   "cap": 500,
+   "whole": true
+  },
+  {
+   "name": "40 one a second, cap 20",
+   "in_one_second": 1,
+   "older": 39,
+   "cap": 20,
+   "whole": true
+  },
+  {
+   "name": "40 one a second, a relay giving 19",
+   "in_one_second": 1,
+   "older": 39,
+   "cap": 19,
+   "whole": false
+  },
+  {
+   "name": "5 newer over 40 in one second over one older, the relay giving 25, and 20 to one second alone",
+   "newer": 5,
+   "in_one_second": 40,
+   "older": 1,
+   "cap": 25,
+   "cap_alone": 20,
+   "whole": false
+  },
+  {
+   "name": "5 newer over 40 in one second over one older, the relay giving 25 to its first two answers, then 20",
+   "newer": 5,
+   "in_one_second": 40,
+   "older": 1,
+   "cap": 25,
+   "cap_after_two": 20,
+   "whole": false
+  }
+ ]
+}

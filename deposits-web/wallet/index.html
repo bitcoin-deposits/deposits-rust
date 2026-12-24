@@ -974,29 +974,28 @@ window.copyLnurlAddress = async function(addr) {
 
 // Build a `receive_witness` JSON for an owned deposit if it requires one;
 // returns null otherwise. The wallet signs the dep-17 receive-op preimage with
-// the deposit's key (the same key its `pk(K)` descriptor names). Wire format
-// documented in RECEIVE-WITNESS.md.
-//
-// `transfer_id` is `null` for invoice / on-chain offer creation, and a 32-byte
-// Uint8Array for transfer-release destination authorization (when the wallet
-// is acting as the receiver of an incoming transfer).
-function maybeBuildReceiveWitness(deposit, transfer_id) {
+// the deposit's key (the same key its `pk(K)` descriptor names) for one request
+// on the deposit's ledger and our network (DEP-08 §Receive Authorization):
+// `request` is {kind: 'invoice', amount_msats}, {kind: 'offer', max_sats,
+// min_sats, blocks_valid, descriptor} or {kind: 'transfer', transfer_id}. Good
+// until our tip + 144; the operator takes it once. Throws when the tip is unknown.
+function maybeBuildReceiveWitness(deposit, request) {
   if (!deposit || !deposit.receive_requires_sig) return null;
   const ident = depositIdentity(deposit);
   if (!ident || deposit.key_index === undefined) {
     log('receive_requires_sig set but deposit key missing; cannot sign', 'error');
     return null;
   }
+  if (!(cachedBlockHeight > 0)) throw new Error('Block height unknown: cannot sign a receive witness');
   const secretKey = deriveSecretKey(state.seed, deposit.key_index);
   const publicKey = getCompressedPubkey(secretKey);
   const op = dep17.buildReceiveOp({
     deposit_id: hexToBytes(ident.depositIdHex),
     nonce: dep17.freshOpNonce(),
-    // Phase 3 will add per-deposit nonce/expiry replay protection; until then
-    // expiry is just a forward-looking field. u32 max = "never expires" given
-    // node-side check is `expiry < tip` → false.
-    expiry: 0xFFFFFFFF,
-    transfer_id: transfer_id || undefined,
+    expiry: cachedBlockHeight + 144,
+    ledger_id: hexToBytes(deposit.ledger_id),
+    network: dep17.receiveNetworkName(state.network),
+    request,
   });
   return dep17.signReceiveWitness(op, [{ secretKey, publicKey }]);
 }
@@ -1111,7 +1110,8 @@ if (typeof window !== 'undefined' &&
   window._test = {
     setState: (s) => Object.assign(state, s),
     getState: () => state,
-    maybeBuildReceiveWitness: (d, t) => maybeBuildReceiveWitness(d, t),
+    maybeBuildReceiveWitness: (d, r) => maybeBuildReceiveWitness(d, r),
+    setBlockHeight: (h) => { cachedBlockHeight = h; },
     deriveSecretKey: (seed, i) => deriveSecretKey(seed, i),
     getCompressedPubkey: (sk) => getCompressedPubkey(sk),
     // Live-update surface (tests/browser/live-update.spec.mjs): drive the relay
@@ -3506,7 +3506,7 @@ window.doWalletRecvLightning = async function() {
       amount_sats: amount,
       description: `Fund ${deposit.alias}`,
     };
-    const recv = maybeBuildReceiveWitness(deposit);
+    const recv = maybeBuildReceiveWitness(deposit, { kind: 'invoice', amount_msats: params.amount_sats * 1000 });
     if (recv) params.receive_witness = recv;
     const response = await sendRequest(deposit.ledger_id, 'make_invoice', params, 60000);
 
@@ -3572,7 +3572,7 @@ window.doWalletRecvOnchain = async function() {
       blocks_valid: 144,
       fee_fixed: feeFixed, fee_bps: feeBps, fee_frequency: feeFreq,
     };
-    const recv = maybeBuildReceiveWitness(deposit);
+    const recv = maybeBuildReceiveWitness(deposit, { kind: 'offer', max_sats: params.max_sats, min_sats: params.min_sats, blocks_valid: params.blocks_valid, descriptor: params.descriptor });
     if (recv) params.receive_witness = recv;
     const response = await sendRequest(deposit.ledger_id, 'make_offer', params, 60000);
 
@@ -4071,7 +4071,7 @@ window.doAddOffer = async function() {
       fee_bps: feeBps,
       fee_frequency: feeFreq,
     };
-    const recv = maybeBuildReceiveWitness(selectedDeposit);
+    const recv = maybeBuildReceiveWitness(selectedDeposit, { kind: 'offer', max_sats: params.max_sats, min_sats: params.min_sats, blocks_valid: params.blocks_valid, descriptor: params.descriptor });
     if (recv) params.receive_witness = recv;
     const response = await sendRequest(selectedDeposit.ledger_id, 'make_offer', params, 60000);
 
@@ -4111,7 +4111,7 @@ window.doFundLightning = async function() {
       amount_sats: amount,
       description: `Fund deposit ${selectedDeposit.alias}`,
     };
-    const recv = maybeBuildReceiveWitness(selectedDeposit);
+    const recv = maybeBuildReceiveWitness(selectedDeposit, { kind: 'invoice', amount_msats: params.amount_sats * 1000 });
     if (recv) params.receive_witness = recv;
     const response = await sendRequest(selectedDeposit.ledger_id, 'make_invoice', params, 60000);
 
@@ -5149,7 +5149,7 @@ window.doMakeInvoice = async function() {
       amount_sats: amount,
       description: `Deposit to ${alias}`,
     };
-    const recv = maybeBuildReceiveWitness(deposit);
+    const recv = maybeBuildReceiveWitness(deposit, { kind: 'invoice', amount_msats: params.amount_sats * 1000 });
     if (recv) params.receive_witness = recv;
     const response = await sendRequest(deposit.ledger_id, 'make_invoice', params, 60000);
 
