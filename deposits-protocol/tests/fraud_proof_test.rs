@@ -219,6 +219,8 @@ fn make_inactive_proof() -> FraudProof {
             member_ledger_id: hex::encode([0xBB; 32]),
             member_active_sequence: 200,
             member_pubkey: "02".to_string() + &"77".repeat(32),
+            link_sequence: Some(150),
+            record_path: vec![],
         },
     }
 }

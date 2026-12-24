@@ -12,6 +12,7 @@ pub mod error;
 pub mod fraud;
 #[cfg(feature = "twins")]
 pub mod twins;
+pub mod fraud_one_vault;
 pub mod messages;
 pub mod onevault;
 pub mod signature_utils;

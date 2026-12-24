@@ -91,7 +91,7 @@ impl<'de> Deserialize<'de> for FraudProof {
 }
 
 /// The five types of fraud from the protocol specification.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FraudProofType {
     /// Operator offered to credit a deposit for on-chain funds but didn't,
     /// despite signing updates proving they saw sufficient confirmations.
@@ -161,6 +161,10 @@ pub enum FraudProofType {
     /// transaction are the evidence. Discriminant 10 (the spec's own
     /// numbering collides with the implementations' 1–9).
     UnauthorizedVaultSpend,
+    /// DEP-23 §10: a key of a vault saw a final record that moves it, signed none of the
+    /// record's rungs and went on signing past its own window. Every element is signed: no
+    /// embedding. Judged by [`crate::fraud_one_vault::verify_vault_signature_refusal`].
+    VaultSignatureRefusal,
     /// DEP-06 §Confiscation obligations: after a custody change the new operator left the residue
     /// of a dangling migration uncredited past the ledger's service_response_blocks.
     UnhonouredObligation,
@@ -196,6 +200,7 @@ impl FraudProofType {
             Self::Equivocation => "equivocation",
             Self::NonConformingCosignature => "non_conforming_cosignature",
             Self::UnauthorizedVaultSpend => "unauthorized_vault_spend",
+            Self::VaultSignatureRefusal => "vault_signature_refusal",
             Self::UnhonouredObligation => "unhonoured_obligation",
         }
     }
@@ -255,6 +260,7 @@ impl FraudProofType {
             | Self::Equivocation
             | Self::NonConformingCosignature
             | Self::UnauthorizedVaultSpend
+            | Self::VaultSignatureRefusal
             | Self::UnhonouredObligation
             | Self::StaleCosignature
             | Self::QuorumExpired
@@ -425,6 +431,14 @@ pub enum FraudEvidence {
         /// `dispute_response_blocks` after the visibility update.
         member_active_sequence: u64,
         member_pubkey: String,
+        /// The update of `member_ledger_id` the accused signed over a cosignature citing the
+        /// record path's last update (the link). Absent: not the linked form, and no proof.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        link_sequence: Option<u64>,
+        /// The updates after the disclosure on the discloser's ledger, up to the one the
+        /// link's cosignature cites (DEP-02 encoding, hex), oldest first.
+        #[serde(default)]
+        record_path: Vec<String>,
     },
 
     /// Operator signed a non-conforming update.
@@ -577,6 +591,19 @@ pub enum FraudEvidence {
         lapse_block_hash: Option<[u8; 32]>,
     },
 
+    /// DEP-23 §10, against a key of the vault a record's move spends.
+    VaultSignatureRefusal {
+        /// R: a final `QuorumBegin` or `QuorumRemoval` of the ledger named (DEP-02 encoding, hex).
+        record_update: String,
+        /// An update the accused signed whose causal chain reaches R (R itself when it signed R).
+        visibility_update: String,
+        /// An update the accused signed at least its own window after `visibility_update`.
+        active_update: String,
+        /// The updates between R and `visibility_update`, oldest first.
+        #[serde(default)]
+        causal_path: Vec<String>,
+    },
+
     /// The operator BIP-340-signed a ledger update that is structurally
     /// non-conforming on their OWN ledger — it does not chain onto the
     /// canonical tip (wrong `previous_hash`) or its `content_hash` is not
@@ -661,6 +688,9 @@ impl FraudProof {
                 governing_quorumbegin_seq,
                 ..
             } => vec![(spent_ledger_id.clone(), *governing_quorumbegin_seq)],
+            FraudEvidence::VaultSignatureRefusal { record_update, .. } => seq_of(record_update)
+                .map(|seq| vec![(accused, seq.saturating_sub(1))])
+                .unwrap_or_default(),
             FraudEvidence::QuorumExpired { .. }
             | FraudEvidence::WinnerCollateralDeviation { .. } => Vec::new(),
         }
@@ -1535,399 +1565,6 @@ fn verify_uncredited_lightning_plain(
 
 /// DEP-11's default `dispute_response_blocks` when a member declared none.
 pub const DEFAULT_DISPUTE_RESPONSE_BLOCKS: u32 = 144;
-
-/// Verify a `DisputeDereliction` claim (DEP-19 §6, FINDINGS D1).
-///
-/// The proof must bind to a real fraud (the original proof, verified against
-/// the defrauded ledger), a real disclosure (a seated co-member's signed
-/// `DisputeEnter` citing its hash: the anchor), the member's seat (the
-/// governing `QuorumBegin`), and the member having seen the ledger since (its
-/// own cosignature there, at or after the anchor). The window is the member's
-/// own recorded `dispute_response_blocks`; no carried value is used. A
-/// `DisputeEnter` (not an expiry) or `DisputeArmed` the member signed on that
-/// ledger within the window rebuts it. `defrauded_updates` is every update the
-/// verifier holds of the defrauded ledger, its own chain and any forks; with
-/// none, the proof fails closed.
-pub fn verify_inactive_quorum_member(
-    proof: &FraudProof,
-    member_history: &[crate::types::SignedLedgerUpdate],
-    defrauded_updates: &[crate::types::SignedLedgerUpdate],
-    block_oracle: &dyn BlockOracle,
-    authorizer: &impl crate::types::Authorizer,
-) -> Result<(), String> {
-    #[cfg(feature = "twins")]
-    let outermost = crate::twins::enter();
-    let plain = verify_inactive_quorum_member_plain(proof, member_history, defrauded_updates, block_oracle, authorizer);
-    #[cfg(feature = "twins")]
-    if outermost.is_some() {
-        crate::twins::again("verify_inactive_quorum_member", Some(proof), true, &crate::twins::verdict(&plain), &|p, m| {
-            let _ = (&p, &m);
-            let got = verify_inactive_quorum_member_plain(p.unwrap_or(proof), &crate::twins::updates(member_history, m), &crate::twins::updates(defrauded_updates, m), block_oracle, authorizer);
-            crate::twins::verdict(&got)
-        });
-    }
-    plain
-}
-
-#[allow(clippy::too_many_arguments)]
-fn verify_inactive_quorum_member_plain(
-    proof: &FraudProof,
-    member_history: &[crate::types::SignedLedgerUpdate],
-    defrauded_updates: &[crate::types::SignedLedgerUpdate],
-    block_oracle: &dyn BlockOracle,
-    authorizer: &impl crate::types::Authorizer,
-) -> Result<(), String> {
-    verify_inactive_quorum_member_rooted(
-        proof,
-        member_history,
-        defrauded_updates,
-        None,
-        block_oracle,
-        &|_: &str| None,
-        authorizer,
-    )
-}
-
-/// [`verify_inactive_quorum_member`] with the defrauded ledger's verified checkpoint as
-/// `defrauded_root`, through which the original proof is re-verified when the defrauded
-/// history is pruned below its genesis (see [`verify_equivocation_rooted`]).
-pub fn verify_inactive_quorum_member_rooted(
-    proof: &FraudProof,
-    member_history: &[crate::types::SignedLedgerUpdate],
-    defrauded_updates: &[crate::types::SignedLedgerUpdate],
-    defrauded_root: Option<&crate::types::LedgerState>,
-    block_oracle: &dyn BlockOracle,
-    ledgers: &dyn LedgerProvider,
-    authorizer: &impl crate::types::Authorizer,
-) -> Result<(), String> {
-    #[cfg(feature = "twins")]
-    let outermost = crate::twins::enter();
-    let plain = verify_inactive_quorum_member_rooted_plain(proof, member_history, defrauded_updates, defrauded_root, block_oracle, ledgers, authorizer);
-    #[cfg(feature = "twins")]
-    if outermost.is_some() {
-        crate::twins::again("verify_inactive_quorum_member_rooted", Some(proof), true, &crate::twins::verdict(&plain), &|p, m| {
-            let _ = (&p, &m);
-            let got = verify_inactive_quorum_member_rooted_plain(p.unwrap_or(proof), &crate::twins::updates(member_history, m), &crate::twins::updates(defrauded_updates, m), defrauded_root, block_oracle, &crate::twins::Copies { inner: ledgers, mode: m }, authorizer);
-            crate::twins::verdict(&got)
-        });
-    }
-    plain
-}
-
-#[allow(clippy::too_many_arguments)]
-fn verify_inactive_quorum_member_rooted_plain(
-    proof: &FraudProof,
-    member_history: &[crate::types::SignedLedgerUpdate],
-    defrauded_updates: &[crate::types::SignedLedgerUpdate],
-    defrauded_root: Option<&crate::types::LedgerState>,
-    block_oracle: &dyn BlockOracle,
-    ledgers: &dyn LedgerProvider,
-    authorizer: &impl crate::types::Authorizer,
-) -> Result<(), String> {
-    use crate::messages::LedgerOperation;
-    use crate::tlv::{TlvDecode, TlvEncode};
-    use crate::types::SignedLedgerUpdate;
-    use std::str::FromStr;
-
-    let FraudEvidence::DisputeDereliction {
-        original_proof,
-        original_fraud_hash,
-        disclosure_update,
-        quorum_begin_update,
-        visibility_update,
-        member_active_sequence,
-        ..
-    } = &proof.evidence
-    else {
-        return Err("verify_inactive_quorum_member: wrong evidence type".into());
-    };
-    let decode = |h: &str, what: &str| -> Result<(SignedLedgerUpdate, LedgerOperation), String> {
-        let u =
-            SignedLedgerUpdate::tlv_decode(&hex::decode(h).map_err(|e| format!("{what}: {e}"))?)
-                .map_err(|e| format!("{what}: {e:?}"))?;
-        let op = LedgerOperation::tlv_decode(&u.message).map_err(|e| format!("{what}: {e:?}"))?;
-        Ok((u, op))
-    };
-    // DEP-02 §Block height and hash: an update is dated by its signed block_height alone; its
-    // hash is never resolved (a reorganised-out block is not a fault).
-    let confirmed_at = |_: &SignedLedgerUpdate| true;
-    let is_qb = |u: &SignedLedgerUpdate| {
-        matches!(
-            LedgerOperation::tlv_decode(&u.message),
-            Ok(LedgerOperation::QuorumBegin { .. })
-        )
-    };
-
-    let h = original_proof.proof_hash();
-    if !original_fraud_hash.eq_ignore_ascii_case(&hex::encode(h)) {
-        return Err("original_fraud_hash is not the carried proof's hash".into());
-    }
-    if matches!(
-        original_proof.proof_type,
-        FraudProofType::QuorumExpired | FraudProofType::DisputeDereliction
-    ) {
-        return Err("the original proof is not a punitive fraud proof".into());
-    }
-    let mk = bitcoin::secp256k1::PublicKey::from_str(&proof.accused)
-        .map_err(|e| format!("invalid accused: {e}"))?;
-    let accused_op = bitcoin::secp256k1::PublicKey::from_str(&original_proof.accused)
-        .map_err(|e| format!("invalid original accused: {e}"))?;
-    let d_id: [u8; 32] = hex::decode(&original_proof.ledger_id)
-        .ok()
-        .and_then(|b| b.try_into().ok())
-        .ok_or("invalid original ledger_id")?;
-
-    let (qb, qb_op) = decode(quorum_begin_update, "QuorumBegin")?;
-
-    // The defrauded ledger's own chain: its operator's updates, one per sequence. One that acquired
-    // the ledger (DEP-06 §Phase 4) signed only the end of it: up to its QuorumBegin the chain is
-    // what that one's hash links reach, whoever signed it. Only the LedgerOpen that derives the
-    // ledger's id says who opened it: anybody signs an update at sequence 0.
-    let acquired = defrauded_updates
-        .iter()
-        .any(|u| !same_x(&u.operator_id, &accused_op) && update_opens_ledger(u, &d_id));
-    let mut by_seq: std::collections::BTreeMap<u64, SignedLedgerUpdate> = Default::default();
-    if acquired {
-        let by_hash: std::collections::HashMap<[u8; 32], &SignedLedgerUpdate> = defrauded_updates
-            .iter()
-            .filter(|u| u.ledger_id == d_id && u.verify_operator_signature().is_ok())
-            .map(|u| (u.chain_hash(), u))
-            .collect();
-        let mut at = by_hash.get(&qb.chain_hash()).copied();
-        while let Some(u) = at {
-            by_seq.insert(u.sequence_number, u.clone());
-            at = by_hash
-                .get(&u.previous_hash)
-                .copied()
-                .filter(|p| p.sequence_number < u.sequence_number);
-        }
-    }
-    let reached = by_seq.keys().next_back().copied();
-    for u in defrauded_updates {
-        if u.ledger_id == d_id
-            && same_x(&u.operator_id, &accused_op)
-            && reached.is_none_or(|r| u.sequence_number > r)
-            && u.verify_operator_signature().is_ok()
-        {
-            by_seq.entry(u.sequence_number).or_insert_with(|| u.clone());
-        }
-    }
-    let chain: Vec<SignedLedgerUpdate> = by_seq.into_values().collect();
-    if chain.is_empty() {
-        return Err("we hold none of the defrauded ledger's updates".into());
-    }
-    struct Defrauded<'r> {
-        id: String,
-        chain: Vec<SignedLedgerUpdate>,
-        root: Option<&'r crate::types::LedgerState>,
-        outer: &'r dyn LedgerProvider,
-    }
-    impl LedgerProvider for Defrauded<'_> {
-        fn ledger_history(&self, lid: &str) -> Option<Vec<SignedLedgerUpdate>> {
-            (lid == self.id).then(|| self.chain.clone())
-        }
-        fn ledger_checkpoint(&self, lid: &str) -> Option<crate::types::LedgerState> {
-            if lid == self.id {
-                self.root.cloned()
-            } else {
-                None
-            }
-        }
-        fn source_chains(
-            &self,
-            id: &[u8; 32],
-            carried: &[SignedLedgerUpdate],
-        ) -> Vec<Vec<SignedLedgerUpdate>> {
-            self.outer.source_chains(id, carried)
-        }
-        fn vault_script(&self, qb: &SignedLedgerUpdate) -> Result<Vec<u8>, Unproven> {
-            self.outer.vault_script(qb)
-        }
-    }
-    let provider = Defrauded {
-        id: original_proof.ledger_id.clone(),
-        chain: chain.clone(),
-        root: defrauded_root,
-        outer: ledgers,
-    };
-    verify_fraud_evidence(original_proof, &provider, block_oracle, authorizer)
-        .map_err(|e| format!("the original proof does not verify: {e}"))?;
-
-    let (disc, disc_op) = decode(disclosure_update, "disclosure")?;
-    let LedgerOperation::DisputeEnter {
-        last_valid_sequence: lvs,
-        fraud_proof_hash: Some(cited),
-        ..
-    } = disc_op
-    else {
-        return Err("the disclosure is not a DisputeEnter citing a proof".into());
-    };
-    if disc.ledger_id != d_id || disc.verify_operator_signature().is_err() || cited != h {
-        return Err(
-            "the disclosure is not a signed DisputeEnter on the defrauded ledger citing the proof"
-                .into(),
-        );
-    }
-    if !confirmed_at(&disc) {
-        return Err("the disclosure's block is not on our chain at its height".into());
-    }
-    let anchor = disc.block_height;
-
-    let LedgerOperation::QuorumBegin { quorum_members, .. } = qb_op else {
-        return Err("the QuorumBegin is not one".into());
-    };
-    let qb_in_chain = chain
-        .iter()
-        // the same update, by its hashes: the chain may hold its parity copy (DEP-02)
-        .any(|u| {
-            u.sequence_number == qb.sequence_number
-                && u.content_hash == qb.content_hash
-                && u.chain_hash() == qb.chain_hash()
-        });
-    let later_qb = chain
-        .iter()
-        .any(|u| u.sequence_number > qb.sequence_number && u.sequence_number <= lvs && is_qb(u));
-    if qb.ledger_id != d_id
-        || !same_x(&qb.operator_id, &accused_op)
-        || !qb_in_chain
-        || qb.sequence_number > lvs
-        || later_qb
-    {
-        return Err(
-            "the QuorumBegin is not the one governing the defrauded ledger at the fault".into(),
-        );
-    }
-    if !quorum_members.iter().any(|m| same_x(&m.pubkey, &mk)) {
-        return Err("the accused held no seat on the defrauded ledger's quorum".into());
-    }
-    if !quorum_members.iter().any(|m| same_x(&m.pubkey, &disc.operator_id)) {
-        return Err("the disclosure is not by a member of that quorum".into());
-    }
-    // by x: the proof's carrier writes the carried update's header byte
-    if same_x(&disc.operator_id, &mk) {
-        return Err("the accused disclosed it: it acted".into());
-    }
-
-    let (vis, _) = decode(visibility_update, "visibility")?;
-    let cosigned = vis.cosignatures.iter().any(|c| {
-        same_x(&c.cosigner_pubkey, &mk) && {
-            let digest = vis.cosign_digest(&c.member_ledger_hash);
-            bitcoin::secp256k1::schnorr::Signature::from_slice(&c.cosign_signature)
-                .ok()
-                .map(|sig| {
-                    bitcoin::secp256k1::Secp256k1::verification_only()
-                        .verify_schnorr(
-                            &sig,
-                            &bitcoin::secp256k1::Message::from_digest(digest),
-                            &mk.x_only_public_key().0,
-                        )
-                        .is_ok()
-                })
-                .unwrap_or(false)
-        }
-    });
-    if vis.ledger_id != d_id || vis.block_height < anchor || !confirmed_at(&vis) || !cosigned {
-        return Err(
-            "no cosignature by the accused on the defrauded ledger at or after the anchor".into(),
-        );
-    }
-
-    let active = member_history
-        .iter()
-        .find(|u| u.sequence_number == *member_active_sequence)
-        .ok_or("member-active update not in the member's history")?;
-    if !same_x(&active.operator_id, &mk)
-        || active.verify_operator_signature().is_err()
-        || !confirmed_at(active)
-    {
-        return Err(
-            "member-active update not signed by the accused at a block on our chain".into(),
-        );
-    }
-
-    let required = member_window(&chain, &mk, qb.sequence_number, original_proof);
-    let deadline = vis.block_height.saturating_add(required);
-    if active.block_height < deadline {
-        return Err(format!(
-            "member-active block only {} past visibility; its window is {}",
-            active.block_height.saturating_sub(vis.block_height),
-            required
-        ));
-    }
-    // by x (DEP-02 "Keys are compared by x"): the parity byte of an update's header key is under
-    // no hash, and a relay that kept the copy in place of the accused's dispute convicted a member
-    // that acted (review 2026-12-23)
-    let mx = mk.x_only_public_key().0;
-    let acted = defrauded_updates.iter().any(|u| {
-        u.operator_id.x_only_public_key().0 == mx
-            && u.ledger_id == d_id
-            // not in a dispute of an operator before the one this fraud is of
-            && (!acquired || u.sequence_number > qb.sequence_number)
-            && u.verify_operator_signature().is_ok()
-            && match LedgerOperation::tlv_decode(&u.message) {
-                Ok(LedgerOperation::DisputeArmed { .. }) => true,
-                Ok(LedgerOperation::DisputeEnter { reason, .. }) => {
-                    reason.replace('-', "_") != "quorum_expired"
-                }
-                _ => false,
-            }
-    });
-    if acted {
-        return Err("the accused disputed it".into());
-    }
-    Ok(())
-}
-
-/// The blocks `member` has to act on `original`, a fraud of the ledger of `chain` under the `QuorumBegin`
-/// at `qb_seq`: its own, from its latest `QuorumAddMember` there, and the time whoever is shown such a
-/// proof leaves its accused to answer.
-fn member_window(
-    chain: &[crate::types::SignedLedgerUpdate],
-    member: &bitcoin::secp256k1::PublicKey,
-    qb_seq: u64,
-    original: &FraudProof,
-) -> u32 {
-    use crate::messages::LedgerOperation;
-    use crate::tlv::TlvDecode;
-    chain
-        .iter()
-        .filter(|u| u.sequence_number <= qb_seq)
-        .rev()
-        .find_map(|u| match LedgerOperation::tlv_decode(&u.message) {
-            Ok(LedgerOperation::QuorumAddMember {
-                quorum_member,
-                dispute_response_blocks,
-                ..
-            }) if same_x(&quorum_member, member) => Some(dispute_response_blocks),
-            _ => None,
-        })
-        .flatten()
-        .unwrap_or(DEFAULT_DISPUTE_RESPONSE_BLOCKS)
-        .saturating_add(answer_window(original, chain))
-}
-
-/// DEP-19 §6: the blocks a judge of the dereliction `proof`, valid over `defrauded` (the defrauded
-/// ledger's updates, in order), leaves the accused from when the judge published the fraud and the
-/// disclosure. That the accused had seen them is what the accuser says: it cosigned an update dated
-/// after a height the accuser wrote.
-pub fn dereliction_window(proof: &FraudProof, defrauded: &[crate::types::SignedLedgerUpdate]) -> u32 {
-    use crate::tlv::TlvDecode;
-    let FraudEvidence::DisputeDereliction {
-        original_proof,
-        quorum_begin_update,
-        ..
-    } = &proof.evidence
-    else {
-        return 0;
-    };
-    let qb = hex::decode(quorum_begin_update)
-        .ok()
-        .and_then(|b| crate::types::SignedLedgerUpdate::tlv_decode(&b).ok());
-    match (qb, proof.accused.parse()) {
-        (Some(qb), Ok(mk)) => member_window(defrauded, &mk, qb.sequence_number, original_proof),
-        _ => DEFAULT_DISPUTE_RESPONSE_BLOCKS,
-    }
-}
 
 /// Verify a `QuorumExpired` claim.
 ///
@@ -3271,7 +2908,7 @@ pub fn genesis_state(
     }
 }
 
-fn replay_canonical(
+pub(crate) fn replay_canonical(
     chain: &[&crate::types::SignedLedgerUpdate],
 ) -> Result<crate::types::LedgerState, String> {
     let genesis = chain.first().ok_or("empty canonical chain")?;
@@ -3849,6 +3486,8 @@ pub fn make_dispute_dereliction_proof(
     quorum_begin: &crate::types::SignedLedgerUpdate,
     visibility: &crate::types::SignedLedgerUpdate,
     member_active_sequence: u64,
+    link_sequence: Option<u64>,
+    record_path: &[crate::types::SignedLedgerUpdate],
 ) -> FraudBroadcast {
     let member_pubkey_hex = hex::encode(member_pubkey.serialize());
     let member_ledger_id_hex = hex::encode(member_ledger_id);
@@ -3866,6 +3505,11 @@ pub fn make_dispute_dereliction_proof(
                 member_ledger_id: member_ledger_id_hex,
                 member_active_sequence,
                 member_pubkey: member_pubkey_hex,
+                link_sequence,
+                record_path: record_path
+                    .iter()
+                    .map(|u| hex::encode(crate::tlv::TlvEncode::tlv_encode(u)))
+                    .collect(),
             },
         },
         embedding: None,
@@ -5815,26 +5459,45 @@ fn verify_fraud_evidence_plain(
             else {
                 return Err("DisputeDereliction: wrong evidence type".into());
             };
-            let member_history = ledgers.ledger_history(member_ledger_id).ok_or_else(|| {
+            let member_history = ledgers.ledger_history(&proof.ledger_id).ok_or_else(|| {
                 format!(
                     "member ledger {} not available",
-                    &member_ledger_id[..16.min(member_ledger_id.len())]
+                    &proof.ledger_id[..16.min(proof.ledger_id.len())]
                 )
             })?;
             let mut defrauded = ledgers
                 .ledger_history(&original_proof.ledger_id)
                 .unwrap_or_default();
             defrauded.extend(ledgers.ledger_forks(&original_proof.ledger_id));
-            let root = ledgers.ledger_checkpoint(&original_proof.ledger_id);
-            verify_inactive_quorum_member_rooted(
+            let declared = ledgers.ledger_history(member_ledger_id).unwrap_or_default();
+            crate::fraud_one_vault::verify_dispute_dereliction(
                 proof,
                 &member_history,
+                &declared,
                 &defrauded,
-                root.as_ref(),
-                block_oracle,
-                ledgers,
-                authorizer,
-            )?;
+                Some(&|original: &FraudProof| match verify_fraud_evidence(
+                    original,
+                    ledgers,
+                    block_oracle,
+                    authorizer,
+                ) {
+                    Ok(()) => crate::fraud_one_vault::Verdict::Proven,
+                    Err(e) => crate::fraud_one_vault::Verdict::Invalid(e),
+                }),
+            )
+            .into_result()?;
+        }
+        FraudProofType::VaultSignatureRefusal => {
+            // Whether a move of the vault confirmed is the verifier's chain's to say: without
+            // that view there is no verdict, and none is given here.
+            let mut history = ledgers.ledger_history(&proof.ledger_id).unwrap_or_default();
+            history.extend(ledgers.ledger_forks(&proof.ledger_id));
+            crate::fraud_one_vault::verify_vault_signature_refusal(
+                proof,
+                &history,
+                crate::fraud_one_vault::RefusalView::default(),
+            )
+            .into_result()?;
         }
         FraudProofType::UncreditedOnchainPayment => {
             let accused_history = ledgers.ledger_history(&proof.ledger_id).ok_or_else(|| {
@@ -6067,6 +5730,7 @@ impl FraudProofType {
             Self::Equivocation => 8,
             Self::NonConformingCosignature => 9,
             Self::UnauthorizedVaultSpend => 10,
+            Self::VaultSignatureRefusal => 12,
             Self::UnhonouredObligation => 11,
         }
     }
@@ -6165,6 +5829,8 @@ impl FraudEvidence {
                 member_ledger_id,
                 member_pubkey,
                 member_active_sequence,
+                link_sequence,
+                record_path,
                 ..
             } => {
                 out.extend_from_slice(original_fraud_hash.as_bytes());
@@ -6174,6 +5840,23 @@ impl FraudEvidence {
                 out.extend_from_slice(member_ledger_id.as_bytes());
                 out.extend_from_slice(member_pubkey.as_bytes());
                 out.extend_from_slice(&member_active_sequence.to_le_bytes());
+                out.extend_from_slice(&link_sequence.unwrap_or(0).to_le_bytes());
+                for u in record_path {
+                    out.extend_from_slice(u.as_bytes());
+                }
+            }
+            Self::VaultSignatureRefusal {
+                record_update,
+                visibility_update,
+                active_update,
+                causal_path,
+            } => {
+                out.extend_from_slice(record_update.as_bytes());
+                out.extend_from_slice(visibility_update.as_bytes());
+                out.extend_from_slice(active_update.as_bytes());
+                for u in causal_path {
+                    out.extend_from_slice(u.as_bytes());
+                }
             }
             Self::NonConforming {
                 sequence,

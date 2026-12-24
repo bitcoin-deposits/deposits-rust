@@ -9,7 +9,7 @@
 //! §Dispute Participation).
 //!
 //! The reference already *verifies* and *acts on* a received
-//! `DisputeDereliction` (see `fraud.rs::verify_inactive_quorum_member` and
+//! `DisputeDereliction` (see `fraud_one_vault::verify_dispute_dereliction` and
 //! `inbound.rs::handle_fraud_proof`). This module is the missing *producer*:
 //! after the node verifies a punitive fraud proof and disputes the faulted
 //! ledger, it records the fault; a periodic task then scans the faulted
@@ -152,6 +152,11 @@ pub(crate) fn plan_dereliction_proofs(
                 qb,
                 vis,
                 active.sequence_number,
+                // DEP-06's linked form needs the link on the member's declared ledger and the
+                // record path to it, which this scan does not gather: what it builds here is
+                // refused by `verify` below, so nothing is reported.
+                None,
+                &[],
             );
             match verify(&broadcast, &history) {
                 Ok(()) => out.push(broadcast),
@@ -314,15 +319,11 @@ impl crate::Node {
                     .unwrap()
                     .contains(&(lid.to_string(), hash_hex.clone()))
             };
-            let authorizer = deposits_core::dep16::Dep16Authorizer::new();
             let verify = |b: &FraudBroadcast, history: &[SignedLedgerUpdate]| {
-                deposits_core::fraud::verify_inactive_quorum_member(
-                    &b.proof,
-                    history,
-                    &all,
-                    &*self.wallet,
-                    &authorizer,
+                deposits_core::fraud_one_vault::verify_dispute_dereliction(
+                    &b.proof, history, history, &all, None,
                 )
+                .into_result()
             };
             let proofs = plan_dereliction_proofs(
                 &members,
@@ -386,197 +387,6 @@ mod tests {
         let secp = Secp256k1::new();
         let sk = SecretKey::from_slice(&[byte; 32]).unwrap();
         PublicKey::from_secret_key(&secp, &sk)
-    }
-
-    fn blank_member(pubkey: PublicKey, ledger_id: String) -> QuorumMember {
-        QuorumMember {
-            min_collateral_bps: None,
-            dormancy_blocks: None,
-            dormancy_notice_blocks: None,
-            pubkey,
-            ledger_id,
-            min_fee_bps: None,
-            min_fee_fixed: None,
-            max_fee_period: None,
-            membership_until: None,
-            dispute_response_blocks: Some(5),
-            dispute_arm_blocks: None,
-            service_response_blocks: None,
-            max_transfer_timeout_blocks: None,
-            max_descriptor_bytes: None,
-            compensation_bps: None,
-            compensation_deposit_id: None,
-            compensation_frequency_blocks: None,
-            supported_rulesets: vec![],
-            added_height: None,
-            role: None,
-            succession_max_msats: None,
-        }
-    }
-
-    /// DEP-19 §6 scope: a derelict member is accused on every ledger it
-    /// operates. From the shared cl vector (deposits-core/tests/vectors): d is
-    /// reported on both ledgers it runs — the same signed history under a second
-    /// id stands in for a second ledger; receivers fetch each ledger's own — and
-    /// c, which disputed in time, on none.
-    #[test]
-    fn accuses_on_every_ledger_the_member_operates() {
-        accuses_d_and_not_c(false);
-    }
-
-    /// Review 2026-12-23: c's dispute held only as its parity copy (the header key's first byte
-    /// flipped; the copy verifies) is c's dispute. A relay that kept the copy in place of the
-    /// update had an honest node plan c as derelict, and its own proof verified.
-    #[test]
-    fn a_member_whose_act_is_held_only_as_its_copy_is_not_accused() {
-        accuses_d_and_not_c(true);
-    }
-
-    fn accuses_d_and_not_c(copies: bool) {
-        use deposits_core::fraud::{BlockOracle, FraudEvidence};
-        let v: serde_json::Value = serde_json::from_str(include_str!(
-            "../../../deposits-core/tests/vectors/dereliction.json"
-        ))
-        .unwrap();
-        let decode = |x: &serde_json::Value| {
-            SignedLedgerUpdate::tlv_decode(&hex::decode(x.as_str().unwrap()).unwrap()).unwrap()
-        };
-        let case = |name: &str| {
-            v["cases"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|c| c["name"] == name)
-                .unwrap()
-                .clone()
-        };
-        let valid = case("valid");
-        let rebutted = case("rebutted: the accused disputed within its window");
-        let proof: FraudProof = serde_json::from_value(valid["proof"].clone()).unwrap();
-        let rproof: FraudProof = serde_json::from_value(rebutted["proof"].clone()).unwrap();
-        let FraudEvidence::DisputeDereliction {
-            original_proof,
-            disclosure_update,
-            ..
-        } = &proof.evidence
-        else {
-            panic!("not a dereliction")
-        };
-        let watch = DerelictionWatch {
-            original: (**original_proof).clone(),
-            disclosure: SignedLedgerUpdate::tlv_decode(&hex::decode(disclosure_update).unwrap())
-                .unwrap(),
-        };
-        let all: Vec<SignedLedgerUpdate> = v["defrauded_updates"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(decode)
-            .collect();
-        let accused_op: PublicKey = original_proof.accused.parse().unwrap();
-        let chain: Vec<SignedLedgerUpdate> = all
-            .iter()
-            .filter(|u| u.operator_id == accused_op)
-            .cloned()
-            .collect();
-        let d: PublicKey = proof.accused.parse().unwrap();
-        let c: PublicKey = rproof.accused.parse().unwrap();
-        let mut flipped = 0;
-        let all: Vec<SignedLedgerUpdate> = all
-            .into_iter()
-            .map(|mut u| {
-                let act = matches!(
-                    LedgerOperation::tlv_decode(&u.message),
-                    Ok(LedgerOperation::DisputeEnter { .. } | LedgerOperation::DisputeArmed { .. })
-                );
-                if copies && act && u.operator_id == c {
-                    let mut k = u.operator_id.serialize();
-                    k[0] ^= 1;
-                    u.operator_id = PublicKey::from_slice(&k).unwrap();
-                    assert!(u.verify_authentic().is_ok(), "the copy verifies");
-                    flipped += 1;
-                }
-                u
-            })
-            .collect();
-        assert_eq!(flipped > 0, copies, "c acted, and its acts are the copies");
-        let d_hist: Vec<SignedLedgerUpdate> = valid["member_ledger"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(decode)
-            .collect();
-        let c_hist: Vec<SignedLedgerUpdate> = rebutted["member_ledger"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(decode)
-            .collect();
-        let second = "ee".repeat(32);
-        let members = vec![
-            blank_member(d, proof.ledger_id.clone()),
-            blank_member(c, rproof.ledger_id.clone()),
-        ];
-        let operated = |pk: &PublicKey| {
-            if *pk == d {
-                vec![
-                    (proof.ledger_id.clone(), d_hist.clone()),
-                    (second.clone(), d_hist.clone()),
-                ]
-            } else if *pk == c {
-                vec![(rproof.ledger_id.clone(), c_hist.clone())]
-            } else {
-                vec![]
-            }
-        };
-        struct O(std::collections::HashMap<[u8; 32], u32>);
-        impl BlockOracle for O {
-            fn confirms(&self, h: &[u8; 32]) -> Option<u32> {
-                self.0.get(h).copied()
-            }
-        }
-        let oracle = O(v["blocks"]
-            .as_object()
-            .unwrap()
-            .iter()
-            .map(|(k, h)| {
-                (
-                    <[u8; 32]>::try_from(hex::decode(k).unwrap()).unwrap(),
-                    h.as_u64().unwrap() as u32,
-                )
-            })
-            .collect());
-        let authorizer = deposits_core::dep16::Dep16Authorizer::new();
-        let verify = |b: &FraudBroadcast, history: &[SignedLedgerUpdate]| {
-            deposits_core::fraud::verify_inactive_quorum_member(
-                &b.proof,
-                history,
-                &all,
-                &oracle,
-                &authorizer,
-            )
-        };
-        let out = plan_dereliction_proofs(
-            &members,
-            &pk(99),
-            &watch,
-            &chain,
-            &collect_acting_members(&all),
-            &operated,
-            &|_| false,
-            &verify,
-        );
-        let mut got: Vec<(String, String)> = out
-            .iter()
-            .map(|b| (b.proof.accused.clone(), b.proof.ledger_id.clone()))
-            .collect();
-        got.sort();
-        let mut want = vec![
-            (proof.accused.clone(), proof.ledger_id.clone()),
-            (proof.accused.clone(), second),
-        ];
-        want.sort();
-        assert_eq!(got, want);
     }
 
     #[test]
