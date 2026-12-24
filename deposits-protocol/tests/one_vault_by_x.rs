@@ -187,3 +187,64 @@ fn two_forms_of_a_proof_show_a_payment_once() {
     let why = with(&[&paid, &second]).unwrap_err();
     assert!(!why.starts_with("removal_proofs"), "{why}");
 }
+
+/// DEP-06 type 4 as DEP-23 links it: the accused member is a party. Named under the other
+/// parity byte, or read from a copy whose header keys a relay restored the other way, the
+/// proof says what it said (merge9 eafcf7a8 did this for the verifiers that were there).
+#[test]
+fn a_linked_dereliction_accuses_a_party() {
+    use deposits_protocol::fraud_one_vault::{verify_dispute_dereliction, Verdict};
+    let v: Value = serde_json::from_str(include_str!("vectors/linked_dereliction.json")).unwrap();
+    let ledger = |name: &str| -> Vec<SignedLedgerUpdate> {
+        let l = &v["ledgers"][v[name].as_str().unwrap()];
+        l.as_array().unwrap().iter().map(update).collect()
+    };
+    let (d, m) = (ledger("defrauded_ledger"), ledger("member_ledger"));
+    let case = &v["cases"][0];
+    assert_eq!(case["verdict"], "proven");
+    let proof: FraudProof = serde_json::from_value(case["proof"].clone()).unwrap();
+    let proven = |p: &FraudProof, m: &[SignedLedgerUpdate], d: &[SignedLedgerUpdate]| {
+        let got = verify_dispute_dereliction(p, m, m, d, None);
+        assert!(matches!(got, Verdict::Proven), "{got:?}");
+    };
+    proven(&proof, &m, &d);
+    // the accused under the other parity byte
+    let accused: PublicKey = proof.accused.parse().unwrap();
+    let mut named = proof.clone();
+    named.accused = other(&accused).to_string();
+    proven(&named, &m, &d);
+    // every header key of both copies the other way: no hash covers the byte
+    let flip = |l: &[SignedLedgerUpdate]| -> Vec<SignedLedgerUpdate> {
+        l.iter()
+            .map(|u| {
+                let mut u = u.clone();
+                u.operator_id = other(&u.operator_id);
+                for c in &mut u.cosignatures {
+                    c.cosigner_pubkey = other(&c.cosigner_pubkey);
+                }
+                u
+            })
+            .collect()
+    };
+    proven(&proof, &flip(&m), &d);
+    proven(&proof, &m, &flip(&d));
+    proven(&named, &flip(&m), &flip(&d));
+}
+
+/// §8.4: a staging is full without the winner's key, in either form.
+#[test]
+fn a_winner_staged_under_its_other_form_is_staged() {
+    use deposits_protocol::types::staged_full;
+    let (l, _) = ledger(include_str!("vectors/operator_seat.json"), "operator_seat");
+    let seats: Vec<_> = l.quorum_members.iter().chain(&l.quorum_standbys).cloned().collect();
+    assert!(deposits_protocol::onevault::is_shape(
+        l.quorum_members.len(),
+        l.quorum_standbys.len()
+    ));
+    let stranger: PublicKey = "02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5"
+        .parse()
+        .unwrap();
+    assert!(staged_full(&seats, &stranger));
+    assert!(!staged_full(&seats, &seats[0].pubkey));
+    assert!(!staged_full(&seats, &other(&seats[0].pubkey)));
+}

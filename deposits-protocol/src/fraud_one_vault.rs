@@ -70,8 +70,13 @@ fn op_of(u: &SignedLedgerUpdate) -> Option<LedgerOperation> {
     LedgerOperation::tlv_decode(&u.message).ok()
 }
 
+/// One update, in whichever form each copy gives its header keys (DEP-02: no hash covers the
+/// parity byte): what was signed, the cosignatures on it, and the operator's signature.
 fn same(a: &SignedLedgerUpdate, b: &SignedLedgerUpdate) -> bool {
     a.tlv_encode() == b.tlv_encode()
+        || (a.compute_hash() == b.compute_hash()
+            && a.operator_signature == b.operator_signature
+            && same_x(&a.operator_id, &b.operator_id))
 }
 
 fn is_vault_record(u: &SignedLedgerUpdate) -> bool {
@@ -245,7 +250,7 @@ fn member_response_blocks(
             ..
         }) = op_of(u)
         {
-            if quorum_member == *member {
+            if same_x(&quorum_member, member) {
                 found = Some((u.sequence_number, dispute_response_blocks));
             }
         }
@@ -477,7 +482,7 @@ fn member_link_in(
 ) -> Option<u64> {
     u.cosignatures.iter().find_map(|c| {
         let seq = *from.get(&c.member_ledger_hash)?;
-        (member.map_or(true, |m| c.cosigner_pubkey == *m) && cosignature_verifies(u, c))
+        (member.map_or(true, |m| same_x(&c.cosigner_pubkey, m)) && cosignature_verifies(u, c))
             .then_some(seq)
     })
 }
@@ -536,7 +541,7 @@ pub fn verify_dispute_dereliction(
         .filter(|u| u.ledger_id == l_id)
         .cloned()
         .collect();
-    if !member_pubkey.eq_ignore_ascii_case(&proof.accused) {
+    if !crate::fraud::accused_is(member_pubkey, &mk) {
         return no("member_pubkey is not the accused");
     }
     // 1. a real fraud, proven by what the accused extended
@@ -588,7 +593,7 @@ pub fn verify_dispute_dereliction(
     if disc_cites != Some(h) || disclosed_proof(&disc).map(|p| p.proof_hash()) != Some(h) {
         return no("the disclosure does not carry the proof and its hash");
     }
-    if disc.operator_id == mk {
+    if same_x(&disc.operator_id, &mk) {
         return no("the accused recorded the disclosure: it acted");
     }
     // 3. the record whose vault governs at the visibility update
@@ -615,7 +620,7 @@ pub fn verify_dispute_dereliction(
     };
     // a record lists a declared ledger for each member; a standby has none there
     let seats: Vec<_> = members.iter().chain(standbys.iter()).collect();
-    let Some(seat) = seats.iter().position(|m| m.pubkey == mk) else {
+    let Some(seat) = seats.iter().position(|m| same_x(&m.pubkey, &mk)) else {
         return no("the accused holds no seat in that record's vault");
     };
     if !seats.iter().any(|m| m.pubkey == disc.operator_id) {
@@ -631,7 +636,7 @@ pub fn verify_dispute_dereliction(
     // the ledger it is convicted on is one it operates: our copy holds an update it signed
     // there as the operator (a vault key signs only removals and seats)
     let operates = member_history.iter().any(|u| {
-        u.operator_id == mk
+        same_x(&u.operator_id, &mk)
             && u.ledger_id == named
             && !matches!(
                 op_of(u),
@@ -655,7 +660,7 @@ pub fn verify_dispute_dereliction(
         }
     }
     let Some(active) = l_updates.iter().find(|u| {
-        u.operator_id == mk
+        same_x(&u.operator_id, &mk)
             && u.sequence_number == *member_active_sequence
             && u.verify_operator_signature().is_ok()
     }) else {
@@ -668,7 +673,7 @@ pub fn verify_dispute_dereliction(
     let Some(link) = l_chain.iter().find(|u| u.sequence_number == link_seq) else {
         return later("no update at link_sequence in our copy of member_ledger_id");
     };
-    if link.operator_id != mk || link.verify_operator_signature().is_err() {
+    if !same_x(&link.operator_id, &mk) || link.verify_operator_signature().is_err() {
         return no("the update at link_sequence is not signed by the accused");
     }
     let last = trail[trail.len() - 1];
@@ -680,7 +685,7 @@ pub fn verify_dispute_dereliction(
     // update of the operator the proof accuses: what a vault key records on D and what a later
     // operator signs are not that operator's (DEP-23 §4).
     let accused_operator = check!(key(&original.accused, "the original proof's accused"));
-    if vis.operator_id != accused_operator {
+    if !same_x(&vis.operator_id, &accused_operator) {
         return no("visibility_update is not an update of the operator the proof accuses");
     }
     let past_link: HashMap<[u8; 32], u64> = l_chain
@@ -717,7 +722,7 @@ pub fn verify_dispute_dereliction(
     let answered = l_chain.iter().any(|u| {
         seen < u.sequence_number
             && u.sequence_number <= active.sequence_number
-            && u.operator_id == mk
+            && same_x(&u.operator_id, &mk)
             && disclosed_proof(u).is_some_and(|p| p.proof_hash() == h)
     });
     if answered {

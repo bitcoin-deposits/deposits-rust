@@ -82,7 +82,7 @@ pub fn is_record(op: &LedgerOperation) -> bool {
 pub fn staged_full(staged: &[QuorumMember], winner: &PublicKey) -> bool {
     let standbys = staged.iter().filter(|m| m.role == Some(1)).count();
     onevault::is_shape(staged.len() - standbys, standbys)
-        && !staged.iter().any(|m| m.pubkey == *winner)
+        && !staged.iter().any(|m| same_x(&m.pubkey, winner))
 }
 
 fn pubkeys(ms: &[QuorumMember]) -> Vec<PublicKey> {
