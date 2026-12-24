@@ -2051,13 +2051,6 @@ impl Node {
                 &authorizer,
             )?;
         }
-        // Decision 51: a record beneath a counted arm gives the winner its time from our first sight.
-        if matches!(broadcast.proof.evidence, deposits_core::fraud::FraudEvidence::UnhonouredObligation { .. }) {
-            use deposits_core::fraud::LedgerProvider;
-            let history = provider.ledger_history(&broadcast.proof.ledger_id).unwrap_or_default();
-            let forks = provider.ledger_forks(&broadcast.proof.ledger_id);
-            self.winner_time_verdict(&broadcast.proof, &history, &forks).await?;
-        }
 
         // It stands on what we heard. The accused may have entered or armed while we were away: the
         // relays are asked, to the end, before it is convicted of sitting the dispute out.

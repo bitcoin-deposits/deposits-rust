@@ -623,18 +623,7 @@ async fn a_winner_owes_what_is_beneath_the_arms_its_lottery_counted() {
     assert_eq!(records(&two), Ok((0, 1)), "a second fork of the same arm");
     let mut gapped = fork(0, true, 2);
     gapped.remove(0);
-    assert_eq!(records(&[gapped.clone()]), Ok((0, 1)), "it reaches no entry");
-    // decision 51: and what is beneath it is no verdict: the arm is unfollowed, not empty
-    let counted = [(w.ms[0].kp.x_only_public_key().0, [2u8; 20])];
-    let unfollowed = |f: &[SignedLedgerUpdate]| {
-        deposits_core::fraud::unfollowed_counted_arms(&history, acquire.sequence_number, f, &counted)
-    };
-    assert_eq!(unfollowed(&fork(0, true, 2)), vec![], "followed whole");
-    assert_eq!(unfollowed(&gapped), vec![counted[0].0], "a gap beneath a counted arm");
-    let mut no_record = fork(0, true, 2);
-    no_record.remove(1);
-    assert_eq!(unfollowed(&no_record), vec![counted[0].0], "the record kept back");
-    assert_eq!(unfollowed(&fork(2, true, 2)), vec![], "not counted: nobody's gap");
+    assert_eq!(records(&[gapped]), Ok((0, 1)), "it reaches no entry");
 }
 
 /// What only an arm the claim does not name has on record is no duty. The depositor of that payment did
@@ -699,101 +688,4 @@ async fn the_winner_credits_what_only_a_silent_arm_has_on_record() {
     w.settle(6).await.unwrap();
     w.drive(6).await;
     assert_eq!(w.credits(), (vec![300_000], true));
-}
-
-/// Decision 51 (ruled 2026-12-22): a record a member kept back beneath its counted arm, shown to a
-/// judge once the residue is due, convicted the winner of a debt it could not have seen. Now the
-/// judge gives the winner its `service_response_blocks` from its first sight, once, publishes the
-/// record and the updates from it to the arm, and no update the winner signed before then convicts it.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_record_kept_back_beneath_a_counted_arm_gives_the_winner_its_time() {
-    use deposits_core::SignedLedgerUpdate;
-    let w = World::owing(4, OWED, 49_000_000, &[], |_| Vec::new()).await;
-    w.settle(6).await.unwrap();
-    let id = w.id.clone();
-    let history = w.w.ledger(&id).history;
-    let is = |u: &&SignedLedgerUpdate, f: fn(&LedgerOperation) -> bool| {
-        LedgerOperation::tlv_decode(&u.message).is_ok_and(|o| f(&o))
-    };
-    let enter = history.iter().find(|u| is(u, |o| matches!(o, LedgerOperation::DisputeEnter { .. }))).unwrap();
-    let acquire = (history.iter())
-        .rfind(|u| is(u, |o| matches!(o, LedgerOperation::DisputeAcquire { .. })))
-        .unwrap()
-        .clone();
-    let json = b"{\"a\":\"kept back\"}".to_vec();
-    // member 0's fork: its entry, the record, its arm
-    let mut c = w.chain.clone();
-    c.updates.retain(|u| u.sequence_number < enter.sequence_number);
-    let from = c.updates.len();
-    c.push(&w.ms[0].kp, LedgerOperation::tlv_decode(&enter.message).unwrap(), 1800, &[]);
-    let record = LedgerOperation::ObligationRecord {
-        source_notice_update: None,
-        source_qb_update: None,
-        uncredited_proof: Some(json.clone()),
-    };
-    c.push(&w.ms[0].kp, record, 1800, &[]);
-    let arm = LedgerOperation::DisputeArmed {
-        armed_block: 1802,
-        commitment_hash: [2; 20],
-        target_reserves: "t".into(),
-        replacement_collateral: None,
-        rearm_round: None,
-    };
-    c.push(&w.ms[0].kp, arm, 1802, &[]);
-    let forks = c.updates.split_off(from);
-    let held = forks[1].clone();
-    let proof = |pu: &SignedLedgerUpdate| FraudProof {
-        proof_type: deposits_core::fraud::FraudProofType::UnhonouredObligation,
-        accused: w.w.pk().to_string(),
-        ledger_id: id.clone(),
-        evidence: FraudEvidence::UnhonouredObligation {
-            source_notice_update: String::new(),
-            source_qb_update: String::new(),
-            uncredited_proof: String::from_utf8(json.clone()).unwrap(),
-            acquire_update: hex::encode(acquire.tlv_encode()),
-            confiscation_tx: String::new(),
-            proof_update: hex::encode(pu.tlv_encode()),
-        },
-    };
-    let judge = &w.ms[1].node;
-    let srb = deposits_core::fraud::governing_service_response_blocks(&history, acquire.sequence_number);
-    let qb = deposits_core::fraud::acquirer_quorum_begin(&history, acquire.sequence_number).unwrap();
-    let due = deposits_core::fraud::residue_due(acquire.block_height, srb, qb.block_height);
-    w.mine(due.saturating_sub(w.net.chain.tip()) + 5);
-    let seen = w.net.chain.tip();
-    let old = history.last().unwrap().clone();
-    let why = judge.winner_time_verdict(&proof(&old), &history, &forks).await.unwrap_err();
-    assert!(why.contains("no verdict") && why.contains("decision 51"), "{why}");
-    let until = seen + srb;
-    assert!(why.contains(&format!("until block {until}")), "{why}");
-    // it published the record and the updates from it to the arm
-    let relay = w.ms[2].node.fetch_all_ledger_updates_paginated(&id).await;
-    assert!(relay.iter().any(|u| u.chain_hash() == held.chain_hash()), "the record is on the relays");
-    let published: Vec<[u8; 32]> = super::super::winner_time::kept_record_chain(&forks, &json)
-        .iter()
-        .map(|u| u.chain_hash())
-        .collect();
-    assert_eq!(published, vec![held.chain_hash(), forks[2].chain_hash()], "the record and the updates from it to the arm");
-    // one T for a winner and a payment
-    w.mine(3);
-    let again = judge.winner_time_verdict(&proof(&old), &history, &forks).await.unwrap_err();
-    assert!(again.contains(&format!("until block {until}")), "{again}");
-    // at T, an update the winner signed before it says nothing
-    w.mine(until.saturating_sub(w.net.chain.tip()));
-    let early = judge.winner_time_verdict(&proof(&old), &history, &forks).await.unwrap_err();
-    assert!(early.contains("before block"), "{early}");
-    // one it signed at T or after, the payment uncredited, stands
-    let mut on = w.chain.clone();
-    on.updates = history.clone();
-    on.push(&w.w.kp, LedgerOperation::QuorumChallenge { challenged_ledger_id: [9; 32], challenged_txid: [9; 32], challenged_anchor: [9; 32] }, until, &[]);
-    let late = on.updates.last().unwrap().clone();
-    assert_eq!(judge.winner_time_verdict(&proof(&late), &on.updates, &forks).await, Ok(()));
-    // a payment on the winner's own chain: it had it all along, and no time is given
-    if let Some(own) = deposits_core::fraud::recorded_payments(&history, acquire.sequence_number, &[], &[]).first() {
-        let mut p = proof(&old);
-        if let FraudEvidence::UnhonouredObligation { uncredited_proof, .. } = &mut p.evidence {
-            *uncredited_proof = String::from_utf8(own.clone()).unwrap();
-        }
-        assert_eq!(judge.winner_time_verdict(&p, &history, &forks).await, Ok(()));
-    }
 }

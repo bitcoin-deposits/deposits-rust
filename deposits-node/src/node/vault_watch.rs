@@ -1053,11 +1053,6 @@ impl crate::Node {
                     );
                     continue;
                 }
-                // decision 51: from our first sight of a record beneath a counted arm
-                if let Err(e) = self.winner_time_verdict(&proof, &history, &forks).await {
-                    tracing::info!("unhonoured-obligation proof on {}: {e}", &id[..8]);
-                    continue;
-                }
                 tracing::warn!(
                     "UNHONOURED OBLIGATION: {}'s new operator left an obligation's residue uncredited; proof broadcast",
                     &id[..8]

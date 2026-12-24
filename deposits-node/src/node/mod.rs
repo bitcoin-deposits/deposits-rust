@@ -1006,7 +1006,6 @@ pub mod write_ahead;
 #[cfg(test)]
 mod hidden_challenge_tests;
 pub(crate) mod lapse_excuse;
-pub(crate) mod winner_time;
 mod lasting_events;
 mod manifests;
 mod relays_gone;
