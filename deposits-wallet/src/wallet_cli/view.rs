@@ -25,7 +25,7 @@ use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use deposits_core::custody_read::{custody_of, lock_of, CustodyRead, LockRead, Unread};
+use deposits_core::custody_read::{custody_of, lock_of, party, CustodyRead, LockRead, Unread};
 use deposits_core::custody_read::{CUSTODY_OPS, NEWEST as CUSTODY_NEWEST};
 use deposits_nostr::{SentUpdate, UpdatesWhere};
 
@@ -484,7 +484,7 @@ impl LedgerView {
             let (_, whole) = transport
                 .fetch_ledger_updates_where(&id, &which, |s| {
                     let one = s.update.message.len() + 128 * (2 + s.update.cosignatures.len());
-                    if keys.contains(&s.update.operator_id) || opens(s, &id) {
+                    if keys.contains(&party(&s.update.operator_id)) || opens(s, &id) {
                         kept.push(s.clone());
                     } else if size + one <= ASIDE {
                         size += one;
@@ -509,7 +509,7 @@ impl LedgerView {
                 keys = seated_by(&c.read, &id);
                 (kept, aside) = aside
                     .into_iter()
-                    .partition(|s| keys.contains(&s.update.operator_id));
+                    .partition(|s| keys.contains(&party(&s.update.operator_id)));
                 if kept.is_empty() {
                     break;
                 }
@@ -531,7 +531,7 @@ impl LedgerView {
                 ..Default::default()
             };
             let keys = seated_by(&c.read, &id);
-            let ours = |s: &SentUpdate| keys.contains(&s.update.operator_id) || opens(s, &id);
+            let ours = |s: &SentUpdate| keys.contains(&party(&s.update.operator_id)) || opens(s, &id);
             let (got, whole) = transport
                 .fetch_ledger_updates_where(&id, &which, ours)
                 .await
@@ -547,7 +547,7 @@ impl LedgerView {
         // each possible custodian's newest, from the keys that send its updates
         let mut authors: Vec<PublicKey> = (c.read.iter())
             .filter(|s| opens(s, &id) || s.update.message.get(2) == Some(&55))
-            .map(|s| s.update.operator_id)
+            .map(|s| party(&s.update.operator_id))
             .collect();
         authors.sort();
         authors.dedup();
@@ -561,7 +561,7 @@ impl LedgerView {
                     ..Default::default()
                 };
                 let (newest, _) = transport
-                    .fetch_ledger_updates_where(&id, &which, |s| s.update.operator_id == author)
+                    .fetch_ledger_updates_where(&id, &which, |s| party(&s.update.operator_id) == author)
                     .await
                     .map_err(failed)?;
                 c.keep(newest);
@@ -581,7 +581,7 @@ impl LedgerView {
                     };
                     let (more, _) = transport
                         .fetch_ledger_updates_where(&id, &which, |s| {
-                            keys.contains(&s.update.operator_id)
+                            keys.contains(&party(&s.update.operator_id))
                         })
                         .await
                         .map_err(failed)?;
@@ -1204,7 +1204,7 @@ const SENDERS: usize = 5;
 /// The keys that send `author`'s updates: its own, then those that sent the most of `read`.
 fn senders_of(read: &[SentUpdate], author: &PublicKey) -> Vec<nostr_sdk::PublicKey> {
     let mut sent: std::collections::HashMap<nostr_sdk::PublicKey, usize> = Default::default();
-    for s in read.iter().filter(|s| s.update.operator_id == *author) {
+    for s in read.iter().filter(|s| party(&s.update.operator_id) == *author) {
         *sent.entry(s.sender).or_default() += 1;
     }
     sent.insert(nostr_key(author), usize::MAX);

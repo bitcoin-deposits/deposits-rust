@@ -134,6 +134,10 @@ struct Reader<'a> {
 /// ([`CUSTODY_OPS`]), its newest, and those [`Unread::Wants`] asked for, in any order, among whatever
 /// else was published. The caller has checked each ([`SignedLedgerUpdate::verify_authentic`]).
 /// `asked`: the sequences it has asked for already; what they did not show is absent.
+///
+/// Every key is read in its party's one form first ([`crate::acceptance::one_per_update`]): a copy
+/// with a key's parity byte flipped is the update it copies, here as to every reader, also where a
+/// relay holds only the copy.
 pub fn custody_of(
     authentic: &[SignedLedgerUpdate],
     ledger_id: &str,
@@ -147,6 +151,7 @@ pub fn custody_of(
         .filter(|u| u.ledger_id == id)
         .cloned()
         .collect();
+    let of_it = crate::acceptance::one_per_update(of_it);
     let (operator, reserves, genesis_block) = crate::chain::ledger_open_of(&of_it, ledger_id)
         .ok_or_else(|| no("no LedgerOpen that derives this ledger's id was read"))?;
     let reader = Reader::new(&of_it, asked);
@@ -673,8 +678,13 @@ pub fn opens(u: &SignedLedgerUpdate, ledger_id: &str) -> bool {
         && crate::chain::ledger_open_of(std::slice::from_ref(u), ledger_id).is_some()
 }
 
-/// The keys that may have written custody updates of the ledger, as `read` (authentic updates) names
-/// them: its opener and everyone any of them seated.
+/// `key` as [`seated_by`] names it: a party is its x (DEP-02 "Keys are compared by x").
+pub fn party(key: &PublicKey) -> PublicKey {
+    key.x_only_public_key().0.public_key(bitcoin::secp256k1::Parity::Even)
+}
+
+/// The keys that may have written custody updates of the ledger, each as [`party`] gives it, as
+/// `read` (authentic updates) names them: its opener and everyone any of them seated.
 pub fn seated_by<'a>(
     read: impl Iterator<Item = &'a SignedLedgerUpdate>,
     ledger_id: &str,
@@ -682,16 +692,16 @@ pub fn seated_by<'a>(
     let mut keys = std::collections::HashSet::new();
     for u in read {
         if opens(u, ledger_id) {
-            keys.insert(u.operator_id);
+            keys.insert(party(&u.operator_id));
         }
         match LedgerOperation::tlv_decode(&u.message) {
             Ok(LedgerOperation::QuorumAddMember { quorum_member, .. }) => {
-                keys.insert(quorum_member);
+                keys.insert(party(&quorum_member));
             }
             Ok(LedgerOperation::QuorumBegin {
                 quorum_members, ..
             }) => {
-                keys.extend(quorum_members.iter().map(|m| m.pubkey));
+                keys.extend(quorum_members.iter().map(|m| party(&m.pubkey)));
             }
             _ => {}
         }

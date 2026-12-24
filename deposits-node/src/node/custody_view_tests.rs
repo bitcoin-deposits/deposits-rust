@@ -255,6 +255,48 @@ async fn a_false_operator_is_not_read() {
     assert!(why(&v).contains("do not show the whole of the dispute"), "{}", why(&v));
 }
 
+/// A copy of an update with a key's parity byte flipped, which anyone can make, is that update
+/// (DEP-02 "Keys are compared by x"): a relay that holds only the copies, of the `LedgerOpen`, of the
+/// operator's updates or of what its members cosigned, shows the ledger the updates show.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_relay_that_holds_only_parity_copies_shows_the_ledger() {
+    let net = TestNet::new(100).await;
+    let (c, _) = renewed(&net, SECOND);
+    let flip = |k: &bitcoin::secp256k1::PublicKey| {
+        let mut b = k.serialize();
+        b[0] ^= 1;
+        bitcoin::secp256k1::PublicKey::from_slice(&b).unwrap()
+    };
+    let header = |u: &SignedLedgerUpdate| {
+        let mut u = u.clone();
+        u.operator_id = flip(&u.operator_id);
+        u
+    };
+    let cosigner = |u: &SignedLedgerUpdate| {
+        let mut f = u.clone();
+        if let [c] = &mut f.cosignatures[..] {
+            c.cosigner_pubkey = flip(&c.cosigner_pubkey);
+        }
+        f
+    };
+    let shown = |v: &LedgerView| {
+        let s = &v.verified().unwrap_or_else(|| panic!("{}", why(v))).state;
+        (s.sequence, s.parent_pubkey, s.quorum_expiry, members(v))
+    };
+    let whole = c.updates.iter().collect::<Vec<_>>();
+    let is = shown(&read(&[&relay(&whole).await], &c.id).await);
+    let open_only: Vec<_> = (c.updates.iter().enumerate())
+        .map(|(i, u)| if i == 0 { header(u) } else { u.clone() })
+        .collect();
+    let every: Vec<_> = c.updates.iter().map(header).collect();
+    let both: Vec<_> = every.iter().map(cosigner).collect();
+    for (what, us) in [("the LedgerOpen's", open_only), ("every update's", every), ("the cosigners' too", both)] {
+        assert!(us.iter().all(|u| u.verify_authentic().is_ok()), "{what}: authentic");
+        let v = read(&[&relay(&us.iter().collect::<Vec<_>>()).await], &c.id).await;
+        assert_eq!(shown(&v), is, "{what} copies");
+    }
+}
+
 /// Anyone can publish under a ledger's tag. Thousands of custody changes by strangers, all in one
 /// second and the newest there is, change nothing and cost seconds.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -431,6 +473,21 @@ async fn write_custody_read_vector() {
             &[],
         );
     }
+    // Where only copies are held, a copy is the update (DEP-02 "Keys are compared by x").
+    let copy = |u: &SignedLedgerUpdate| {
+        let mut u = u.clone();
+        let mut key = u.operator_id.serialize();
+        key[0] ^= 1;
+        u.operator_id = bitcoin::secp256k1::PublicKey::from_slice(&key).unwrap();
+        u
+    };
+    let copies: Vec<_> = all.iter().map(copy).collect();
+    case(
+        "the first, with only a copy of its LedgerOpen whose operator key has its parity byte flipped",
+        copies[..1].iter().chain(&all[1..]).collect(),
+        &[],
+    );
+    case("the first, with only such copies of every update", copies.iter().collect(), &[]);
     case("without its LedgerOpen", hiding(0), &[]);
     case("without its second QuorumBegin", hiding(begun), &[]);
     case(

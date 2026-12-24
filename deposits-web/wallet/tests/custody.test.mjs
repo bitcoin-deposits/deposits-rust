@@ -25,7 +25,7 @@ const TWO = 'two quorums, and the newest updates';
 
 test('custody_read.json', async () => {
   await read(named(TWO), relay([]));   // loads the module
-  assert.equal(cases.length, 15);
+  assert.equal(cases.length, 19);
   for (const c of cases) assert.deepEqual(JSON.parse(custody_case(JSON.stringify(c))), c.expect, c.name);
 });
 

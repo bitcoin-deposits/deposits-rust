@@ -5,7 +5,7 @@
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 use bitcoin::secp256k1::PublicKey;
-use deposits_core::custody_read::{custody_of, opens, seated_by, Unread, CUSTODY_OPS, NEWEST};
+use deposits_core::custody_read::{custody_of, opens, party, seated_by, Unread, CUSTODY_OPS, NEWEST};
 use deposits_core::tlv::TlvDecode;
 use deposits_core::SignedLedgerUpdate;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -97,7 +97,7 @@ impl Custody {
             let keys = self.seated();
             let mut took = false;
             for s in kept.drain(..) {
-                if !keys.contains(&s.update.operator_id) && !opens(&s.update, &self.ledger_id) {
+                if !keys.contains(&party(&s.update.operator_id)) && !opens(&s.update, &self.ledger_id) {
                     if self.size + s.event.content.len() <= ASIDE {
                         self.size += s.event.content.len();
                         self.aside.push(s);
@@ -116,7 +116,7 @@ impl Custody {
                 return self.read.len() - before;
             }
             let keys = self.seated();
-            let of_it = |s: &Sent| keys.contains(&s.update.operator_id);
+            let of_it = |s: &Sent| keys.contains(&party(&s.update.operator_id));
             (kept, self.aside) = std::mem::take(&mut self.aside).into_iter().partition(of_it);
             self.size = self.aside.iter().map(|s| s.event.content.len()).sum();
         }
@@ -154,11 +154,11 @@ impl Custody {
     pub fn custodians(&self) -> String {
         let of = |s: &&Sent| opens(&s.update, &self.ledger_id) || s.update.message.get(2) == Some(&55);
         let authors: BTreeSet<PublicKey> =
-            self.read.iter().filter(of).map(|s| s.update.operator_id).collect();
+            self.read.iter().filter(of).map(|s| party(&s.update.operator_id)).collect();
         let mut keys = BTreeSet::new();
         for author in authors {
             let mut sent: BTreeMap<&str, usize> = BTreeMap::new();
-            for s in self.read.iter().filter(|s| s.update.operator_id == author) {
+            for s in self.read.iter().filter(|s| party(&s.update.operator_id) == author) {
                 *sent.entry(&s.event.pubkey).or_default() += 1;
             }
             let own = x_only(&author);
