@@ -236,6 +236,77 @@ fn cosign_params(on: &deposits_core::ledger::Ledger, op: LedgerOperation, height
     })
 }
 
+/// DEP-23 §5, §8.4: a `QuorumRemoval` and an `OperatorSeat` are a vault key's to record, so the
+/// request to cosign one is its recorder's and not the operator's, who is the one being removed.
+/// (merge9's "who may ask" took `cosign_update` from the operator alone; cl-deposits' keys ask
+/// under their own.) Naming a recorder opens nothing else: not for a stranger, and not for an
+/// update that is no vault record.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_vault_records_cosign_is_its_recorders_to_ask() {
+    let q = Quorum::with(false).await;
+    let ledger = q.op.ledger(&q.id);
+    let tip = q.net.chain.tip();
+    let removal = LedgerOperation::QuorumRemoval {
+        reserves_id: String::new(),
+        spending_txid: [1; 32],
+        new_outpoint_txid: [1; 32],
+        new_outpoint_vout: 0,
+        amount: 0,
+        ledger_hash: [0; 32],
+        quorum_members: Vec::new(),
+        quorum_standbys: Vec::new(),
+        collateral_amount: 0,
+        splice_in_outpoint: None,
+        splice_in_amount: None,
+        rotation_rungs: Vec::new(),
+        removed_keys: Vec::new(),
+        removal_proofs: None,
+        vacate_reason: Some(3),
+        vacate_height: None,
+        uncredited: Vec::new(),
+    };
+    let x = |k: &bitcoin::secp256k1::Keypair| hex::encode(k.x_only_public_key().0.serialize());
+    let (recorder, m) = (q.ms[0].kp, &q.ms[1]);
+    let ask = |op: LedgerOperation, sender: String| {
+        let mut params = cosign_params(&ledger, op, tip);
+        params["recorder"] = recorder.public_key().to_string().into();
+        let request = LedgerRequest {
+            action: "cosign_update".into(),
+            ledger_id: q.id.clone(),
+            params,
+            event_id: "cd".repeat(32),
+            sender,
+            timestamp: now(),
+            gift_wrap_sender: None,
+            subkey_account: None,
+            subkey_attestation: None,
+            addressee: None,
+        };
+        async move {
+            let (ok, _, why) = m.node.process_cosign_request(&request).await;
+            assert!(!ok, "a removal that removes nothing was cosigned");
+            why.unwrap_or_default()
+        }
+    };
+    // a stranger, and the operator, naming a key of the vault
+    for other in [kp(99), q.op.kp] {
+        let why = ask(removal.clone(), x(&other)).await;
+        assert!(why.contains("is for its recorder"), "{why}");
+    }
+    // the recorder is heard: what refuses this one is the record itself
+    let why = ask(removal.clone(), x(&recorder)).await;
+    assert!(
+        !why.contains("is for its recorder") && !why.contains("is for this ledger's operator"),
+        "{why}"
+    );
+    assert!(why.contains("Cosign refused"), "{why}");
+    // and a recorder named for an ordinary update takes it nowhere
+    let draft = super::super::batch_rules_tests::open(77);
+    let draft = ledger.state.fill_balance_commitments_at(draft, tip);
+    let why = ask(draft, x(&recorder)).await;
+    assert!(why.contains("no vault record"), "{why}");
+}
+
 /// A stranger asks the members to cosign an update the operator never wrote, at its next sequence.
 /// They must not: a member whose key a separate signer holds signs one update a sequence and
 /// remembers it on disk, so the operator's own was refused ever after and the ledger stood still

@@ -556,7 +556,27 @@ impl Node {
         // request carries no signature of the operator's, and a stranger's draft at the next
         // sequence, once signed, is the one a separate signer remembers: it refused the operator's
         // own there for good, and the ledger stood still (2026-12-17).
-        if let Err(why) = self.check_asked_by_operator(request) {
+        // A vault record (DEP-23 §5, §8.4) is its recorder's word instead: the key of the vault
+        // the request names, which `check_vault_record` below holds to the vault and to the
+        // record's own header. Nobody else's draft of one reaches the signer either.
+        let asked = match vault_record_request(&request.params) {
+            None => self.check_asked_by_operator(request),
+            Some(named) => {
+                let recorder = hex::decode(named)
+                    .ok()
+                    .and_then(|b| PublicKey::from_slice(&b).ok());
+                let attestation = (request.subkey_account.as_deref())
+                    .zip(request.subkey_attestation.as_deref());
+                match recorder {
+                    Some(r) if crate::node::request_auth::speaks_for(&r, &request.sender, attestation) => Ok(()),
+                    _ => Err(format!(
+                        "a vault record's cosign_update is for its recorder, not {}",
+                        &request.sender[..16.min(request.sender.len())]
+                    )),
+                }
+            }
+        };
+        if let Err(why) = asked {
             return (false, None, Some(why));
         }
         let target_operator_id = Some(target_operator_id);
@@ -606,6 +626,14 @@ impl Node {
                     LedgerOperation::QuorumRemoval { .. } | LedgerOperation::OperatorSeat { .. }
                 )
             });
+        if vault_record.is_none() && vault_record_request(&request.params).is_some() {
+            // naming a recorder takes no ordinary update past "who may ask"
+            return (
+                false,
+                None,
+                Some("Cosign refused: a recorder is named for what is no vault record".into()),
+            );
+        }
         if let Some(op) = &vault_record {
             let recorder = request
                 .params
