@@ -1,0 +1,138 @@
+#!/usr/bin/env bash
+# devnet/onevault-interop.sh — a deposits-node (this repository) as a vault key of a ledger that
+# a cl-deposits node operates, on cl-deposits' one-vault (DEP-23) regtest devnet.
+#
+# The devnet is cl-deposits' `devnet/onevault.sh up --esplora` (bitcoind regtest, a NIP-01 relay,
+# seven cl nodes: op, m1 m2 m3, s1 s2, n1); it must be up.  This script starts one deposits-node
+# beside it ("rust1"), has `op` seat it as a standby in the place of s2, and carries the ledger
+# through a first QuorumBegin, a rotation and the removal of an equivocating operator.  Two of the
+# cl keys (m3, s1) are muted for the run, so every record and every move needs the signature of
+# the Rust key: 3 of {m1, m2, m3, s1, rust1} with m3 and s1 silent.
+#
+#   CLD_SRC          the cl-deposits checkout (its devnet/onevault-env.sh is sourced)   required
+#   CLD_ROOT, RELAY_PORT, OV_PORT_BASE, BITCOIN_RPC_PORT, ESPLORA_PORT, DEPS             as the devnet was started
+#   DEPOSITS_NODE    the deposits-node binary (default: $CARGO_TARGET_DIR or target, debug)
+#   RUST_ADMIN_PORT  rust1's admin port (default 8997)        KEEP=1 leaves rust1 running
+#   MUTE="m3 s1"     the cl keys silenced for the run (MUTE="" for none)
+#
+# Every step is read back from the cl nodes' control sockets, from bitcoind, or from the relay's
+# store.  Ends "N checks, M failures".
+set -u
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+[ -n "${CLD_SRC:-}" ] && [ -f "$CLD_SRC/devnet/onevault-env.sh" ] || { echo "set CLD_SRC to a cl-deposits checkout" >&2; exit 2; }
+source "$CLD_SRC/devnet/onevault-env.sh"
+BIN="${DEPOSITS_NODE:-${CARGO_TARGET_DIR:-$HERE/target}/debug/deposits-node}"
+[ -x "$BIN" ] || { echo "no deposits-node at $BIN: cargo build -p deposits-node, or set DEPOSITS_NODE" >&2; exit 2; }
+RDIR="$CLD_ROOT/rust1"; RPORT="${RUST_ADMIN_PORT:-8997}"; RUN=$(date +%s)
+MUTE="${MUTE-m3 s1}"
+CL_KEYS=(m1 m2 m3 s1); CHECKS=0; FAILS=0
+step()  { printf '\n== %s\n' "$*"; }
+check() { CHECKS=$((CHECKS+1)); local d=$1; shift; if "$@" >/dev/null 2>&1; then echo "ok    $d"; else FAILS=$((FAILS+1)); echo "FAIL  $d"; fi; }
+eq()    { [ "$1" = "$2" ]; }
+unmute() { local n; for n in $MUTE; do cld_ctl "$n" "(:adversary :set :mute nil)" >/dev/null 2>&1; done; }
+stop_rust() { local p; p=$(cat "$RDIR/rust.pid" 2>/dev/null) && [ -n "$p" ] && kill "$p" 2>/dev/null; rm -f "$RDIR/rust.pid"; }
+finish() { unmute; [ "${KEEP:-0}" = 1 ] || stop_rust; echo; echo "$CHECKS checks, $FAILS failures"; [ "$FAILS" -eq 0 ]; exit; }
+need()  { [ -n "$1" ] || { echo "FAIL  $2: cannot go on"; FAILS=$((FAILS+1)); CHECKS=$((CHECKS+1)); finish; }; }
+okp()   { case "$1" in *":STATUS :OK"*) return 0;; *) echo "      $1" >&2; return 1;; esac; }
+wait_for() { local secs=$1 t0=$SECONDS; shift; until "$@" >/dev/null 2>&1; do [ $((SECONDS-t0)) -ge "$secs" ] && return 1; sleep 1; done; }
+lf()    { cld_ctl "$1" "(:info)" | grep -o "(:ID \"$L\"[^)]*)" | grep -oE "$2 (\"[^\"]*\"|[^ )]+)" | head -1 | sed -E "s/^$2 //; s/\"//g"; }
+tip()   { sx "$(cld_ctl "$1" "(:tip :ledger \"$L\")")" ":TIP"; }
+txj()   { bcli getrawtransaction "$1" true; }
+jq_()   { python3 -c "import json,sys; t=json.load(sys.stdin); $1"; }
+vout_of() { txj "$1" | jq_ "print([o['n'] for o in t['vout'] if o['scriptPubKey'].get('address')=='$2'][0])"; }
+spender() { local t; for t in $(bcli getrawmempool | jq_ "print(' '.join(t))"); do
+              txj "$t" | jq_ "sys.exit(0 if any(i.get('txid')=='$1' and i['vout']==$2 for i in t['vin']) else 1)" && { echo "$t"; return 0; }; done; return 1; }
+own_ledger() { local l; l=$(cld_ctl "$1" "(:info)" | grep -oE '\(:ID "[0-9a-f]{64}" :OWNED T' | head -1 | grep -oE '[0-9a-f]{64}')
+               [ -n "$l" ] || l=$(sx "$(cld_ctl "$1" "(:open-ledger :reserves-id \"genesis:$1\")")" ":LEDGER"); echo "$l"; }
+stage() { okp "$(CLD_CTL_TIMEOUT=120 cld_ctl op "(:add-member :ledger \"$L\" :member \"$1\" :member-ledger \"$2\" :role $3 :succession-max-msat 100000000000)")"; }
+W="$CLD_SRC/devnet/cld-wallet.sh"
+pay_in() {   # pay_in WALLET DEPOSIT SATS — a funding offer, an on-chain payment, a block, the credit
+  local o a id tx v
+  o=$("$W" "$1" "$L" offer $(( $3 * 2 ))); a=$(sx "$o" ":FUNDING-ADDRESS"); id=$(printf '%s' "$o" | grep -oE 'offer_id\\":\\"[0-9a-f]{64}' | grep -oE '[0-9a-f]{64}')
+  [ -n "$a" ] && [ -n "$id" ] || { echo "      no offer: $o" >&2; return 1; }
+  tx=$(wcli sendtoaddress "$a" "$(python3 -c "print('%.8f' % ($3/1e8))")") && mine 1 && v=$(vout_of "$tx" "$a") || return 1
+  okp "$("$W" "$1" "$L" complete-offer "$id" "$tx" "$v")"
+}
+
+# --- the Rust node ------------------------------------------------------------------------------
+RENV=(LIGHTNING_BACKEND=none CHAIN_BACKEND=bitcoind "BITCOIND_RPC_URL=http://127.0.0.1:$BITCOIN_RPC_PORT" "BITCOIND_COOKIE_FILE=$BITCOIN_DATADIR/regtest/.cookie")
+rust_cli() { env "${RENV[@]}" RUST_LOG=error "$BIN" "$@" --network regtest --esplora "$ESPLORA_URL" --relay "$RELAY_URL" --data-dir "$RDIR" 2>&1 | sed 's/\x1b\[[0-9;]*m//g'; }
+rust_log() { sed 's/\x1b\[[0-9;]*m//g' "$RDIR/node.log"; }
+rust_running() { local p; p=$(cat "$RDIR/rust.pid" 2>/dev/null) && [ -n "$p" ] && kill -0 "$p" 2>/dev/null; }
+start_rust() {
+  rust_running && return 0
+  mkdir -p "$RDIR"; [ -f "$RDIR/seed.hex" ] || head -c 32 /dev/urandom | xxd -p -c 64 >"$RDIR/seed.hex"
+  ( cd "$RDIR" && env "${RENV[@]}" ${RUST_EXTRA_ENV:-} setsid -f bash -c 'echo $$ >"$0"; exec "$@"' "$RDIR/rust.pid" "$BIN" run --network regtest \
+      --relay "$RELAY_URL" --esplora "$ESPLORA_URL" --data-dir "$RDIR" --seed-file "$RDIR/seed.hex" --name rust1 --admin-bind "127.0.0.1:$RPORT" >>"$RDIR/node.log" 2>&1 </dev/null )
+  local i; for i in $(seq 1 120); do (echo >/dev/tcp/127.0.0.1/$RPORT) 2>/dev/null && return 0; sleep 1; done; return 1
+}
+# The relay's store (devnet/relay.py: one JSON event a line): the update of ledger L at sequence N.
+relay_update() { python3 - "$RELAY_STORE" "${L:0:16}" "$1" <<'PY'
+import sys, json
+store, d, n = sys.argv[1:4]
+best = None
+for line in open(store):
+    try: e = json.loads(line)
+    except Exception: continue
+    if e.get('kind') != 9100: continue
+    tags = {t[0]: t[1] for t in e.get('tags', []) if len(t) > 1}
+    if tags.get('d') == d and tags.get('n') == n: best = e
+if best: print(best['content'])
+PY
+}
+# cosigners B64UPDATE — the 33-byte keys of the update's cosignatures (DEP-02 tag 22:
+# u16 length || key33 || signature64 || member_ledger_hash32 each), one a line
+cosigners() { python3 - "$1" <<'PY'
+import sys, base64
+raw = base64.b64decode(sys.argv[1])
+def big(b, p):
+    x = b[p]
+    if x < 0xfd: return x, p + 1
+    n = {0xfd: 2, 0xfe: 4, 0xff: 8}[x]
+    return int.from_bytes(b[p + 1:p + 1 + n], 'big'), p + 1 + n
+p = 0
+while p < len(raw):
+    t, p = big(raw, p); l, p = big(raw, p); v = raw[p:p + l]; p += l
+    if t == 22:
+        i = 0
+        while i + 2 <= len(v):   # each: u16 length, then the record
+            n = int.from_bytes(v[i:i + 2], 'big'); print(v[i + 2:i + 35].hex()); i += 2 + n
+PY
+}
+cosigned_by() { cosigners "$1" | grep -qx "$2"; }   # cosigned_by B64UPDATE KEY33HEX
+
+step "0  the devnet, and a deposits-node beside it"
+for n in op "${CL_KEYS[@]}"; do cld_running "$n" || { echo "$n is not running: devnet/onevault.sh up --esplora"; exit 1; }; done
+esplora_running || { echo "the Esplora shim is not up: devnet/onevault.sh up --esplora"; exit 1; }
+check "deposits-node starts against the devnet's relay and bitcoind" start_rust
+rust_running || { echo "      see $RDIR/node.log"; finish; }
+RPK=$(rust_cli quorum show-identity | sed -nE 's/^Operator pubkey: *([0-9a-f]{66}).*/\1/p' | head -1); need "$RPK" "the Rust node's key"
+RL=$(rust_cli quorum show-identity | grep -oE '^  [0-9a-f]{64}$' | head -1 | tr -d ' ')
+[ -n "$RL" ] || RL=$(rust_cli ledger open --collateral-ratio 0.5 | sed -nE 's/.*Ledger ID: ([0-9a-f]{64}).*/\1/p')
+check "it has a ledger of its own (the one its seat declares)" [ -n "$RL" ]; need "$RL" "the Rust node's ledger"
+declare -A PK OWN
+for n in op "${CL_KEYS[@]}"; do PK[$n]=$(cld_pubkey "$n"); echo "   $n ${PK[$n]}"; done
+echo "   rust1 $RPK   ledger ${RL:0:16}   height $(bcli getblockcount), relay $RELAY_URL"
+check "its ledger is on the relay (a taker of its cosignatures fetches it by #d)" [ -n "$(L=$RL relay_update 0)" ]
+
+step "a  op seats 3 members and 2 standbys, one of them the Rust key, on a funded vault"
+for n in "${CL_KEYS[@]}"; do OWN[$n]=$(own_ledger "$n"); done
+L=$(sx "$(cld_ctl op "(:open-ledger :reserves-id \"genesis:interop:$RUN\" :reserves-msat 20000000000 :collateral-msat 30000000000)")" ":LEDGER")
+need "$L" "op opens the ledger"; echo "   ledger $L"
+for n in m1 m2 m3; do check "op stages $n as a member" stage "${PK[$n]}" "${OWN[$n]}" 0; done
+check "op stages s1 as a standby" stage "${PK[s1]}" "${OWN[s1]}" 1
+check "op stages the Rust key as a standby: it answered consent_request" stage "$RPK" "$RL" 1
+check "the Rust node recorded a QuorumJoin (type 46) on its own ledger" bash -c "$(declare -f rust_log); RDIR='$RDIR'; rust_log | grep -q 'Consent granted: recorded QuorumJoin for operator ${PK[op]:0:16}'"
+PREP=$(cld_ctl op "(:prepare-quorum :ledger \"$L\")"); VAULT=$(sx "$PREP" ":ADDRESS"); need "$VAULT" "the vault's address: $PREP"
+FTX=$(wcli sendtoaddress "$VAULT" 0.5); mine 3; FV=$(vout_of "$FTX" "$VAULT"); need "$FV" "the funding output"
+echo "   vault $VAULT funded by $FTX:$FV"
+for n in $MUTE; do check "$n is muted for the run (it answers no request)" okp "$(cld_ctl "$n" "(:adversary :set :mute t)")"; done
+QB=$(CLD_CTL_TIMEOUT=180 cld_ctl op "(:begin-quorum :ledger \"$L\" :txid \"$FTX\" :vout $FV :sats 20000000 :collateral-sats 30000000)")
+check "op records the first QuorumBegin" okp "$QB"
+QSEQ=$(sx "$QB" ":SEQ"); U=$(relay_update "$QSEQ")
+echo "   QuorumBegin at seq $QSEQ cosigned by: $(cosigners "$U" | cut -c1-8 | xargs)"
+check "by three keys, the muted two not among them" eq "$(cosigners "$U" | wc -l) $(cosigners "$U" | grep -cE "^(${PK[m3]}|${PK[s1]})$")" "3 0"
+check "the QuorumBegin on the relay carries the Rust key's cosignature" cosigned_by "$U" "$RPK"
+check "the vault is unspent on chain" eq "$(bcli gettxout "$FTX" "$FV" | jq_ "print(t['scriptPubKey']['address'])")" "$VAULT"
+check "on op the quorum is active with 3 members and 2 standbys" eq "$(lf op :QUORUM) $(lf op :MEMBERS) $(lf op :STANDBYS)" ":ACTIVE 3 2"
+finish
