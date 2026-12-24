@@ -2127,10 +2127,12 @@ fn verify_non_conforming_cosignature_rooted_plain(
             .copied()
             .find(|u| u.sequence_number == *governing_quorumbegin_seq)
     };
+    // DEP-23 §6: a QuorumRemoval makes a vault as a QuorumBegin does, and governs after it.
+    let governing_op = governing.and_then(|g| LedgerOperation::tlv_decode(&g.message).ok());
     let is_qb = match governing {
-        Some(g) => matches!(
-            LedgerOperation::tlv_decode(&g.message),
-            Ok(LedgerOperation::QuorumBegin { .. })
+        Some(_) => matches!(
+            governing_op,
+            Some(LedgerOperation::QuorumBegin { .. } | LedgerOperation::QuorumRemoval { .. })
         ),
         None => root.is_some_and(|cp| {
             prefix
@@ -2141,14 +2143,58 @@ fn verify_non_conforming_cosignature_rooted_plain(
     };
     if !is_qb {
         return Err(format!(
-            "update at governing_quorumbegin_seq {} is not a QuorumBegin",
+            "update at governing_quorumbegin_seq {} is not a QuorumBegin or a QuorumRemoval",
             governing_quorumbegin_seq
         ));
+    }
+    // The governing record names the accused: among its members, or (DEP-23 §4) among its
+    // standbys when the fault is one they sign, a record, a seat, or the update that completes
+    // a drawn operator's staging (§8.4).
+    let fault_op = LedgerOperation::tlv_decode(&fault_update.message).ok();
+    if let (
+        false,
+        Some(
+            LedgerOperation::QuorumBegin {
+                quorum_members,
+                quorum_standbys,
+                ..
+            }
+            | LedgerOperation::QuorumRemoval {
+                quorum_members,
+                quorum_standbys,
+                ..
+            },
+        ),
+    ) = (accused_is_operator, &governing_op)
+    {
+        let named = |set: &[crate::messages::QuorumMemberRef]| {
+            set.iter()
+                .any(|m| m.pubkey.serialize() == accused_bytes[..])
+        };
+        let standbys_sign = fault_op.as_ref().is_some_and(|op| {
+            matches!(
+                op,
+                LedgerOperation::QuorumBegin { .. }
+                    | LedgerOperation::QuorumRemoval { .. }
+                    | LedgerOperation::OperatorSeat { .. }
+            ) || state.staging_completes(op)
+        });
+        if !(named(quorum_members) || (standbys_sign && named(quorum_standbys))) {
+            return Err("the governing record does not name the accused".into());
+        }
     }
 
     // (5) Judge. The fault's signer must be the ledger's operator
     //     at that sequence: an update anyone else signed is not the ledger's.
-    if !same_x(&state.parent_pubkey, &fault_update.operator_id) {
+    // DEP-23 §4: a key of the vault records a removal and takes the seat; those are the
+    // ledger's updates too.
+    let recorded_by_vault_key = state.is_one_vault()
+        && matches!(
+            fault_op,
+            Some(LedgerOperation::QuorumRemoval { .. } | LedgerOperation::OperatorSeat { .. })
+        )
+        && state.vault_keys().contains(&fault_update.operator_id);
+    if !same_x(&state.parent_pubkey, &fault_update.operator_id) && !recorded_by_vault_key {
         return Err(format!(
             "the fault update's signer does not operate the ledger at seq {}: \
              its operator there is {} — not this ledger's update, fail closed",
