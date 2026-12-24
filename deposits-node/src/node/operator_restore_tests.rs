@@ -102,14 +102,28 @@ async fn restore(
             reserves,
             updates: full[..full.len() - n].to_vec(),
         });
+        // as a start marks what it loads from the disk, and `hold` does not: without it a request
+        // that came before the read below was drafted at the old tip (6 of 90 loaded runs, 2026-12-24)
+        op2.node.handler.own_ledger_opened(&id);
+        op2.node.handler.opened_here.lock().unwrap().remove(&id);
     }
     op2.start().await;
     if caught_up {
-        op2.node.catch_up_owned_ledgers_at_startup().await;
+        // (one read: the start's own goes on for as long as a ledger may not be signed on)
+        let _ = op2.node.catch_up_owned_ledger(&id).await;
     }
     let held = op2.node.get_ledger(&id).map(|l| l.state.sequence);
     let (action, params) = act(3);
-    let r = ask(&net, &opk.secret_key(), &id, action, params, 12).await;
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let r = loop {
+        let r = ask(&net, &opk.secret_key(), &id, action, params.clone(), 12).await;
+        // asked before the read has finished: refused for now, and asked again
+        let not_yet = |r: &crate::nostr::LedgerResponse| r.error.as_ref().is_some_and(|e| e.contains(crate::handler::OWN_NOT_READ_YET));
+        if !r.as_ref().is_some_and(not_yet) || std::time::Instant::now() > until {
+            break r;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    };
     tokio::time::sleep(std::time::Duration::from_millis(800)).await;
     // every update the operator signed, wherever it is
     let judge = net.node(77).await;
@@ -212,7 +226,7 @@ async fn an_update_signed_alone_and_lost_everywhere_is_signed_twice() {
 async fn a_signer_that_survived_refuses_the_second_signature() {
     let o = restore(0, true, Some(1), true, true).await;
     let (ok, why) = o.answer.clone().expect("an answer");
-    assert!(!ok && why.contains("seq regression"), "{why}");
+    assert!(!ok && why.contains("one behind its signed mark (seq 2)"), "{why}");
     assert!(o.twice.is_empty(), "{:?}", o.twice);
     // and with the relay whole it goes on
     let o = restore(0, true, Some(1), false, false).await;
