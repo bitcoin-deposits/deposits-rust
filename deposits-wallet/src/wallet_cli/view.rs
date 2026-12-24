@@ -81,6 +81,17 @@ pub enum Watch {
     From([u8; 16], u64),
 }
 
+/// What a ledger's verified chain says of a deposit ([`LedgerView::opened`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Opened {
+    /// The descriptor its `DepositOpen` named, whose hash is its id.
+    pub at_open: String,
+    /// Its descriptor now, if the reading has the ledger's state: another, where it was rotated.
+    pub now: Option<String>,
+    /// Its balance and what of it is locked, in msats, if the reading has them.
+    pub held: Option<(u64, u64)>,
+}
+
 /// How far back a lock that may still be pending is looked for.
 const LOCKS_FROM: u64 = 2 * 24 * 3600;
 
@@ -881,6 +892,46 @@ impl LedgerView {
         self.verified().map_or_else(Vec::new, |l| {
             (deposits_core::seat_warnings::seat_warnings(&l.history, &self.ledger_id).iter()).map(|w| w.line_at(Some(self.height()))).collect()
         })
+    }
+
+    /// What the verified chain says of `deposit`: the descriptor its `DepositOpen` named, `None` if the
+    /// chain did not open it; off the whole chain, or, for a custody reading, off the `DepositOpen` the
+    /// quorum in force vouched for. `Err`: it cannot be told (the chain, or the relays, do not say).
+    pub async fn opened(&self, transport: &NostrTransport, deposit: &[u8; 16]) -> Result<Option<Opened>, String> {
+        let ledger = self.verified().ok_or("the ledger's chain is not verified")?;
+        let open_of = |op: &LedgerOperation| {
+            op.leaves().into_iter().find_map(|leaf| match leaf {
+                LedgerOperation::DepositOpen { deposit_id, descriptor, .. } if deposit_id == deposit => Some(descriptor.clone()),
+                _ => None,
+            })
+        };
+        let Some(c) = self.custody.as_ref() else {
+            let opens = self.updates_where(|op| open_of(op).is_some()).map_err(|e| e.to_string())?;
+            let Some(at_open) = opens.iter().find_map(|(_, op)| open_of(op)) else { return Ok(None) };
+            let now = ledger.state.deposits.get(deposit);
+            return Ok(Some(Opened {
+                at_open,
+                now: now.map(|d| d.descriptor.clone()),
+                held: now.map(|d| (d.balance, d.locked_balance)),
+            }));
+        };
+        let read = c.now.as_ref().ok_or("its custody is not read")?;
+        let vouched = |s: &SentUpdate| read.vouched(&s.update).is_ok();
+        // its opening, and its key rotations, alone or in a batch
+        let which = UpdatesWhere { ops: &[20, 23, 90], deposit: Some(*deposit), ..Default::default() };
+        let senders = known_senders(&c.read, &self.ledger_id);
+        let found = all_where(transport, &self.ledger_id, which, &senders, vouched).await;
+        let mut found = found.ok_or("the relays do not say what opened it")?;
+        found.sort_by_key(|s| s.update.sequence_number);
+        let ops: Vec<LedgerOperation> = found.iter().filter_map(|s| LedgerOperation::tlv_decode(&s.update.message).ok()).collect();
+        let Some(at_open) = ops.iter().find_map(open_of) else { return Ok(None) };
+        let rotated = ops.iter().flat_map(|op| op.leaves().into_iter().cloned().collect::<Vec<_>>()).filter_map(|leaf| match leaf {
+            LedgerOperation::DepositKeyRotate { deposit_id, new_descriptor, .. } if deposit_id == *deposit => Some(new_descriptor),
+            _ => None,
+        });
+        let now = rotated.last().unwrap_or_else(|| at_open.clone());
+        // A custody reading has no balances.
+        Ok(Some(Opened { at_open, now: Some(now), held: None }))
     }
 
     /// Whether only the updates that decide whose ledger it is were read.

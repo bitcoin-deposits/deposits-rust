@@ -2526,6 +2526,135 @@ async fn the_same_exit_run_again_after_a_lost_answer_is_one_exit() {
     assert!(n.len() >= 3 && n.iter().all(|x| *x == n[0]), "without it, one nonce: {n:?}");
 }
 
+/// A wallet back from its phrase: the deposits its keys opened go in where a ledger's verified chain
+/// opened them, from where either wallet counted its keys; one that only a relay names is not taken, and
+/// no key the relays show is handed out again. The phrase comes from a file, never the command line, and
+/// what is written is its owner's alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_wallet_restored_from_its_phrase_takes_what_the_ledgers_opened() {
+    use deposits_wallet::wallet_cli::{derive_secret_key_at_index, keys, keys::{first_of, MOST_SKIPPED, UNSEEN}, restore};
+    use std::os::unix::fs::PermissionsExt;
+    if let Ok(args) = std::env::var(ALONE) {
+        let args: Vec<String> = serde_json::from_str(&args).unwrap();
+        if args[0] == "next" {
+            // the key the restored directory's next deposit gets
+            let config = deposits_wallet::wallet_cli::parse_config(&args[1..]).unwrap();
+            let t = deposits_nostr::NostrTransportBuilder::new(config.nostr_key().unwrap()).relay(&config.relays[0]).build().await.unwrap();
+            let known = deposits_wallet::wallet_cli::load_deposit_key_index(&config.data_dir).unwrap();
+            println!("NEXT {}", keys::for_a_new_deposit(&t, &config, known).await.unwrap());
+            return;
+        }
+        restore::restore(&args).await.unwrap();
+        return;
+    }
+    const PHRASE: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+    let (seed, regtest) = (restore::seed_of_phrase(PHRASE).unwrap(), bitcoin::Network::Regtest);
+    let ours = |n: u32| {
+        let key = derive_secret_key_at_index(&seed, regtest, n).unwrap();
+        let d = format!("pk({})", key.public_key(&bitcoin::secp256k1::Secp256k1::new()));
+        (deposits_core::types::compute_deposit_id(&d), d)
+    };
+    let opened = |n: u32| {
+        let mut op = open(1);
+        let LedgerOperation::DepositOpen { deposit_id, descriptor, .. } = &mut op else { unreachable!() };
+        (*deposit_id, *descriptor) = ours(n);
+        op
+    };
+    let net = TestNet::new(100).await;
+    let m = members();
+    let all: Vec<&Keypair> = m.iter().collect();
+    // One ledger opened the web wallet's key 0, this wallet's first, and the key a fresh directory was given
+    // with no relay answering, the farthest the allocator jumps (review, 2026-12-22: restore stopped short of
+    // it); another has, past its chain, an update its quorum never signed that "opens" the next one.
+    let far = first_of(regtest) + MOST_SKIPPED;
+    let mut real = funded_at(&net, "bcrt1qrestore");
+    real.push(&kp(OP), opened(0), 31, &all);
+    real.push(&kp(OP), opened(first_of(regtest)), 31, &all);
+    real.push(&kp(OP), opened(far), 31, &all);
+    // and one whose owner rotated it to a key of another seed: not ours to sign for any more
+    let rotated = first_of(regtest) + 3;
+    real.push(&kp(OP), opened(rotated), 31, &all);
+    let rotate = LedgerOperation::DepositKeyRotate {
+        deposit_id: ours(rotated).0,
+        new_descriptor: descriptor(9),
+        nonce: 1,
+        expiry: 200,
+        witness: DescriptorWitness::new(),
+    };
+    let rotate = deposits_core::signing::sign_op(rotate, &derive_secret_key_at_index(&seed, regtest, rotated).unwrap()).unwrap();
+    real.push(&kp(OP), rotate, 31, &all);
+    // and one rotated to another key of this seed: still ours, under that key (review, 2026-12-22: it was told
+    // "this seed alone does not sign for" it). That key opened nothing of its own for a relay to show, and is the
+    // one a restored directory's next deposit would get.
+    let (moved, to) = (first_of(regtest) + 5, far + 2 + UNSEEN);
+    real.push(&kp(OP), opened(moved), 31, &all);
+    let rotate = LedgerOperation::DepositKeyRotate {
+        deposit_id: ours(moved).0,
+        new_descriptor: ours(to).1,
+        nonce: 1,
+        expiry: 200,
+        witness: DescriptorWitness::new(),
+    };
+    let rotate = deposits_core::signing::sign_op(rotate, &derive_secret_key_at_index(&seed, regtest, moved).unwrap()).unwrap();
+    real.push(&kp(OP), rotate, 31, &all);
+    publish_old(&net, &real.updates).await;
+    let mut other = funded_at(&net, "bcrt1qrestore2");
+    publish_old(&net, &other.updates).await;
+    other.push(&kp(OP), opened(far + 1), 31, &[]);
+    publish_old(&net, &other.updates[other.updates.len() - 1..]).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let phrase = dir.path().join("phrase.txt");
+    std::fs::write(&phrase, format!("{PHRASE}\n")).unwrap();
+    let new = dir.path().join("restored");
+    let run = |more: &[&str]| {
+        let args = [&[phrase.to_str().unwrap(), "--data-dir", new.to_str().unwrap(), "--network", "regtest", "--relay", &net.relay][..], more].concat();
+        let args = serde_json::to_string(&args).unwrap();
+        let name = "wallet_verify_tests::a_wallet_restored_from_its_phrase_takes_what_the_ledgers_opened";
+        alone(name, &args).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).output().unwrap()
+    };
+    let out = run(&[]);
+    assert!(out.status.success());
+    let said = String::from_utf8_lossy(&out.stdout).to_string();
+    let read = |f: &str| std::fs::read_to_string(new.join(f)).unwrap();
+    let kept: Vec<serde_json::Value> = serde_json::from_str(&read("deposits.json")).unwrap();
+    let mut got: Vec<(String, u64)> = kept.iter().map(|d| (d["ledger_id"].as_str().unwrap().to_string(), d["key_index"].as_u64().unwrap())).collect();
+    got.sort_by_key(|(_, n)| *n);
+    assert_eq!(got, [(id(&real), 0), (id(&real), u64::from(first_of(regtest))), (id(&real), u64::from(far)), (id(&real), u64::from(to))], "{said}");
+    let it = kept.iter().find(|d| d["key_index"] == to).unwrap();
+    assert_eq!((it["deposit_id"].as_str().unwrap(), it["descriptor"].as_str().unwrap()), (hex::encode(ours(moved).0).as_str(), ours(to).1.as_str()));
+    assert!(kept.iter().all(|d| d["status"] == "open"), "what it holds is the ledger's to say");
+    assert!(said.contains("Looked for: deposits of one key"), "{said}");
+    let told = format!("opened with key {rotated}, and its descriptor is {} now, which no key of this seed looked for signs for alone", descriptor(9));
+    assert!(said.contains(&told), "{said}");
+    assert!(said.contains(&format!("Relays asked: {}", net.relay)) && said.contains("relay not asked is missed"), "{said}");
+    assert!(said.contains("Not taken") && said.contains("verified chain does not"), "{said}");
+    assert_eq!(read("seed.hex"), hex::encode(seed));
+    // No key number is kept: the next deposit's key is past the last the relays show by UNSEEN, the keys a
+    // relay not asked may know (review, 2026-12-22: it was the next one, and could be on another ledger).
+    assert!(!new.join("deposit_key_index.txt").exists());
+    let next = serde_json::to_string(&["next", "--data-dir", new.to_str().unwrap(), "--network", "regtest", "--relay", &net.relay]).unwrap();
+    let name = "wallet_verify_tests::a_wallet_restored_from_its_phrase_takes_what_the_ledgers_opened";
+    let out = alone(name, &next).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).output().unwrap();
+    let out = String::from_utf8_lossy(&out.stdout).to_string();
+    let n: u32 = out.lines().find_map(|l| l.strip_prefix("NEXT ")).unwrap().parse().unwrap();
+    assert!(n > far + 1 + UNSEEN - 1, "{out}");
+    assert_ne!(n, to, "the key the rotated deposit signs with: {out}");
+    let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&new), 0o700);
+    for f in ["seed.hex", "deposits.json"] {
+        assert_eq!(mode(&new.join(f)), 0o600, "{f}");
+    }
+    // Not over a wallet, and not with the seed on the command line.
+    assert!(!run(&[]).status.success());
+    let elsewhere = dir.path().join("again");
+    let args = serde_json::to_string(&[phrase.to_str().unwrap(), "--data-dir", elsewhere.to_str().unwrap(), "--seed", &"11".repeat(32),
+        "--network", "regtest", "--relay", &net.relay]).unwrap();
+    let name = "wallet_verify_tests::a_wallet_restored_from_its_phrase_takes_what_the_ledgers_opened";
+    assert!(!alone(name, &args).stderr(std::process::Stdio::null()).status().unwrap().success());
+    assert!(!elsewhere.join("seed.hex").exists());
+}
+
 /// The process is killed (SIGKILL) while it writes its list, over and over: each payment it went on to
 /// send is there. And a last row that a crash of the machine cut short, at whatever byte, costs no other.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

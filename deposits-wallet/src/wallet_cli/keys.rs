@@ -29,7 +29,7 @@ pub const UNSEEN: u32 = 50;
 
 /// The most keys the allocator can leave unused before one it hands out: a directory that knows nothing
 /// begins [`UNSEEN`] past the last key seen, or, where no relay answers, past a whole look ahead. A restore
-/// looks on past one key it finds by at least this many before it stops.
+/// looks on past one key it finds by at least this many before it stops ([`super::restore`]).
 pub const MOST_SKIPPED: u32 = LOOK_AHEAD + UNSEEN;
 
 /// The first key from `from` with none used in the [`MOST_SKIPPED`] after it: a look ahead alone stopped
@@ -63,12 +63,19 @@ pub async fn for_a_new_deposit(
         }))
         .collect()
     };
+    // The keys this directory's deposits sign with: one rotated to a key of this seed (restore takes it) has no
+    // deposit of that key's own id for a relay to show.
+    let records = std::fs::read_to_string(config.data_dir.join("deposits.json")).ok();
+    let records: Vec<serde_json::Value> = records.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+    let held: HashSet<u32> =
+        records.iter().filter_map(|d| d["key_index"].as_u64().and_then(|n| u32::try_from(n).ok())).collect();
+    let held = &held;
     let used = |numbers: std::ops::Range<u32>| {
         let ids = ids(numbers);
         async move {
             let names: Vec<String> = ids.iter().map(|(id, _)| id.clone()).collect();
             let seen = transport.deposits_seen(&names).await.ok()?;
-            Some(ids.into_iter().filter(|(id, _)| seen.contains(id)).map(|(_, n)| n).collect())
+            Some(ids.into_iter().filter(|(id, n)| seen.contains(id) || held.contains(n)).map(|(_, n)| n).collect())
         }
     };
     let fresh = known.is_none();

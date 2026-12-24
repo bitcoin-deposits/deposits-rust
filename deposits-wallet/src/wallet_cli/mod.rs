@@ -11,6 +11,7 @@ pub mod locks;
 pub mod payments;
 pub mod proof;
 pub mod regtest;
+pub mod restore;
 pub mod sent;
 pub mod swap;
 pub mod view;
@@ -99,6 +100,7 @@ pub fn print_usage(program: &str) {
     eprintln!();
     eprintln!("Deposits:");
     eprintln!("  open <ledger_id>                 Create a deposit account (no funding yet)");
+    eprintln!("  restore <file | -> --data-dir D  A wallet back from its phrase (a file, or - to type it), its backup or the web wallet's state");
     eprintln!("  list                             List all your deposits with aliases");
     eprintln!("  lnurl [alias] [--domain D]       Print each deposit's lightning address");
     eprintln!("  balance                          Show balances across all deposits");

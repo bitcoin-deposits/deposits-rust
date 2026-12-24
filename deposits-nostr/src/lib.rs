@@ -6374,6 +6374,31 @@ impl NostrTransport {
         Ok(seen)
     }
 
+    /// The ledgers whose updates on the relays open one of `ids` (a `DepositOpen`, alone or in a batch), as
+    /// (deposit id, ledger id). What the relays say: whether the ledger's chain has it is for its reader.
+    pub async fn deposits_opened(&self, ids: &[String]) -> Result<Vec<(String, String)>, Error> {
+        use ::base64::{engine::general_purpose::STANDARD as BASE64, Engine};
+        let mut found = std::collections::BTreeSet::new();
+        for ids in ids.chunks(100) {
+            let filter = Filter::new()
+                .kind(Kind::Custom(KIND_LEDGER_UPDATE))
+                .custom_tag(TAG_OP_TYPE, ["20", "90"])
+                .custom_tag(TAG_DEPOSIT_ID, ids.to_vec());
+            for event in self.fetch_events_paginated(filter).await? {
+                let Ok(bytes) = BASE64.decode(&event.content) else { continue };
+                let Ok(update) = deposits_protocol::types::SignedLedgerUpdate::tlv_decode(&bytes) else { continue };
+                for tag in event.tags.iter() {
+                    if tag.single_letter_tag() == Some(TAG_DEPOSIT_ID) {
+                        for id in tag.content().filter(|id| ids.iter().any(|i| i == id)) {
+                            found.insert((id.to_string(), hex::encode(update.ledger_id)));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(found.into_iter().collect())
+    }
+
     /// Fetch a single ledger update by sequence number from the relay.
     /// Filters by `#d` (ledger prefix) relay-side, then by seq client-side.
     pub async fn fetch_ledger_update_by_seq(
