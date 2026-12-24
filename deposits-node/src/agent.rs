@@ -502,6 +502,9 @@ pub fn load_deposits(
         deposits.len(),
         deposits_file.display()
     );
+    deposits_wallet::wallet_cli::keys::warn_of_shared(
+        (deposits.iter()).map(|d| (d.ledger_id.clone(), d.deposit_id_hex.clone())),
+    );
     Ok(deposits)
 }
 

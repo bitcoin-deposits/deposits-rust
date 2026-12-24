@@ -513,6 +513,10 @@ impl Node {
             }
         };
 
+        if let Some(why) = self.offer_term_refusal(&resolved_ledger_id) {
+            return (false, None, Some(why));
+        }
+
         // Caller submits the full miniscript descriptor; we compute
         // deposit_id from it and pass the descriptor through to the
         // offer. Identity comes from the descriptor, so multi() / or() /
@@ -945,6 +949,9 @@ impl Node {
                     "balance_sats": deposit.balance / 1000,
                     "locked_msats": deposit.locked_balance,
                     "block_height": block_height,
+                    // DEP-08: the update these stand after, for a wallet whose relay may be behind
+                    "sequence": ledger.state.sequence,
+                    "chain_hash": hex::encode(ledger.state.chain_tip_hash),
                 });
                 tracing::debug!("Balance query: {} -> {} msats", id_hex, deposit.balance);
                 (true, Some(result.to_string()), None)

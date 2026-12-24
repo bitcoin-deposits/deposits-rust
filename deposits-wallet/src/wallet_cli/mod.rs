@@ -1,14 +1,17 @@
 pub mod attest;
 pub mod batch;
+pub mod clock;
 pub mod deposit;
 pub mod discover;
 pub mod escalate;
 pub mod kept;
+pub mod keys;
 pub mod ledger;
 pub mod locks;
 pub mod payments;
 pub mod proof;
 pub mod regtest;
+pub mod sent;
 pub mod swap;
 pub mod view;
 
@@ -113,7 +116,7 @@ pub fn print_usage(program: &str) {
     eprintln!("  transfer <alias> <amt>           Lock funds for conditional transfer (HTLC)");
     eprintln!("  transfer_complete <id>           Complete a locked transfer (--preimage hex | --scalar hex)");
     eprintln!("  withdraw <alias> <amt> --to <dst> On-chain withdrawal");
-    eprintln!("  route <from> <to> <amt>          Send across ledgers via a courier (add --ptlc for PTLC)");
+    eprintln!("  route <from> <to> <amt>          Send across ledgers via a courier");
     eprintln!();
     eprintln!("Swaps:");
     eprintln!("  swap-advertise <alias> <sats>    Publish an open swap offer");
@@ -136,11 +139,24 @@ pub fn print_usage(program: &str) {
     eprintln!("Options:");
     eprintln!("  --relay <url>       Nostr relay URL. Pass multiple for fallback.");
     eprintln!("                      Default: wss://relay.bitcoindeposits.net");
+    eprintln!("  --whole-chain       Check every update of a ledger from its start, and keep them. The");
+    eprintln!("                      wallet otherwise reads only those that decide who operates it and");
+    eprintln!("                      takes its payments as its quorum signed them. On a long ledger every");
+    eprintln!("                      command can take many minutes and gigabytes of memory.");
     eprintln!(
         "  --network <net>     Network: bitcoin, testnet, signet, regtest (default: bitcoin)"
     );
     eprintln!("  --data-dir <path>   Data directory (default: ~/.deposits-wallet)");
-    eprintln!("  --seed <hex>        Wallet seed (32 bytes hex)");
+    eprintln!(
+        "  --esplora <url>     Esplora server to take the block height from (or WALLET_ESPLORA)"
+    );
+    eprintln!("  --max-fee <sats>    The most to pay a courier, a bridge, a swap's maker or for a");
+    eprintln!("                      Lightning route (default: 5% of the payment, at least 10)");
+    eprintln!("  --again             Make another route, swap, withdrawal or exit like one that is under");
+    eprintln!("                      way; without it the same command goes on with that one");
+    eprintln!("  --seed <hex>        Wallet seed (32 bytes hex). One seed for each network: what a");
+    eprintln!("                      deposit signs does not say which ledger it is for, so a key used");
+    eprintln!("                      on two lets a payment on one be taken on the other");
     eprintln!("  --alias <name>      Local alias for the deposit (for open command)");
     eprintln!("  --nsec-file <path>  Override Nostr identity. The file must contain an");
     eprintln!("                      nsec1… bech32 or 64-char hex secret key. Use this to");
@@ -216,6 +232,8 @@ pub fn parse_config(args: &[String]) -> Result<WalletConfig, Box<dyn std::error:
         _ => vec!["wss://relay.bitcoindeposits.net".to_string()],
     };
     let mut explicit_relay = false;
+    let mut esplora = std::env::var("WALLET_ESPLORA").ok();
+    let mut max_fee = None;
     let mut nostr_nsec: Option<SecretKey> = None;
     let mut subkey_account: Option<String> = None;
     let mut subkey_attestation: Option<String> = None;
@@ -223,6 +241,10 @@ pub fn parse_config(args: &[String]) -> Result<WalletConfig, Box<dyn std::error:
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--max-fee" if i + 1 < args.len() => {
+                max_fee = Some(args[i + 1].parse().map_err(|_| "--max-fee takes a number of sats")?);
+                i += 1;
+            }
             "--seed" if i + 1 < args.len() => {
                 let seed_hex = &args[i + 1];
                 let seed_bytes = hex::decode(seed_hex)?;
@@ -237,6 +259,9 @@ pub fn parse_config(args: &[String]) -> Result<WalletConfig, Box<dyn std::error:
             "--nsec-file" if i + 1 < args.len() => {
                 nostr_nsec = Some(load_nsec_file(&args[i + 1])?);
                 i += 1;
+            }
+            "--whole-chain" => {
+                let _ = WHOLE_CHAIN.set(true);
             }
             "--subkey-of" if i + 1 < args.len() => {
                 subkey_account = Some(parse_xonly_arg(&args[i + 1])?);
@@ -258,6 +283,10 @@ pub fn parse_config(args: &[String]) -> Result<WalletConfig, Box<dyn std::error:
                     "regtest" => bitcoin::Network::Regtest,
                     _ => return Err(format!("Unknown network: {}", args[i + 1]).into()),
                 };
+                i += 1;
+            }
+            "--esplora" if i + 1 < args.len() => {
+                esplora = Some(args[i + 1].clone());
                 i += 1;
             }
             "--data-dir" if i + 1 < args.len() => {
@@ -310,7 +339,8 @@ pub fn parse_config(args: &[String]) -> Result<WalletConfig, Box<dyn std::error:
             let mut rng = OsRng;
             let mut arr = [0u8; 32];
             rng.fill_bytes(&mut arr);
-            std::fs::write(&seed_file, hex::encode(arr))?;
+            write_private(&seed_file, &hex::encode(arr))?;
+            save_deposit_key_index(&data_dir, keys::first_of(network))?;
             eprintln!("Generated new wallet seed: {}", seed_file.display());
             arr
         }
@@ -323,6 +353,10 @@ pub fn parse_config(args: &[String]) -> Result<WalletConfig, Box<dyn std::error:
     }
 
     let _ = DATA_DIR.set(data_dir.clone());
+    *MAX_FEE.lock().unwrap() = max_fee;
+    if let Some(url) = esplora.filter(|u| !u.is_empty()) {
+        let _ = ESPLORA.set(url);
+    }
     Ok(WalletConfig {
         seed,
         network,
@@ -440,16 +474,26 @@ pub fn derive_secret_key_at_index(
     Ok(derived.private_key)
 }
 
-/// Load the next available deposit key index from disk
-pub fn load_deposit_key_index(data_dir: &std::path::PathBuf) -> u32 {
+/// Write a file only its owner can read.
+fn write_private(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new();
+    file.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut file, 0o600);
+    file.open(path)?.write_all(text.as_bytes())
+}
+
+/// The next deposit's key number as this directory kept it, `None` if it has none. One that cannot be
+/// read is no 0: key 0 has been used.
+pub fn load_deposit_key_index(data_dir: &std::path::PathBuf) -> Result<Option<u32>, String> {
     let index_file = data_dir.join("deposit_key_index.txt");
     if !index_file.exists() {
-        return 0;
+        return Ok(None);
     }
-    std::fs::read_to_string(&index_file)
-        .ok()
-        .and_then(|s| s.trim().parse().ok())
-        .unwrap_or(0)
+    let kept = std::fs::read_to_string(&index_file).map_err(|e| format!("{}: {e}", index_file.display()))?;
+    let next = kept.trim().parse();
+    next.map(Some).map_err(|_| format!("{}: not a number", index_file.display()))
 }
 
 /// Save the deposit key index to disk
@@ -463,11 +507,282 @@ pub fn save_deposit_key_index(
 
 /// Where the wallet keeps what it has read of each ledger's chain (`parse_config` sets it).
 pub static DATA_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+/// See [`explorer_tip`].
+static ESPLORA: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+/// `--max-fee`, in sats. See [`Bill`].
+static MAX_FEE: std::sync::Mutex<Option<u64>> = std::sync::Mutex::new(None);
+
+/// What a payment through others costs, to be held against what the user allowed. A courier, a bridge, a
+/// swap's maker and an operator's estimate of a Lightning route each name their own fee, and some are
+/// found by an advertisement anyone can publish.
+pub struct Bill<'a> {
+    /// What the user said to pay, and what of it reaches whom it is for, in msats.
+    pub payment: u64,
+    pub arrives: u64,
+    /// Who asks what, for the user to read.
+    pub asked: &'a [(&'a str, u64)],
+}
+
+impl Bill<'_> {
+    /// Whether `leaves`, all that is taken from our deposit, is within bounds: past what arrives it may
+    /// be 5% of the payment (or 10 sats, for a small one), or `max_sats` in all.
+    pub fn within(&self, leaves: u64, max_sats: Option<u64>) -> Result<(), String> {
+        let cost = leaves.saturating_sub(self.arrives);
+        let most = match max_sats {
+            Some(sats) => sats.saturating_mul(1000),
+            None => (self.payment / 20).max(10_000),
+        };
+        if cost <= most {
+            return Ok(());
+        }
+        let sats = |msats: u64| msats.div_ceil(1000);
+        let asked: Vec<_> = (self.asked.iter()).map(|(who, fee)| format!("{} for {who}", sats(*fee))).collect();
+        // A price nobody would want is not one to be told how to pay.
+        let then = if cost <= self.payment / 4 {
+            format!("--max-fee {} allows it.", sats(cost))
+        } else {
+            let dear = (self.asked.iter()).max_by_key(|(_, fee)| *fee).map_or("what is asked", |(who, _)| who);
+            format!("That is far too much: {dear} asks for more than anybody should pay. Try another.")
+        };
+        Err(format!(
+            "nothing sent: to pay {} sats would cost {} sats ({}), and the most allowed is {}. {then}",
+            self.payment / 1000,
+            sats(cost),
+            asked.join(", "),
+            most / 1000,
+        ))
+    }
+
+    /// [`Bill::within`], by the `--max-fee` this run was given.
+    pub fn allowed(&self, leaves: u64) -> Result<(), String> {
+        self.within(leaves, *MAX_FEE.lock().unwrap())
+    }
+
+    /// Sign `op` if what it takes from our deposit is allowed. What is signed is what counts: a quote is
+    /// only words.
+    pub fn sign(
+        &self,
+        op: deposits_core::messages::LedgerOperation,
+        key: &SecretKey,
+    ) -> Result<deposits_core::messages::LedgerOperation, String> {
+        use deposits_core::messages::LedgerOperation as Op;
+        let leaves = match &op {
+            Op::TransferLock { amount, fee, .. } => amount.saturating_add(*fee),
+            Op::InvoiceLock { amount, fee, .. } => amount.saturating_add(fee.unwrap_or(0)),
+            _ => return Err("no payment through others".into()),
+        };
+        self.allowed(leaves)?;
+        deposits_core::signing::sign_op(op, key).ok_or_else(|| "sign_op failed: unsignable variant".into())
+    }
+}
+
+/// Whether `--whole-chain` (or `WALLET_WHOLE_CHAIN=1`) asked to check every update of a ledger from
+/// its start, where the wallet otherwise reads the ones that decide whose it is.
+static WHOLE_CHAIN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+fn whole_chain() -> bool {
+    *WHOLE_CHAIN.get_or_init(|| std::env::var("WALLET_WHOLE_CHAIN").is_ok_and(|v| v == "1"))
+}
 
 /// Whether `ledger_id` was read over `transport` and could not be verified: what an operator
 /// said of it is then kept and shown as unverified.
 pub fn is_unverified(transport: &deposits_nostr::NostrTransport, ledger_id: &str) -> bool {
     matches!(transport.responders(ledger_id), Some((_, false)))
+}
+
+/// The height `WALLET_ESPLORA` or `--esplora` (an Esplora server's base URL) gives, if one is set.
+pub async fn explorer_tip() -> Option<u32> {
+    let base = ESPLORA.get()?;
+    let url = format!("{}/blocks/tip/height", base.trim_end_matches('/'));
+    let ask = async {
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(10))
+            .build()?;
+        (client.get(&url).send().await?.error_for_status()?.text()).await
+    };
+    let tip = match ask.await {
+        Ok(text) => text.trim().parse().ok(),
+        Err(_) => None,
+    };
+    if tip.is_none() {
+        eprintln!("WARNING: {url} gives no block height; going by the ledger instead.");
+    }
+    tip
+}
+
+/// Read `ledger_id` and tell what to sign for it now ([`clock::Clock`]). `deposit_id` is ours, for
+/// the question to an operator that advertises nothing (a custodian that won its ledger may not).
+pub async fn clock(
+    transport: &deposits_nostr::NostrTransport,
+    ledger_id: &str,
+    deposit_id: &[u8; 16],
+) -> Result<clock::Clock, Box<dyn std::error::Error>> {
+    let view = ledger_view(transport, ledger_id).await;
+    let ledger = view.require("sign anything for it")?;
+    let tip = match explorer_tip().await {
+        Some(tip) => tip,
+        None => operator_tip(transport, ledger_id, deposit_id).await,
+    };
+    Ok(clock::Clock::new(
+        view.height(),
+        tip,
+        ledger.state.quorum_expiry,
+        ledger.state.max_op_expiry_blocks,
+    )?)
+}
+
+/// Ask for no address or invoice to pay into a ledger whose quorum's term is over: what is paid there is
+/// not credited before a new quorum sits ([`clock::quorum_ended`]); nor, behind its switch, into a flagged
+/// quorum ([`view::LedgerView::flagged_refusal`]). The height it went by, when it sits.
+pub async fn quorum_still_sits(
+    transport: &deposits_nostr::NostrTransport,
+    ledger_id: &str,
+    deposit_id: &[u8; 16],
+    what: view::Paying,
+) -> Result<u32, String> {
+    let view = ledger_view(transport, ledger_id).await;
+    let ledger = view.require("pay into it").map_err(|e| e.to_string())?;
+    if let Some(why) = view.flagged_refusal(what, view::refuse_flagged_quorum()) {
+        return Err(why);
+    }
+    let end = ledger.state.quorum_expiry;
+    let told = match explorer_tip().await {
+        Some(tip) => tip,
+        None => operator_tip(transport, ledger_id, deposit_id).await,
+    };
+    let height = view.height().max(told);
+    match clock::quorum_ended(end, height) {
+        Some(why) => Err(format!("nothing to pay is asked for: {why}")),
+        None => Ok(height),
+    }
+}
+
+/// Whether to reveal our secret for the lock `id` that `view` shows pending ([`clock::may_reveal`]).
+/// `made`: when we made the secret, `None` if it is not from this run. By the calendar: a monotonic
+/// clock stands still while a laptop sleeps, and the chain does not.
+pub async fn may_reveal(
+    transport: &deposits_nostr::NostrTransport,
+    view: &view::LedgerView,
+    id: &[u8; 32],
+    made: Option<std::time::SystemTime>,
+) -> Result<(), String> {
+    let lock = view.lock(id).ok_or(
+        "the secret is NOT revealed: the ledger's verified chain shows no such lock pending",
+    )?;
+    let ad = operator_ad(transport, &view.ledger_id).await.ok().flatten();
+    clock::may_reveal(
+        lock.timeout_height,
+        view.height(),
+        ad.map_or(0, |ad| fresh_block(&ad, unix_now())),
+        explorer_tip().await,
+        made.and_then(|m| m.elapsed().ok()),
+    )
+}
+
+/// The same for a secret the user hands us. Completing a payment of our own only pays it, and needs no
+/// asking; `unchecked` is the user's word to go ahead.
+pub async fn may_reveal_by_hand(
+    transport: &deposits_nostr::NostrTransport,
+    ledger_id: &str,
+    id: &[u8; 32],
+    unchecked: bool,
+) -> Result<(), String> {
+    let id_hex = hex::encode(id);
+    if unchecked || sent::Sent::all().iter().any(|s| s.what.contains(&id_hex)) {
+        return Ok(());
+    }
+    let view = ledger_view(transport, ledger_id).await;
+    (may_reveal(transport, &view, id, None).await)
+        .map_err(|why| format!("{why} --unchecked reveals it all the same."))
+}
+
+/// Who said the height a wallet goes by, for how near a lock's timeout is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Told {
+    /// an explorer or node the user named
+    Explorer,
+    /// the operator, in its signed answer to a question of our own
+    Answer,
+    /// the operator's advertisement, up to [`AD_FRESH_SECS`] old
+    Advertisement,
+}
+
+impl Told {
+    /// The blocks a lock must still have past the height, to give its secret: an advertisement's height is up
+    /// to [`AD_FRESH_SECS`] old, and the blocks mined since come on top.
+    pub fn margin(self) -> u32 {
+        match self {
+            Told::Advertisement => ADVERTISED_MARGIN,
+            _ => locks::LEG2_MIN_BLOCKS_LEFT,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Told::Explorer => "the explorer's",
+            Told::Answer => "the operator's answer to our question",
+            Told::Advertisement => "the operator's advertisement, up to 20 minutes old",
+        }
+    }
+}
+
+/// The blocks a lock must have left past a height that only an advertisement told.
+pub const ADVERTISED_MARGIN: u32 = 12;
+
+/// The chain's height, and who said it: an explorer, else the ledger's operator ([`operator_told`]). `None`
+/// if nobody does. Not the ledger's own newest update, which can be far behind the chain.
+pub async fn told_tip(transport: &deposits_nostr::NostrTransport, ledger_id: &str, deposit_id: &[u8; 16]) -> Option<(u32, Told)> {
+    match explorer_tip().await {
+        Some(tip) => Some((tip, Told::Explorer)),
+        None => operator_told(transport, ledger_id, deposit_id).await,
+    }
+}
+
+/// [`operator_told`]'s height, 0 if it says none.
+async fn operator_tip(transport: &deposits_nostr::NostrTransport, ledger_id: &str, deposit_id: &[u8; 16]) -> u32 {
+    operator_told(transport, ledger_id, deposit_id).await.map_or(0, |(h, _)| h)
+}
+
+/// The block the operator tells: in its signed answer to a balance query of our own (a random `ask` makes it
+/// a request no earlier answer fits), else in an advertisement made within [`AD_FRESH_SECS`]. An
+/// advertisement went first, of any age: a relay that served an old one, really signed, told an old block
+/// (review, 2026-12-22).
+async fn operator_told(
+    transport: &deposits_nostr::NostrTransport,
+    ledger_id: &str,
+    deposit_id: &[u8; 16],
+) -> Option<(u32, Told)> {
+    use bitcoin::secp256k1::rand::{rngs::OsRng, RngCore};
+    let mut ask = [0u8; 16];
+    OsRng.fill_bytes(&mut ask);
+    let params = serde_json::json!({ "deposit_id": hex::encode(deposit_id), "ask": hex::encode(ask) });
+    if let Ok(id) = transport.request(ledger_id, "balance_query", params).await {
+        let told = (transport.wait_for_response(&id, 10_000).await.ok())
+            .and_then(|r| r.result?.get("block_height")?.as_u64())
+            .and_then(|h| u32::try_from(h).ok());
+        if let Some(h) = told.filter(|h| *h > 0) {
+            return Some((h, Told::Answer));
+        }
+    }
+    match operator_ad(transport, ledger_id).await {
+        Ok(Some(ad)) => Some(fresh_block(&ad, unix_now())).filter(|h| *h > 0).map(|h| (h, Told::Advertisement)),
+        _ => None,
+    }
+}
+
+/// How long after it was made, by our clock, an advertisement's `current_block` counts.
+pub const AD_FRESH_SECS: u64 = 1200;
+
+/// The block `ad` says, if it was made within [`AD_FRESH_SECS`] of `now` (unix seconds), either way; else 0.
+pub fn fresh_block(ad: &deposits_nostr::LedgerAdvertisement, now: u64) -> u32 {
+    if now.abs_diff(ad.timestamp) <= AD_FRESH_SECS {
+        ad.current_block
+    } else {
+        0
+    }
+}
+
+pub(crate) fn unix_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
 /// The ledger whose id starts with `prefix`. Anybody can open a ledger whose id starts with the few
@@ -498,8 +813,8 @@ fn a_prefix_two_ledgers_share_names_neither() {
 }
 
 /// The ledger's advertisement: the newest its operator (as the verified chain names it) signed.
-/// Anyone can publish one under a ledger's tag, with any fees, delegate and block height. For
-/// an unverified ledger it is the newest anyone published, and the caller was warned.
+/// Anyone can publish one under a ledger's tag, with any fees, capabilities, delegate and block height,
+/// so for an unverified ledger there is none, and the caller was warned.
 pub async fn operator_ad(
     transport: &deposits_nostr::NostrTransport,
     ledger_id: &str,
@@ -512,8 +827,22 @@ pub async fn operator_ad(
             .fetch_ledger_advertisement_by(ledger_id, keys[0])
             .await?
             .filter(|ad| ad.operator_pubkey.get(2..) == Some(keys[0].to_hex().as_str()))),
-        _ => transport.fetch_ledger_advertisement(ledger_id).await,
+        _ => Ok(None),
     }
+}
+
+/// The ledger whose id begins with `prefix`, among those advertised. [`the_one_ledger`]
+pub async fn ledger_named(
+    transport: &deposits_nostr::NostrTransport,
+    network: &str,
+    prefix: &str,
+) -> Result<String, Box<dyn std::error::Error>> {
+    if prefix.len() >= 64 {
+        return Ok(prefix.into());
+    }
+    let ads = transport.fetch_ledger_advertisements(network).await?;
+    Ok(the_one_ledger(ads.into_iter().map(|ad| ad.ledger_id), prefix)?
+        .ok_or_else(|| format!("No ledger found matching: {prefix}"))?)
 }
 
 /// Read `ledger_id` ([`view::LedgerView`]) and say on stderr when it could not be verified.
@@ -521,7 +850,28 @@ pub async fn ledger_view(
     transport: &deposits_nostr::NostrTransport,
     ledger_id: &str,
 ) -> view::LedgerView {
-    let v = view::LedgerView::read(transport, ledger_id, DATA_DIR.get().map(|p| p.as_path())).await;
+    // On the heap: a reading is a large future, and a command's stack (2 MB on a test's thread) is not
+    // (a stack overflow in the courier test, 2026-12-22).
+    if whole_chain() {
+        return Box::pin(whole_ledger_view(transport, ledger_id)).await;
+    }
+    said(Box::pin(view::LedgerView::read_custody(transport, ledger_id)).await)
+}
+
+/// [`ledger_view`] off every update from the ledger's start, kept in the data directory for the next
+/// time. On a ledger with hundreds of thousands of them the first reading takes many minutes.
+pub async fn whole_ledger_view(
+    transport: &deposits_nostr::NostrTransport,
+    ledger_id: &str,
+) -> view::LedgerView {
+    said(view::LedgerView::read(transport, ledger_id, DATA_DIR.get().map(|p| p.as_path())).await)
+}
+
+fn said(v: view::LedgerView) -> view::LedgerView {
+    let ledger_id = &v.ledger_id;
+    for why in v.seat_warnings() {
+        eprintln!("WARNING: ledger {}... {why}", &ledger_id[..16.min(ledger_id.len())]);
+    }
     if v.verified().is_none() {
         eprintln!(
             "WARNING: ledger {}... {}",
@@ -627,6 +977,7 @@ pub fn offer_vouched(
     deposit_id: &[u8; 16],
     min_sats: u64,
     max_sats: u64,
+    tip: u32,
 ) -> Result<bool, Box<dyn std::error::Error>> {
     use deposits_core::signature_utils as sigs;
     let ledger = view.require("take a funding address for it")?;
@@ -634,7 +985,11 @@ pub fn offer_vouched(
     let offer = offer.ok_or("the operator's answer carries no offer")?;
     let text = |k: &str| offer.get(k).and_then(|v| v.as_str()).unwrap_or_default();
     let number = |k: &str| offer.get(k).and_then(|v| v.as_u64());
-    let key = |k: &str| hex::decode(text(k)).ok().and_then(|b| PublicKey::from_slice(&b).ok());
+    let key = |k: &str| {
+        hex::decode(text(k))
+            .ok()
+            .and_then(|b| PublicKey::from_slice(&b).ok())
+    };
     fn fixed<const N: usize>(text: &str) -> Option<[u8; N]> {
         hex::decode(text).ok().and_then(|b| b.try_into().ok())
     }
@@ -680,6 +1035,13 @@ pub fn offer_vouched(
     if deadline <= now {
         return Err(refuse(&format!("it ended at block {deadline}")));
     }
+    // DEP-10 §Offers (`offer_term.json`): at the height the wallet goes by, the chain's newest block or
+    // `tip`, whichever is higher. A dispute that has not ended in an acquire is out of the custody
+    // reading: the operator and its members refuse for it, the wallet cannot.
+    let height = now.max(tip);
+    if let Some(why) = deposits_core::offer_term::offer_term_refusal_of(&ledger.state, height, false) {
+        return Err(refuse(&why.sentence(ledger.state.quorum_expiry, height)));
+    }
     if ledger.state.quorum_members.is_empty() {
         return Ok(false);
     }
@@ -704,4 +1066,55 @@ pub fn offer_vouched(
 /// `QuorumAddMember` read off a relay proves nothing: anyone can sign one.
 pub fn verify_quorum_membership(view: &view::LedgerView, cosigner_pubkey: &PublicKey) -> bool {
     view.is_member(cosigner_pubkey)
+}
+
+#[cfg(test)]
+mod fee_tests {
+    use super::Bill;
+
+    /// The table cl's wallet is held to as well.
+    #[test]
+    fn no_one_names_a_fee_the_user_did_not_allow() {
+        let table = include_str!("../../../deposits-node/tests/vectors/fee_limit.json");
+        let table: serde_json::Value = serde_json::from_str(table).unwrap();
+        let cases = table["cases"].as_array().unwrap();
+        assert!(cases.len() > 15);
+        for case in cases {
+            let n = |k: &str| case[k].as_u64();
+            let bill = Bill {
+                payment: n("payment_msats").unwrap(),
+                arrives: n("arrives_msats").unwrap(),
+                asked: &[("the bridge", 1), ("the ledger", 1_001)],
+            };
+            let said = bill.within(n("leaves_msats").unwrap(), n("max_fee_sats"));
+            assert_eq!(said.is_ok(), case["allowed"].as_bool().unwrap(), "{case}");
+            if let Err(why) = said {
+                let (cost, most) = (n("cost_sats").unwrap(), n("most_sats").unwrap());
+                let pays = n("payment_msats").unwrap() / 1000;
+                let then = match case["dear"].as_bool() {
+                    None => format!("--max-fee {cost} allows it."),
+                    Some(_) => "That is far too much: the ledger asks for more than anybody should pay. Try another.".into(),
+                };
+                let says = format!("nothing sent: to pay {pays} sats would cost {cost} sats (1 for the bridge, 2 for the ledger), and the most allowed is {most}. {then}");
+                assert_eq!(why, says);
+            }
+        }
+        let bill = Bill { payment: u64::MAX, arrives: 0, asked: &[] };
+        assert!(bill.within(u64::MAX, None).is_err() && bill.within(u64::MAX, Some(u64::MAX)).is_ok());
+    }
+
+    /// What is signed decides, whatever was quoted.
+    #[test]
+    fn nothing_dearer_is_signed() {
+        use deposits_core::messages::LedgerOperation as Op;
+        let key = super::SecretKey::from_slice(&[7; 32]).unwrap();
+        let lock = |amount, fee| Op::TransferLock {
+            transfer_nonce: [0; 32], source_deposit_id: [0; 16], destination_deposit_id: [1; 16], amount, fee,
+            completion_script: format!("sha256({})", "ab".repeat(32)), timeout_height: 9, transfer_id: [0; 32], nonce: 1,
+            expiry: 9, witness: deposits_core::types::DescriptorWitness::new(), commitment: None,
+        };
+        let bill = Bill { payment: 1_000_000, arrives: 1_000_000, asked: &[] };
+        assert!(bill.sign(lock(1_040_000, 10_000), &key).is_ok());
+        assert!(bill.sign(lock(1_040_000, 10_001), &key).is_err());
+    }
 }

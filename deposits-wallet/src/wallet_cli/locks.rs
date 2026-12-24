@@ -9,7 +9,7 @@
 use deposits_core::types::PendingTransfer;
 
 /// The terms agreed for a lock.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct AgreedLock {
     /// The deposit it pays.
     pub to: [u8; 16],
@@ -78,34 +78,26 @@ pub const LEG2_MIN_BLOCKS_LEFT: u32 = 6;
 pub const MAX_LOCK_BLOCKS: u32 = 288;
 
 /// What a lock of ours commits us to. It is shown, and may be refused, before anything is signed.
-pub struct LockTerms {
-    /// What the lock carries, and what of it the courier, bridge or maker keeps.
+pub struct LockTerms<'a> {
+    /// What the lock carries, and the ledger's fee on top.
     pub amount_msats: u64,
-    pub service_fee_msats: u64,
-    /// What the ledger's operator charges for the transfer.
     pub operator_fee_msats: u64,
+    /// What of it is the payment, and who asks for the rest: it bounds all fees together.
+    pub bill: &'a super::Bill<'a>,
     /// The height now, and the height the lock ends at.
     pub tip: u32,
     pub timeout: u32,
 }
 
-impl LockTerms {
+impl LockTerms<'_> {
     fn blocks(&self) -> u32 {
         self.timeout.saturating_sub(self.tip)
     }
 
-    /// Whether the terms, set by the other side, are within what the user would expect. The
-    /// service fee may be 3 % and 100 sats unless `max_fee_msats` says otherwise.
-    pub fn check(&self, max_blocks: u32, max_fee_msats: Option<u64>) -> Result<(), String> {
-        let rest = self.amount_msats.saturating_sub(self.service_fee_msats);
-        let max_fee = max_fee_msats.unwrap_or((rest / 100 * 3).saturating_add(100_000));
-        if self.service_fee_msats > max_fee {
-            return Err(format!(
-                "nothing was locked: the fee asked is {} msats and the most we pay is {max_fee} \
-                 (--max-fee-sats to allow more)",
-                self.service_fee_msats
-            ));
-        }
+    /// Whether the terms, set by the other side, are within what the user would expect
+    /// ([`super::Bill`], and `max_blocks`).
+    pub fn check(&self, max_blocks: u32) -> Result<(), String> {
+        (self.bill).allowed(self.amount_msats.saturating_add(self.operator_fee_msats))?;
         if self.blocks() > max_blocks {
             return Err(format!(
                 "nothing was locked: the funds could be held for {} blocks and the most we \
@@ -125,12 +117,12 @@ impl LockTerms {
         } else {
             format!("{:.1} days", hours / 24.0)
         };
+        let service_fee = self.amount_msats.saturating_sub(self.bill.arrives);
         format!(
-            "  This locks {} msats ({} of it the service fee), and {} msats for the operator.\n  \
+            "  This locks {} msats ({service_fee} of it the service fee), and {} msats for the operator.\n  \
              If the payment does not go through, the funds come back at block {}, not sooner: in \
              {} blocks, about {about}.",
             self.amount_msats,
-            self.service_fee_msats,
             self.operator_fee_msats,
             self.timeout,
             self.blocks()
@@ -142,7 +134,7 @@ impl LockTerms {
     pub fn agree(&self, opts: &LockOptions) -> Result<(), String> {
         use std::io::{IsTerminal, Write};
         println!("{}", self.shown());
-        self.check(opts.max_blocks, opts.max_fee_msats)?;
+        self.check(opts.max_blocks)?;
         if opts.yes || !std::io::stdin().is_terminal() {
             return Ok(());
         }
@@ -159,11 +151,10 @@ impl LockTerms {
     }
 }
 
-/// `--yes`, `--max-lock-blocks <n>` and `--max-fee-sats <n>`.
+/// `--yes` and `--max-lock-blocks <n>`.
 pub struct LockOptions {
     pub yes: bool,
     pub max_blocks: u32,
-    pub max_fee_msats: Option<u64>,
 }
 
 impl LockOptions {
@@ -172,7 +163,6 @@ impl LockOptions {
         let mut opts = LockOptions {
             yes: false,
             max_blocks: MAX_LOCK_BLOCKS,
-            max_fee_msats: None,
         };
         let mut rest = Vec::new();
         let mut args = args.iter();
@@ -184,7 +174,6 @@ impl LockOptions {
             match a.as_str() {
                 "--yes" => opts.yes = true,
                 "--max-lock-blocks" => opts.max_blocks = number()?.try_into().unwrap_or(u32::MAX),
-                "--max-fee-sats" => opts.max_fee_msats = Some(number()?.saturating_mul(1000)),
                 _ => rest.push(a.clone()),
             }
         }
@@ -254,10 +243,11 @@ mod tests {
     /// is told what is locked, until when, and that a failure does not end it.
     #[test]
     fn a_lock_is_shown_and_bounded_before_it_is_made() {
+        let bill = crate::wallet_cli::Bill { payment: 4_000_000, arrives: 4_000_000, asked: &[] };
         let mut t = LockTerms {
             amount_msats: 4_020_200,
-            service_fee_msats: 20_200,
             operator_fee_msats: 8_042,
+            bill: &bill,
             tip: 1000,
             timeout: 1192,
         };
@@ -273,14 +263,16 @@ mod tests {
             assert!(shown.contains(part), "{part} in {shown}");
         }
         assert!(shown.contains("not sooner"), "{shown}");
-        assert!(t.check(MAX_LOCK_BLOCKS, None).is_ok());
-        assert!(t.check(191, None).is_err());
-        assert!(t.check(MAX_LOCK_BLOCKS, Some(20_199)).is_err());
-        (t.amount_msats, t.service_fee_msats) = (4_220_001, 220_001);
-        assert!(t.check(MAX_LOCK_BLOCKS, None).is_err());
-        assert!(t.check(MAX_LOCK_BLOCKS, Some(220_001)).is_ok());
+        assert!(t.check(MAX_LOCK_BLOCKS).is_ok());
+        assert!(t.check(191).is_err());
+        // the maker's part and the ledger's together may be 5% of the 4,000 sats
+        t.amount_msats = 4_200_000 - 8_042;
+        assert!(t.check(MAX_LOCK_BLOCKS).is_ok());
+        t.amount_msats += 1;
+        assert!(t.check(MAX_LOCK_BLOCKS).is_err());
+        t.amount_msats = 4_000_000;
         t.timeout = u32::MAX;
-        assert!(t.check(MAX_LOCK_BLOCKS, Some(220_001)).is_err());
+        assert!(t.check(MAX_LOCK_BLOCKS).is_err());
 
         let args = [
             "a",
@@ -293,7 +285,7 @@ mod tests {
         ];
         let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
         let (o, rest) = LockOptions::take(&args).unwrap();
-        assert_eq!((o.yes, o.max_blocks, o.max_fee_msats), (true, 500, None));
+        assert_eq!((o.yes, o.max_blocks), (true, 500));
         assert_eq!(rest, ["a", "b", "--relay", "r"]);
         assert!(LockOptions::take(&["--max-lock-blocks".into()]).is_err());
     }

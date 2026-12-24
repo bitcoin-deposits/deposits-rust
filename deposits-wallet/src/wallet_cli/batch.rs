@@ -201,7 +201,7 @@ async fn batch_transfer_lock(
     deposits: &std::collections::HashMap<String, BatchDepositInfo>,
     transport: &mut deposits_nostr::NostrTransport,
     secp: &Secp256k1<bitcoin::secp256k1::All>,
-    _config: &WalletConfig,
+    config: &WalletConfig,
 ) -> serde_json::Value {
     use bitcoin::secp256k1::rand::rngs::OsRng;
     use bitcoin::secp256k1::rand::RngCore;
@@ -253,6 +253,28 @@ async fn batch_transfer_lock(
 
     let completion_script = format!("sha256({})", hash_hex);
 
+    // Signed once: one preimage opens every lock behind its hash.
+    let turn = super::sent::Turn::take().await;
+    let earlier = match &turn {
+        Ok(_) => super::sent::earlier(transport, config, &info.ledger_id, hash_hex, "transfer_lock", None).await,
+        Err(e) => Err(e.to_string().into()),
+    };
+    match earlier {
+        Ok(None) => {}
+        Ok(Some(super::sent::Earlier { sent, .. })) => {
+            let id = match sent.locks(&dest_bytes, amount_sats * 1000) {
+                Ok(id) => hex::encode(id),
+                Err(e) => return serde_json::json!({"success": false, "error": e}),
+            };
+            return match sent.send(transport, 10_000).await {
+                Ok(r) if r.success => serde_json::json!({"success": true, "transfer_id": id}),
+                Ok(r) => serde_json::json!({"success": false, "transfer_id": id, "error": r.error}),
+                Err(e) => serde_json::json!({"success": false, "transfer_id": id, "error": e}),
+            };
+        }
+        Err(e) => return serde_json::json!({"success": false, "error": e.to_string()}),
+    }
+
     // Convert to msats
     let amount_msats = amount_sats * 1000;
 
@@ -264,9 +286,19 @@ async fn batch_transfer_lock(
     let mut transfer_id = [0u8; 32];
     rng.fill_bytes(&mut transfer_id);
 
-    let op_nonce = deposits_core::signing::fresh_op_nonce();
-    // Chain tip (from the price feed) + margin; legacy u32::MAX only if unknown.
-    let op_expiry = transport.current_op_expiry().await;
+    let op_nonce = super::sent::fresh_nonce(
+        transport, config.network, &info.ledger_id, &info.deposit_id, &info.keypair.secret_key(),
+        super::sent::Paying::Hash(hash_hex), false,
+    )
+    .await;
+    let op_nonce = match op_nonce {
+        Ok(nonce) => nonce,
+        Err(e) => return serde_json::json!({"success": false, "error": e.to_string()}),
+    };
+    let op_expiry = match super::clock(transport, &info.ledger_id, &info.deposit_id).await {
+        Ok(clock) => clock.op_expiry,
+        Err(e) => return serde_json::json!({"success": false, "error": e.to_string()}),
+    };
     let proto = deposits_core::messages::LedgerOperation::TransferLock {
         transfer_nonce,
         source_deposit_id: info.deposit_id,
@@ -293,6 +325,7 @@ async fn batch_transfer_lock(
     };
     let _ = secp; // secp no longer needed for signing; left in scope for other call sites
 
+    let what = format!("{amount_sats} sats to {dest_hex}, id {}", hex::encode(transfer_id));
     let request_params = serde_json::json!({
         "transfer_nonce": hex::encode(transfer_nonce),
         "source_deposit_id": hex::encode(info.deposit_id),
@@ -307,19 +340,17 @@ async fn batch_transfer_lock(
         "signature": hex::encode(&signature_bytes),
     });
 
-    // Send request
-    let request_id = match transport
-        .request(&info.ledger_id, "transfer_lock", request_params)
-        .await
-    {
-        Ok(id) => id,
-        Err(e) => {
-            return serde_json::json!({"success": false, "error": format!("Send failed: {}", e)})
-        }
+    let kept = super::sent::Sent::keep_request(
+        &info.ledger_id, &signed, what, hash_hex, "transfer_lock", request_params, None,
+    );
+    let sent = match kept {
+        Ok(sent) => sent,
+        Err(e) => return serde_json::json!({"success": false, "error": format!("nothing sent: {e}")}),
     };
+    drop(turn);
 
     // Wait for response
-    match transport.wait_for_response(&request_id, 10000).await {
+    match sent.send(transport, 10_000).await {
         Ok(response) => {
             if response.success {
                 serde_json::json!({
@@ -370,6 +401,14 @@ async fn batch_transfer_complete(
         None => return serde_json::json!({"success": false, "error": "Missing ledger"}),
     };
 
+    let mut transfer_id = [0u8; 32];
+    if hex::decode_to_slice(transfer_id_hex, &mut transfer_id).is_err() {
+        return serde_json::json!({"success": false, "error": "Invalid transfer_id"});
+    }
+    let unchecked = cmd.get("unchecked").and_then(|v| v.as_bool()) == Some(true);
+    if let Err(e) = super::may_reveal_by_hand(transport, ledger_id, &transfer_id, unchecked).await {
+        return serde_json::json!({"success": false, "error": e});
+    }
     let request_params = serde_json::json!({
         "transfer_id": transfer_id_hex,
         "preimage": preimage_hex,

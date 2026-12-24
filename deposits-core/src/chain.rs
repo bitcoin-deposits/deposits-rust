@@ -324,7 +324,7 @@ pub(crate) fn valid_steps(
         took.into_iter()
     };
     let mut steps = vec![Step {
-        u: None,
+        u: last,
         seated: None,
         below: 0,
         todo: next(&base, last, &last.map_or([0; 32], |u| u.chain_hash())),
@@ -485,10 +485,30 @@ pub(crate) fn take_step(
     u: &crate::SignedLedgerUpdate,
     rules: bool,
 ) -> Result<crate::messages::LedgerOperation, String> {
-    use crate::messages::LedgerOperation;
     use crate::tlv::TlvDecode;
+    let op = crate::messages::LedgerOperation::tlv_decode(&u.message)
+        .map_err(|e| format!("does not decode: {e:?}"))?;
+    fold(ledger, u, &op, rules)?;
+    Ok(op)
+}
+
+/// Fold `op`, all or part of `u`'s operation, onto `ledger` by the rules, as [`take_step`].
+pub(crate) fn take_step_of(
+    ledger: &mut crate::ledger::Ledger,
+    u: &crate::SignedLedgerUpdate,
+    op: &crate::messages::LedgerOperation,
+) -> Result<(), String> {
+    fold(ledger, u, op, true)
+}
+
+fn fold(
+    ledger: &mut crate::ledger::Ledger,
+    u: &crate::SignedLedgerUpdate,
+    op: &crate::messages::LedgerOperation,
+    rules: bool,
+) -> Result<(), String> {
+    use crate::messages::LedgerOperation;
     use deposits_protocol::types::{with_apply_ctx, ApplyCtx};
-    let op = LedgerOperation::tlv_decode(&u.message).map_err(|e| format!("does not decode: {e:?}"))?;
     let ctx = ApplyCtx {
         height: u.block_height,
         seq: u.sequence_number,
@@ -499,7 +519,7 @@ pub(crate) fn take_step(
         let (next, violations) = with_apply_ctx(ctx, || {
             ledger
                 .state
-                .apply_with_verifier(&op, &authorizer, u.block_height)
+                .apply_with_verifier(op, &authorizer, u.block_height)
         })
         .map_err(|e| e.to_string())?;
         if let Some(v) = violations
@@ -510,7 +530,7 @@ pub(crate) fn take_step(
         }
         ledger.state = next;
     } else {
-        with_apply_ctx(ctx, || ledger.apply_state_changes(&op)).map_err(|e| e.to_string())?;
+        with_apply_ctx(ctx, || ledger.apply_state_changes(op)).map_err(|e| e.to_string())?;
     }
     ledger.state.sequence = u.sequence_number;
     ledger.state.chain_tip_hash = u.chain_hash();
@@ -519,7 +539,7 @@ pub(crate) fn take_step(
             .state
             .note_quorum_begin(u.block_height, u.sequence_number, u.content_hash);
     }
-    Ok(op)
+    Ok(())
 }
 
 /// The update to exclude from a reimport's chain, given how its validation went: the one at the

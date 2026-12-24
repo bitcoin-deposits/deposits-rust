@@ -273,6 +273,7 @@ pub struct SignedLock {
     pub transfer_id: [u8; 32],
     pub op_expiry: u32,
     pub request: serde_json::Value,
+    pub op: LedgerOperation,
 }
 
 /// Sign a lock of `amount` (and the operator's `fee`) from `source` to `to` behind `script`.
@@ -280,6 +281,9 @@ pub struct SignedLock {
 /// `when` is the chain's tip and the last height the operation may land at. It expires no later
 /// than the lock's own timeout either: one held back by an operator and put on the ledger once
 /// its other leg is gone would be completed at our cost.
+///
+/// `bill`: what it may cost us, where another named the price. `nonce`: the operation's; a wallet's
+/// comes from the payment ([`crate::wallet_cli::sent::fresh_nonce`]).
 pub fn sign_lock(
     key: &Keypair,
     source: [u8; 16],
@@ -289,11 +293,12 @@ pub fn sign_lock(
     script: String,
     timeout_height: u32,
     (tip, last): (u32, u32),
+    bill: Option<&crate::wallet_cli::Bill<'_>>,
+    nonce: u64,
 ) -> Result<SignedLock, String> {
     let (mut transfer_nonce, mut transfer_id) = ([0u8; 32], [0u8; 32]);
     OsRng.fill_bytes(&mut transfer_nonce);
     OsRng.fill_bytes(&mut transfer_id);
-    let nonce = deposits_core::signing::fresh_op_nonce();
     let op_expiry = deposits_core::types::op_expiry_for(tip, None)
         .min(last)
         .min(timeout_height);
@@ -311,9 +316,12 @@ pub fn sign_lock(
         witness: deposits_core::types::DescriptorWitness::new(),
         commitment: None,
     };
-    let Some(LedgerOperation::TransferLock { witness, .. }) =
-        deposits_core::signing::sign_op(op, &key.secret_key())
-    else {
+    let op = match bill {
+        Some(bill) => bill.sign(op, &key.secret_key())?,
+        None => deposits_core::signing::sign_op(op, &key.secret_key())
+            .ok_or("the lock cannot be signed")?,
+    };
+    let LedgerOperation::TransferLock { witness, .. } = &op else {
         return Err("the lock cannot be signed".into());
     };
     Ok(SignedLock {
@@ -332,6 +340,7 @@ pub fn sign_lock(
             "op_expiry": op_expiry,
             "signature": hex::encode(&witness.stack[0]),
         }),
+        op,
     })
 }
 
@@ -796,6 +805,9 @@ fn leg2_for(
         route.lock.leg2_script(),
         timeout,
         (tip, tip + LEG2_LANDS_WITHIN),
+        None,
+        // The courier keeps this request with its route (`persist`) and sends it again as it is.
+        deposits_core::signing::fresh_op_nonce(),
     )?;
     Ok(RouteState::Forwarding {
         leg1: t.transfer_id,

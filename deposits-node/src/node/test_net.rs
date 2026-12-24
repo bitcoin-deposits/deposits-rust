@@ -20,6 +20,19 @@ fn chains() -> &'static Mutex<HashMap<String, Arc<FakeChain>>> {
     C.get_or_init(Default::default)
 }
 
+/// What a test's own process is told ([`alone`]).
+pub(crate) const ALONE: &str = "DEPOSITS_TEST_ALONE";
+
+/// The test `name` (its module here, `::`, its function) in a process of its own, with `ALONE` set to
+/// `word`: a wallet's directory is its process's.
+pub(crate) fn alone(name: &str, word: &str) -> std::process::Command {
+    let mut c = std::process::Command::new(std::env::current_exe().unwrap());
+    c.args([&format!("node::{name}"), "--exact", "--nocapture", "--test-threads=1"]);
+    c.env(ALONE, word).stdout(std::process::Stdio::null());
+    c
+}
+
+
 /// The fake chain registered for a node's `electrum_url`, if it is one of ours.
 pub(crate) fn chain_for(url: &str) -> Option<Arc<dyn ChainBackend>> {
     let c = chains().lock().unwrap().get(url).cloned()?;

@@ -54,3 +54,4 @@ deposits-web/explorer/tlv-catalog.js
 deposits-tools/treasury/
 # Stray local relay binary (build artifact).
 /strfry
+/deposits-custody-wasm/Cargo.lock

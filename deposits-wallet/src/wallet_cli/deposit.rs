@@ -104,12 +104,6 @@ pub async fn open_new_deposit(args: &[String]) -> Result<(), Box<dyn std::error:
         }
     }
 
-    // Get next available key index for this deposit
-    let key_index = load_deposit_key_index(&config.data_dir);
-    let secret_key = derive_secret_key_at_index(&config.seed, config.network, key_index)?;
-    let secp = Secp256k1::new();
-    let our_pubkey = bitcoin::secp256k1::PublicKey::from_secret_key(&secp, &secret_key);
-
     // Also derive the nostr identity key at index 0 for signing requests
     let nostr_key = config.nostr_key()?;
 
@@ -127,14 +121,7 @@ pub async fn open_new_deposit(args: &[String]) -> Result<(), Box<dyn std::error:
         _ => "unknown",
     };
 
-    let ledger_id = if ledger_id.len() < 64 {
-        let ads = transport.fetch_ledger_advertisements(network_str).await?;
-        super::the_one_ledger(ads.into_iter().map(|a| a.ledger_id), &ledger_id)?
-            .ok_or_else(|| format!("No ledger found matching: {}", ledger_id))?
-    } else {
-        ledger_id
-    };
-    // Its operator's own: the one the prefix was found by may be anybody's, fees and all.
+    let ledger_id = super::ledger_named(&transport, network_str, &ledger_id).await?;
     let advertisement = super::operator_ad(&transport, &ledger_id).await?;
 
     println!("Opening deposit account...");
@@ -143,50 +130,29 @@ pub async fn open_new_deposit(args: &[String]) -> Result<(), Box<dyn std::error:
         println!("  Alias: {}", a);
     }
 
-    // Quorum freshness check — refuse to open on an operator whose
-    // quorum has already lapsed. Both inputs come from messages the
-    // wallet already trusts (Kind 9100 ledger updates and Kind 39101
-    // price oracle), so we don't lean on the operator's own
-    // self-reported `current_block` in the advertisement.
-    let chain_tip = transport
-        .fetch_price_and_tip()
-        .await
-        .ok()
-        .flatten()
-        .map(|(_, h)| h)
-        .unwrap_or(0);
-    // Off the ledger's verified chain: a `QuorumBegin` read off a relay is anyone's.
+    // Refuse to open on an operator whose quorum has lapsed (`clock` does), off the ledger's verified
+    // chain: a `QuorumBegin` read off a relay is anyone's.
     let view = super::ledger_view(&transport, &ledger_id).await;
     let quorum_expiry = view.require("open a deposit on it")?.state.quorum_expiry;
-    if let (Some(expiry), tip) = (quorum_expiry, chain_tip) {
-        if tip > 0 {
-            if tip >= expiry {
-                let stale_for = tip - expiry;
-                return Err(format!(
-                    "Refusing to open deposit: operator's quorum has expired.\n\
-                     \x20  current block: {}\n\
-                     \x20  quorum expired at block: {} ({} block(s) ago, ~{:.1} day(s))\n\
-                     A new QuorumBegin must land before this operator can cosign \
-                     new deposits. Pick a different operator from `discover`.",
-                    tip,
-                    expiry,
-                    stale_for,
-                    stale_for as f64 / 144.0,
-                )
-                .into());
-            }
-            let blocks_remaining = expiry - tip;
-            if blocks_remaining < 144 {
-                eprintln!(
-                    "  ⚠ quorum expires in {} block(s) (~{:.1} hour(s)). \
-                     Operator must rotate soon — if they don't, your deposit will \
-                     be hard to recover via the normal cosign path.",
-                    blocks_remaining,
-                    blocks_remaining as f64 * 10.0 / 60.0,
-                );
-            }
+    if let Some(why) = view.flagged_refusal(super::view::Paying::Deposit, super::view::refuse_flagged_quorum()) {
+        return Err(why.into());
+    }
+    if let Some(expiry) = quorum_expiry {
+        let tip = super::clock(&transport, &ledger_id, &[0; 16]).await?.tip;
+        if super::ESPLORA.get().is_none() {
+            println!("  Block {tip}, by the ledger and its operator's word; --esplora <url> checks it.");
         }
-    } else if quorum_expiry.is_none() {
+        let blocks_remaining = expiry - tip;
+        if blocks_remaining < 144 {
+            eprintln!(
+                "  ⚠ quorum expires in {} block(s) (~{:.1} hour(s)). \
+                 Operator must rotate soon — if they don't, your deposit will \
+                 be hard to recover via the normal cosign path.",
+                blocks_remaining,
+                blocks_remaining as f64 * 10.0 / 60.0,
+            );
+        }
+    } else {
         // No QuorumBegin on the ledger — operator hasn't activated a
         // quorum yet. Refuse: there's no cosign path at all.
         return Err(format!(
@@ -230,6 +196,15 @@ pub async fn open_new_deposit(args: &[String]) -> Result<(), Box<dyn std::error:
         (0, 0, 2016)
     };
     println!();
+
+    // A key no deposit of this seed has had. It is used up once an operator was told it, whatever
+    // becomes of the request: the next one may go to another ledger.
+    let known = load_deposit_key_index(&config.data_dir)?;
+    let key_index = super::keys::for_a_new_deposit(&transport, &config, known).await?;
+    save_deposit_key_index(&config.data_dir, key_index + 1)?;
+    let secret_key = derive_secret_key_at_index(&config.seed, config.network, key_index)?;
+    let secp = Secp256k1::new();
+    let our_pubkey = bitcoin::secp256k1::PublicKey::from_secret_key(&secp, &secret_key);
 
     // Send deposit_open request to create the deposit account. Identity
     // is the deposit's miniscript descriptor; deposit_id is its hash.
@@ -383,8 +358,6 @@ pub async fn open_new_deposit(args: &[String]) -> Result<(), Box<dyn std::error:
         "created_at": Utc::now().to_rfc3339(),
     }));
     std::fs::write(&deposits_file, serde_json::to_string_pretty(&deposits)?)?;
-
-    save_deposit_key_index(&config.data_dir, key_index + 1)?;
 
     println!();
     println!("Deposit account '{}' created.", final_alias);
@@ -697,6 +670,8 @@ pub async fn add_offer(args: &[String]) -> Result<(), Box<dyn std::error::Error>
         "fee_frequency": fee_frequency,
     });
 
+    let deposit_id = deposits_core::types::compute_deposit_id(&descriptor);
+    let height = super::quorum_still_sits(&transport, ledger_id, &deposit_id, super::view::Paying::Offer).await?;
     println!("Sending offer request to operator...");
 
     let request_id = transport
@@ -726,14 +701,17 @@ pub async fn add_offer(args: &[String]) -> Result<(), Box<dyn std::error::Error>
                 let vouched = super::offer_vouched(
                     &view,
                     parsed.as_ref(),
-                    &deposits_core::types::compute_deposit_id(&descriptor),
+                    &deposit_id,
                     MIN_OFFER_SATS,
                     amount_sats,
+                    height,
                 )?;
                 println!("Offer accepted!");
                 if !vouched {
                     println!();
-                    println!("WARNING: this ledger has no quorum, so no member cosigned this offer.");
+                    println!(
+                        "WARNING: this ledger has no quorum, so no member cosigned this offer."
+                    );
                     println!("         Its operator signed it, and nobody else answers for it.");
                 }
                 let result = parsed.as_ref();
@@ -759,9 +737,9 @@ pub async fn add_offer(args: &[String]) -> Result<(), Box<dyn std::error::Error>
                              has {n} confirmation{}.",
                             if n == 1 { "" } else { "s" }
                         ),
-                        None => println!(
-                            "After funding, the deposit will be automatically completed."
-                        ),
+                        None => {
+                            println!("After funding, the deposit will be automatically completed.")
+                        }
                     }
                 }
                 if let Some(ref id) = offer_id {
@@ -959,7 +937,8 @@ pub async fn show_balance(args: &[String]) -> Result<(), Box<dyn std::error::Err
 
         let status_symbol = match (status, sync_error_reason) {
             (_, Some(_)) => "?",
-            ("completed" | "funded", _) => "+",
+            // "open": opened here, and no state of an offer since. Its balance is the operator's word too.
+            ("completed" | "funded" | "open", _) => "+",
             ("pending", _) => "~",
             _ => "?",
         };
@@ -989,7 +968,7 @@ pub async fn show_balance(args: &[String]) -> Result<(), Box<dyn std::error::Err
 
         // Only count toward the total when the on-disk number reflects
         // the operator's view (no sync_error AND status confirmed).
-        if sync_error_reason.is_none() && (status == "funded" || status == "completed") {
+        if status_symbol == "+" {
             total_sats += amount;
             total_locked += locked;
         }

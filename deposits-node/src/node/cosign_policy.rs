@@ -331,3 +331,42 @@ mod tests {
         assert!(!settled_by_custody_change(&state, &base, &on_new, 7));
     }
 }
+
+/// Whether a fork of `ledger_id` in `ledgers` carries a DisputeEnter that no custody change of `base` has
+/// settled: no funding offer is given or cosigned then (DEP-10 §Offers, `offer_term.json`).
+pub(crate) fn in_dispute(
+    ledgers: &std::collections::HashMap<
+        String,
+        std::sync::Arc<std::sync::RwLock<deposits_core::Ledger>>,
+    >,
+    ledger_id: &str,
+    base: &deposits_core::Ledger,
+) -> bool {
+    let prefix = format!("{ledger_id}_");
+    ledgers
+        .iter()
+        .filter(|(k, _)| k.starts_with(&prefix))
+        .any(|(_, arc)| {
+            arc.read().ok().is_some_and(|fork| {
+                super::expiry_watch::dispute_enter_reason(&fork.history).is_some()
+                    && !settled_by_custody_change(
+                        &base.state,
+                        &base.history,
+                        &fork.history,
+                        fork.state.dispute_fork_sequence,
+                    )
+            })
+        })
+}
+
+impl super::Node {
+    /// Why no funding offer is given or cosigned on `ledger_id` now, if it is not (DEP-10 §Offers).
+    pub(crate) fn offer_term_refusal(&self, ledger_id: &str) -> Option<String> {
+        let height = self.wallet.get_block_height().unwrap_or(0);
+        let ledgers = self.handler.ledgers.lock().unwrap();
+        let base = ledgers.get(ledger_id)?.read().unwrap().clone();
+        let disputed = in_dispute(&ledgers, ledger_id, &base);
+        deposits_core::offer_term::offer_term_refusal_of(&base.state, height, disputed)
+            .map(|why| why.sentence(base.state.quorum_expiry, height))
+    }
+}

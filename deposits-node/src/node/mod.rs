@@ -982,6 +982,8 @@ mod reserve_rules_tests;
 #[cfg(test)]
 mod promise_policy_tests;
 #[cfg(test)]
+mod offer_term_tests;
+#[cfg(test)]
 mod ln_settle_tests;
 #[cfg(test)]
 mod bridge_tests;
@@ -989,6 +991,8 @@ mod bridge_tests;
 mod courier_tests;
 #[cfg(test)]
 mod rung_finality_tests;
+#[cfg(test)]
+mod custody_view_tests;
 #[cfg(test)]
 mod ln_credit_tests;
 #[cfg(test)]

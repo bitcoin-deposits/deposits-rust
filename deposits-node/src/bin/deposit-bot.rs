@@ -498,12 +498,12 @@ impl Bot {
         resp.map_err(|e| e.to_string())
     }
 
-    /// Signed op expiry: chain tip + margin from the refresher's tip. Falls back
-    /// to the legacy `u32::MAX` only while no tip has been observed yet.
-    fn op_expiry(&self) -> u32 {
+    /// Signed op expiry: chain tip + margin from the refresher's tip. Nothing is signed while no
+    /// tip has been seen: an operation good for ever can be carried out years later.
+    fn op_expiry(&self) -> Result<u32, String> {
         match self.tip_height.load(Ordering::Relaxed) {
-            0 => u32::MAX,
-            tip => deposits_core::types::op_expiry_for(tip, None),
+            0 => Err("no chain tip yet: nothing signed".into()),
+            tip => Ok(deposits_core::types::op_expiry_for(tip, None)),
         }
     }
 
@@ -523,7 +523,7 @@ impl Bot {
 
         let timeout_height = self.timeout_height.load(Ordering::Relaxed);
         let op_nonce = deposits_core::signing::fresh_op_nonce();
-        let op_expiry = self.op_expiry();
+        let op_expiry = self.op_expiry()?;
 
         let proto = LedgerOperation::TransferLock {
             transfer_nonce,
@@ -726,7 +726,7 @@ impl Bot {
         // Sign the dep-17 InvoiceLock preimage so the operator can lock our
         // funds against the descriptor (mirrors the wallet's pay_invoice).
         let op_nonce = deposits_core::signing::fresh_op_nonce();
-        let op_expiry = self.op_expiry();
+        let op_expiry = self.op_expiry()?;
         let proto = LedgerOperation::InvoiceLock {
             deposit_id: self.deposit_id,
             amount: amount_msats,

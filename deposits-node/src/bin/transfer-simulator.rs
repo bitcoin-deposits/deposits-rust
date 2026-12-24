@@ -1156,9 +1156,17 @@ async fn execute_transfer(
     let fee_msats = work.fee_msats;
 
     let op_nonce = deposits_core::signing::fresh_op_nonce();
-    // Chain tip + margin; legacy u32::MAX only while no tip has been observed.
+    // Chain tip + margin; nothing is signed while no tip has been seen.
     let op_expiry = match CHAIN_TIP.load(Ordering::Relaxed) {
-        0 => u32::MAX,
+        0 => {
+            return TransferResult {
+                success: false,
+                locked: false,
+                lock_us: 0,
+                complete_us: 0,
+                error: Some("no chain tip yet: nothing signed".into()),
+            }
+        }
         tip => deposits_core::types::op_expiry_for(tip, None),
     };
     let proto = deposits_core::messages::LedgerOperation::TransferLock {

@@ -1613,7 +1613,14 @@ impl Node {
                         )),
                     );
                 }
+                let seated = &ledger.state.quorum_members;
+                if !seated.iter().any(|m| m.pubkey == self.node_id) {
+                    return (false, None, Some("not a quorum member".to_string()));
+                }
             }
+        }
+        if let Some(why) = self.offer_term_refusal(&request.ledger_id) {
+            return (false, None, Some(why));
         }
 
         // Extract required parameters

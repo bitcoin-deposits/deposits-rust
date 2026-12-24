@@ -1076,6 +1076,14 @@ impl Node {
             "operator_signature": hex::encode(offer.operator_signature),
         });
 
+        let members: Vec<PublicKey> = {
+            let ledger = self.handler.ledgers.lock().unwrap().get(ledger_id).cloned();
+            let of = |l: &deposits_core::ledger::Ledger| {
+                l.state.quorum_members.iter().map(|m| m.pubkey).collect()
+            };
+            ledger.map_or(Vec::new(), |l| of(&l.read().unwrap()))
+        };
+
         // Create notification receiver BEFORE sending the request so we don't miss
         // any early responses. Each call to create_notification_receiver() creates a
         // new broadcast::Receiver that only sees events from that point forward.
@@ -1113,7 +1121,7 @@ impl Node {
                 tracing::warn!("Cosign_offer request failed: {}", error);
                 return false;
             }
-            match r.result.as_ref().map(|v| offer_cosignature(offer, v)) {
+            match r.result.as_ref().map(|v| offer_cosignature(offer, &members, v)) {
                 Some(Ok(c)) => *cosigned.lock().unwrap() = Some(c),
                 Some(Err(e)) => tracing::warn!("offer cosignature: {e}; waiting for another"),
                 None => {}
@@ -1343,9 +1351,12 @@ mod refusal_tests {
     }
 }
 
-/// The member's signature a `cosign_offer` answer carries, if it verifies for `offer`.
-fn offer_cosignature(
+/// The member's signature a `cosign_offer` answer carries, if it verifies for `offer` and is one of
+/// `members`'. Whoever holds a copy of the ledger may answer: a member it had before, whose copy is
+/// behind, still thinks it sits, and a wallet refuses an offer that one cosigned.
+pub(super) fn offer_cosignature(
     offer: &DepositOffer,
+    members: &[PublicKey],
     result: &serde_json::Value,
 ) -> Result<OfferCoSignResult, Error> {
     let field = |k: &str| {
@@ -1366,6 +1377,11 @@ fn offer_cosignature(
     let cosigner_pubkey: PublicKey = field("cosigner_pubkey")?
         .parse()
         .map_err(|e| Error::Protocol(format!("Invalid cosigner_pubkey: {}", e)))?;
+    if !members.contains(&cosigner_pubkey) {
+        return Err(Error::Protocol(format!(
+            "{cosigner_pubkey} is not in the ledger's quorum"
+        )));
+    }
     let digest = offer.cosign_digest(&member_ledger_hash);
     if !deposits_core::signature_utils::schnorr_verifies(&cosigner_pubkey, &digest, &signature) {
         return Err(Error::Protocol(format!(

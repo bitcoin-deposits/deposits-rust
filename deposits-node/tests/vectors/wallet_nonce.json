@@ -1,0 +1,95 @@
+{
+ "_doc": "The nonce a wallet signs a payment with, from the payment itself: the first 8 bytes, big-endian and shifted right by one bit, of HMAC-SHA256(key, \"deposits/wallet-nonce/v1\" || network || 0x00 || ledger_id || n || pays). key: the deposit's secret key, negated if its point has an odd Y. n: 4 bytes, big-endian; the first number whose nonce neither the ledger's verified chain nor a request kept and still open has for the deposit. pays: \"hash <payment hash>\", \"withdraw <msats> <address>\" or \"exit <msats> <script>\", hex in lower case. `nonce` is a decimal string. Shared cl-deposits / deposits-rust / spec vector.",
+ "cases": [
+  {
+   "name": "a payment hash",
+   "key": "0000000000000000000000000000000000000000000000000000000000001111",
+   "network": "signet",
+   "ledger_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "pays": "hash c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7",
+   "n": 0,
+   "nonce": "903670746019912001"
+  },
+  {
+   "name": "after the first was returned",
+   "key": "0000000000000000000000000000000000000000000000000000000000001111",
+   "network": "signet",
+   "ledger_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "pays": "hash c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7",
+   "n": 1,
+   "nonce": "2241893379917714110"
+  },
+  {
+   "name": "another ledger",
+   "key": "0000000000000000000000000000000000000000000000000000000000001111",
+   "network": "signet",
+   "ledger_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+   "pays": "hash c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7",
+   "n": 0,
+   "nonce": "482708951173580493"
+  },
+  {
+   "name": "another network",
+   "key": "0000000000000000000000000000000000000000000000000000000000001111",
+   "network": "regtest",
+   "ledger_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "pays": "hash c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7",
+   "n": 0,
+   "nonce": "6660301665992561229"
+  },
+  {
+   "name": "mainnet is called bitcoin",
+   "key": "0000000000000000000000000000000000000000000000000000000000001111",
+   "network": "bitcoin",
+   "ledger_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "pays": "hash c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7",
+   "n": 0,
+   "nonce": "700842328381829269"
+  },
+  {
+   "name": "a key whose point has an odd Y",
+   "key": "0000000000000000000000000000000000000000000000000000000000001113",
+   "network": "signet",
+   "ledger_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "pays": "hash c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7",
+   "n": 0,
+   "nonce": "3973832746675648283"
+  },
+  {
+   "name": "its negation is the same key",
+   "key": "fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd036302e",
+   "network": "signet",
+   "ledger_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "pays": "hash c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7",
+   "n": 0,
+   "nonce": "3973832746675648283"
+  },
+  {
+   "name": "a withdrawal",
+   "key": "0000000000000000000000000000000000000000000000000000000000001111",
+   "network": "signet",
+   "ledger_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "pays": "withdraw 25000000 tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx",
+   "n": 0,
+   "nonce": "7474815061685962648"
+  },
+  {
+   "name": "an exit",
+   "key": "0000000000000000000000000000000000000000000000000000000000001111",
+   "network": "signet",
+   "ledger_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "pays": "exit 25000000 0014751e76e8199196d454941c45d1b3a323f1433bd6",
+   "n": 0,
+   "nonce": "8482101494513369526"
+  },
+  {
+   "name": "the 300th",
+   "key": "0000000000000000000000000000000000000000000000000000000000001111",
+   "network": "signet",
+   "ledger_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "pays": "hash c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7",
+   "n": 300,
+   "nonce": "6349594949386548192"
+  }
+ ]
+}
