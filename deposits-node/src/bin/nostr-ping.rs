@@ -164,7 +164,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Connect
     let client = Client::new(keys.clone());
-    client.add_relay(&relay).await?;
+    client.pool().add_relay(&relay, deposits_nostr::relay_options()).await?;
     client.connect().await;
     tokio::time::sleep(Duration::from_millis(500)).await;
 

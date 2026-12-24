@@ -149,7 +149,7 @@ async fn ledger_list(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
 
     let keys = Keys::generate();
     let client = Client::new(keys);
-    client.add_relay(&relay_url).await?;
+    client.pool().add_relay(&relay_url, deposits_nostr::relay_options()).await?;
     client.connect().await;
 
     let filter = Filter::new().kind(Kind::Custom(KIND_LEDGER_UPDATE));
@@ -260,7 +260,7 @@ async fn ledger_show(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
 
     let keys = Keys::generate();
     let client = Client::new(keys);
-    client.add_relay(&relay_url).await?;
+    client.pool().add_relay(&relay_url, deposits_nostr::relay_options()).await?;
     client.connect().await;
 
     // Find full ledger ID from prefix
@@ -450,7 +450,7 @@ async fn ledger_validate(args: &[String]) -> Result<(), Box<dyn std::error::Erro
 
     let keys = Keys::generate();
     let client = Client::new(keys);
-    client.add_relay(&relay_url).await?;
+    client.pool().add_relay(&relay_url, deposits_nostr::relay_options()).await?;
     client.connect().await;
 
     // Find full ledger ID from prefix
@@ -570,7 +570,7 @@ async fn ledger_custody(args: &[String]) -> Result<(), Box<dyn std::error::Error
 
     let keys = Keys::generate();
     let client = Client::new(keys);
-    client.add_relay(&relay_url).await?;
+    client.pool().add_relay(&relay_url, deposits_nostr::relay_options()).await?;
     client.connect().await;
 
     // Find full ledger ID from prefix

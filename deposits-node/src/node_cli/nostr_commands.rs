@@ -42,7 +42,7 @@ async fn get_or_create_client(relay_url: &str) -> Result<Client, Box<dyn std::er
     let keys = Keys::generate();
     let client = Client::new(keys);
     client
-        .add_relay(relay_url)
+        .pool().add_relay(relay_url, deposits_nostr::relay_options())
         .await
         .map_err(|e| format!("Failed to add relay: {}", e))?;
     client.connect().await;

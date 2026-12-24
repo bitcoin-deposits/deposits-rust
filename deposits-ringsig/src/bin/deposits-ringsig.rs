@@ -177,7 +177,7 @@ async fn link(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let our_keys = Keys::new(SecretKey::from_slice(&our_sk.secret_bytes())?);
     let client = Client::new(our_keys.clone());
     for r in &relays {
-        client.add_relay(r).await?;
+        client.pool().add_relay(r, deposits_nostr::relay_options()).await?;
     }
     client.connect().await;
 
@@ -329,7 +329,7 @@ async fn link(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     // the relay route the kind 25503 to us via #p=bound_xonly.
     let bound_client = Client::new(bound_keys.clone());
     for r in &relays {
-        bound_client.add_relay(r).await?;
+        bound_client.pool().add_relay(r, deposits_nostr::relay_options()).await?;
     }
     bound_client.connect().await;
 

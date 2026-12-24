@@ -176,7 +176,7 @@ async fn validate_admin_profile(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let client = Client::default();
     client
-        .add_relay(relay)
+        .pool().add_relay(relay, deposits_nostr::relay_options())
         .await
         .map_err(|e| format!("add_relay: {}", e))?;
     client.connect().await;
@@ -234,7 +234,7 @@ async fn send_private_msg_nip17(
 
     let client = Client::builder().signer(keys.clone()).build();
     client
-        .add_relay(relay)
+        .pool().add_relay(relay, deposits_nostr::relay_options())
         .await
         .map_err(|e| format!("add_relay: {}", e))?;
     client.connect().await;

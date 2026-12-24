@@ -150,7 +150,7 @@ impl SimTransport {
 
         for url in relay_urls {
             client
-                .add_relay(url.as_str())
+                .pool().add_relay(url.as_str(), deposits_nostr::relay_options())
                 .await
                 .map_err(|e| format!("Failed to add relay {}: {}", url, e))?;
         }
@@ -555,7 +555,7 @@ async fn fetch_advertisements(
     let client = Client::builder().signer(keys).opts(opts).build();
 
     client
-        .add_relay(relay_url)
+        .pool().add_relay(relay_url, deposits_nostr::relay_options())
         .await
         .map_err(|e| format!("Failed to add relay: {}", e))?;
     client.connect_with_timeout(Duration::from_secs(10)).await;

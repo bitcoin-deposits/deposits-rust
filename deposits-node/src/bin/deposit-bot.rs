@@ -941,7 +941,7 @@ pub(crate) async fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error
     let keys = Keys::new(nostr_secret);
     let opts = Options::default().notification_channel_size(8192);
     let client = Client::builder().signer(keys.clone()).opts(opts).build();
-    client.add_relay(cfg.relay.as_str()).await?;
+    client.pool().add_relay(cfg.relay.as_str(), deposits_nostr::relay_options()).await?;
     client.connect_with_timeout(Duration::from_secs(10)).await;
 
     // Our deposit's ledger updates (9100, #d=tag, #i=deposit), for the local

@@ -60,7 +60,8 @@ impl HubTransport {
         let client = Client::new(keys.clone());
         for r in relays {
             client
-                .add_relay(r)
+                .pool()
+                .add_relay(r, deposits_nostr::relay_options())
                 .await
                 .map_err(|e| NostrError::Sdk(format!("add relay {}: {}", r, e)))?;
         }
