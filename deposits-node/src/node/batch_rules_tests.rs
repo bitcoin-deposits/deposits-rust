@@ -942,7 +942,9 @@ async fn only_the_parity_copy_on_the_relays_is_the_noted_fault() {
     let net = TestNet::new(H).await;
     let (mut m, c, fault) = noted_and_gone(&net).await;
     let before = on_the_relay(&net);
-    publisher(&net).await.broadcast_ledger_update(&parity_copy(&fault)).await.unwrap();
+    // kept until the relay holds it: one dropped at once can take its unconfirmed event with it
+    let p = publisher(&net).await;
+    p.broadcast_ledger_update(&parity_copy(&fault)).await.unwrap();
     stored(&net, before, 1).await;
     m.start().await;
     assert!(until(300, || disputed(&m, &c)).await, "the fault is disputed from its copy");
