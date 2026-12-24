@@ -69,6 +69,9 @@ impl Node {
             hex::decode(account).map_err(|e| format!("invalid subkey account hex: {}", e))?;
         let xonly = XOnlyPublicKey::from_slice(&account_bytes)
             .map_err(|e| format!("invalid subkey account xonly: {}", e))?;
+        // The account is the key, not its text: a `v` in capitals named an account the denylist
+        // (kept in lower case) did not hold. Every lookup below is by the key written one way.
+        let account = &hex::encode(xonly.serialize());
         let sig_bytes =
             hex::decode(sig_hex).map_err(|e| format!("invalid subkey attestation hex: {}", e))?;
         let sig = schnorr::Signature::from_slice(&sig_bytes)
@@ -84,14 +87,16 @@ impl Node {
             self.nostr.fetch_subkey_list(account).await.map_err(|e| {
                 format!("failed to fetch subkey list for {}: {}", &account[..16], e)
             })?;
-        if revoked.iter().any(|k| k == &request.sender) {
+        // Its lists are keys too, however their hex is written.
+        let is_sender = |k: &String| k.eq_ignore_ascii_case(&request.sender);
+        if revoked.iter().any(is_sender) {
             return Err(format!(
                 "sender {} is revoked on account {}'s subkey list",
                 &request.sender[..16],
                 &account[..16]
             ));
         }
-        if !inbox.iter().any(|k| k == &request.sender) {
+        if !inbox.iter().any(is_sender) {
             return Err(format!(
                 "sender {} is not in account {}'s inbox_keys",
                 &request.sender[..16],

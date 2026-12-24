@@ -881,6 +881,7 @@ version = "0.1.0"
 dependencies = [
  "bincode",
  "bitcoin",
+ "deposits-core",
  "deposits-protocol",
  "hex",
  "miniscript",
@@ -927,6 +928,7 @@ name = "deposits-hub-proto"
 version = "0.1.0"
 dependencies = [
  "deposits-hub-proto",
+ "deposits-nostr",
  "futures",
  "hex",
  "nostr-sdk",
@@ -1051,6 +1053,7 @@ name = "deposits-ringsig"
 version = "0.1.0"
 dependencies = [
  "bitcoin",
+ "deposits-nostr",
  "dirs",
  "hex",
  "nostr-sdk",

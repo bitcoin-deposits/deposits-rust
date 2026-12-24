@@ -345,7 +345,7 @@ impl Node {
             .get_block_height()
             .map_err(|e| format!("not yet: {e}"))?;
 
-        if !cur.keys()?.contains(&self.node_id) {
+        if !cur.keys()?.iter().any(|k| self.is_me(k)) {
             return Err("not a member of the vault".into());
         }
         let mut prevouts = Vec::new();
@@ -437,7 +437,7 @@ impl Node {
             )
             .map_err(|e| format!("sign: {e}"))?;
         Ok(serde_json::json!({
-            "signer": self.node_id.to_string(),
+            "signer": self.key_on(&request.ledger_id).to_string(),
             "signature": hex::encode(sig),
         })
         .to_string())

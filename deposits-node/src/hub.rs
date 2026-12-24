@@ -192,7 +192,7 @@ fn compute_node_stats(node: &Node) -> NodeStats {
         for (id, arc) in ledgers.iter() {
             if let Ok(l) = arc.read() {
                 let req = cosign_requirement(&l.state, &probe_op, chain_tip);
-                if l.operator_key() == node.node_id {
+                if node.is_me(&l.operator_key()) {
                     ledger_count += 1;
                     let value_moving = matches!(req.tier, LifecycleTier::Tier0);
                     if value_moving {

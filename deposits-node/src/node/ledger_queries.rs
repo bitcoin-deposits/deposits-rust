@@ -51,6 +51,27 @@ impl Node {
     /// `collateral_bps` is reserved for callers that supply a pre-known
     /// split; under the genesis-only flow the first `quorum begin` is
     /// authoritative, so this is currently unused.
+    /// [`Self::open_ledger`] as a running node does it: the ledger is then read back from the
+    /// relays before anything more is signed on it. Its id is our key, `genesis:<key>` and the
+    /// block height, so a node restored with an empty data dir that opens a ledger at the block
+    /// it first did has the same ledger, at sequence 0, and would sign its sequence 1 a second
+    /// time. Where the relays hold more of it than we could follow, this is an error and nothing
+    /// is signed on it.
+    pub(crate) async fn open_ledger_read(&self, collateral_bps: Option<u16>) -> Result<Ledger, Error> {
+        let ledger = self.open_ledger(collateral_bps)?;
+        let id = ledger.ledger_id_hex();
+        self.handler.own_ledger_opened(&id);
+        let read = self.catch_up_owned_ledger(&id).await;
+        if let Some(why) = self.handler.own_ledger_refusal(&id) {
+            return Err(Error::Protocol(format!(
+                "ledger {} is held and not signed on: {why}{}; it is read again at the next start",
+                &id[..16.min(id.len())],
+                read.err().map(|e| format!(" ({e})")).unwrap_or_default()
+            )));
+        }
+        self.get_ledger(&id).ok_or_else(|| Error::Protocol("the opened ledger is gone".into()))
+    }
+
     pub fn open_ledger(&self, _collateral_bps: Option<u16>) -> Result<Ledger, Error> {
         let used_addresses: std::collections::HashSet<String> = {
             let ledgers = self.handler.ledgers.lock().unwrap();
@@ -78,12 +99,15 @@ impl Node {
         // the activation tx; carry zeros in the handshake.
         let (funding_txid, funding_vout) = ([0u8; 32], 0u16);
 
-        let ledger_arc = self.handler.get_or_create_ledger_with_outpoint(
-            self.node_id,
-            reserves_id.clone(),
-            Some((reserves_msats, collateral_msats)),
-            None,
-        );
+        let ledger_arc = self
+            .handler
+            .try_get_or_create_ledger_with_outpoint(
+                self.node_id,
+                reserves_id.clone(),
+                Some((reserves_msats, collateral_msats)),
+                None,
+            )
+            .map_err(Error::Protocol)?;
 
         // Update state, get ledger_id
         let ledger_id = {
@@ -207,7 +231,7 @@ impl Node {
         for (ledger_id, ledger_arc) in ledgers.iter() {
             let ledger = ledger_arc.read().unwrap();
 
-            if ledger.operator_key() == self.node_id {
+            if self.is_me(&ledger.operator_key()) {
                 let active: Vec<PublicKey> = ledger
                     .state
                     .quorum_members
@@ -1029,7 +1053,10 @@ impl Node {
         use deposits_core::tapscript_reserves::{TapscriptReservesBuilder, VoterSet};
         use deposits_core::TlvDecode;
 
-        let operator_key = self.node_id;
+        // the key the ledger names as its operator (after an acquisition: our seat's form), and
+        // the key our wallet's own scripts are of
+        let operator_key = self.key_on(ledger_id);
+        let wallet_key = self.node_id;
 
         // Build the *new* Taproot output (rotated keys). This is what the
         // refresh rotates *to*.
@@ -1145,9 +1172,9 @@ impl Node {
                     .wallet
                     .splice_prevout(stxid, svout, self.deposit_depth())
                     .map_err(Error::Protocol)?;
-                let ours = bitcoin::CompressedPublicKey(operator_key);
                 // DEP-20 §8.3: a migration output sits at the vault's own script.
-                if prevout.script_pubkey != bitcoin::ScriptBuf::new_p2wpkh(&ours.wpubkey_hash())
+                // Our key in either form: a ledger that named us in the other one paid us there.
+                if self.own_p2wpkh_form(&prevout.script_pubkey).is_none()
                     && prevout.script_pubkey != prev_script_pubkey
                 {
                     return Err(Error::Protocol(
@@ -1387,7 +1414,10 @@ impl Node {
             .get(ledger_id)
             .cloned()
             .ok_or_else(|| Error::Protocol("no pending rotation plan".to_string()))?;
-        let operator_key = self.node_id;
+        // the key the ledger names as its operator (after an acquisition: our seat's form), and
+        // the key our wallet's own scripts are of
+        let operator_key = self.key_on(ledger_id);
+        let wallet_key = self.node_id;
         let more_prevouts: Vec<bitcoin::TxOut> =
             plan.splice.iter().map(|(_, _, p)| p.clone()).collect();
         let splice_vault = plan.params.splice_vault;
@@ -1561,29 +1591,9 @@ impl Node {
             if splice_vault {
                 tx.input[1].witness = witness_for(i, true);
             } else if let Some((_, _, prevout)) = &plan.splice {
-                use bitcoin::sighash::{EcdsaSighashType, SighashCache};
-                let h = SighashCache::new(&tx)
-                    .p2wpkh_signature_hash(
-                        1,
-                        &prevout.script_pubkey,
-                        prevout.value,
-                        EcdsaSighashType::All,
-                    )
-                    .map_err(|e| Error::Protocol(format!("splice sighash: {}", e)))?;
-                let sig = self
-                    .handler
-                    .signer
-                    .ecdsa_sign_sighash(
-                        &SignContext::no_ledger(SigPurpose::OnchainSighash),
-                        h.as_ref(),
-                    )
-                    .map_err(|e| Error::Protocol(format!("splice sighash sign: {}", e)))?;
-                let mut der = sig.serialize_der().to_vec();
-                der.push(EcdsaSighashType::All as u8);
-                let mut w = Witness::new();
-                w.push(&der);
-                w.push(operator_key.serialize());
-                tx.input[1].witness = w;
+                tx.input[1].witness = self
+                    .own_p2wpkh_witness(&tx, 1, prevout)
+                    .map_err(|e| Error::Protocol(format!("splice: {e}")))?;
             }
             signed.push(tx);
         }
@@ -1643,11 +1653,13 @@ impl Node {
         let filter = Filter::new()
             .kind(Kind::Custom(crate::nostr::KIND_LEDGER_RESPONSE))
             .since(nostr_sdk::Timestamp::from(since));
-        let events = match self
-            .nostr
-            .client()
-            .fetch_events(vec![filter], Some(std::time::Duration::from_secs(5)))
-            .await
+        // The mark moves past what this read gives: a short one lost signatures for good.
+        let events = match crate::nostr::fetch_eose(
+            self.nostr.client(),
+            vec![filter],
+            std::time::Duration::from_secs(5),
+        )
+        .await
         {
             Ok(e) => e,
             Err(e) => {
@@ -1760,7 +1772,7 @@ impl Node {
         let deposit_id = compute_deposit_id(descriptor);
 
         let mut offer = DepositOffer {
-            operator_id: self.node_id,
+            operator_id: self.key_on(ledger_id),
             ledger_id: ledger_id.to_string(),
             deposit_id,
             descriptor: descriptor.to_string(),
@@ -2110,7 +2122,7 @@ impl Node {
             let ledgers = self.handler.ledgers.lock().unwrap();
             ledgers
                 .iter()
-                .filter(|(k, arc)| k.len() == 64 && arc.read().unwrap().operator_key() == self.node_id)
+                .filter(|(k, arc)| k.len() == 64 && self.is_me(&arc.read().unwrap().operator_key()))
                 .map(|(k, _)| k.clone())
                 .collect()
         };
@@ -3115,7 +3127,7 @@ impl Node {
         let ledgers = self.handler.ledgers.lock().unwrap();
         for (ledger_id, ledger_arc) in ledgers.iter() {
             let ledger = ledger_arc.read().unwrap();
-            if ledger.operator_key() == self.node_id {
+            if self.is_me(&ledger.operator_key()) {
                 // Only return ledgers backed by reserves
                 if ledger.reserves_amount() > 0 {
                     return Some((ledger_id.clone(), ledger.clone()));
@@ -3455,13 +3467,13 @@ pub(crate) fn operator_of_cached(
         None => None,
     };
     let from = ScanMark::resume(mark, &ledger.history);
-    let result = ledger.operator_key() == *node_id
+    let result = deposits_core::acceptance::same_party(&ledger.operator_key(), node_id)
         || ledger.history[from..].iter().rev().any(|u| {
             u.message_type == 55
                 && matches!(
                     deposits_core::messages::LedgerOperation::tlv_decode(&u.message),
                     Ok(deposits_core::messages::LedgerOperation::DisputeAcquire { new_custodian, .. })
-                        if new_custodian == *node_id
+                        if deposits_core::acceptance::same_party(&new_custodian, node_id)
                 )
         });
     (result, tip)

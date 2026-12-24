@@ -43,7 +43,14 @@ tracing = "0.1"
 workspace = true
 
 [dev-dependencies]
+# this crate again, for its tests' fixtures (custody::SYNTHETIC_ORIGIN): never in a build without tests
+deposits-core = { path = ".", features = ["synthetic-origin"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 
 [features]
 default = []
+# Tests only: every verifier call again with parity copies (deposits-protocol src/twins.rs).
+twins = ["deposits-protocol/twins"]
+# Tests only, and refused by a release build: custody::SYNTHETIC_ORIGIN, a switch for fixtures that
+# open with an update not deriving their ledger id.
+synthetic-origin = []

@@ -49,6 +49,62 @@ fn journal_dir(data_dir: &Path) -> PathBuf {
     data_dir.join("signed")
 }
 
+/// Only for the measurement of what the draft costs (`operator_restore_tests`, ignored test).
+#[cfg(test)]
+pub(crate) static DRAFTS_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn drafts_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join("signing_drafts")
+}
+
+/// Where the draft of `ledger_id`'s next update is kept while it is being signed.
+pub(crate) fn draft_path(data_dir: &Path, ledger_id: &str) -> PathBuf {
+    drafts_dir(data_dir).join(format!("{ledger_id}.json"))
+}
+
+/// The update we are about to sign as `ledger_id`'s operator, as it is signed (its signature still
+/// empty), written and fsynced before the signer is asked: the signer's mark moves with the
+/// signature, and a process that dies before the update is kept leaves a mark at a sequence the
+/// data dir does not hold. A draft made after a restart is of another block, another digest,
+/// and is refused for good; this one is what the mark names, and is completed
+/// (`DepositsHandler::complete_signed_draft`). One file a ledger: the next draft replaces it.
+pub(crate) fn write_draft(data_dir: &Path, ledger_id: &str, draft: &SignedLedgerUpdate) -> Result<PathBuf, String> {
+    #[cfg(test)]
+    if DRAFTS_OFF.load(std::sync::atomic::Ordering::Relaxed) {
+        return Ok(draft_path(data_dir, ledger_id));
+    }
+    write_durable(&drafts_dir(data_dir), &format!("{ledger_id}.json"), draft, true)
+}
+
+/// [`write_draft`], unless the draft kept is the update the signer's mark names at this very
+/// sequence: that one was signed and its signature never came back (the signer died between its
+/// record and its answer). It is all that can complete the sequence, and the new one would be
+/// refused by the signer anyway (review 2026-12-24). The signer is asked only when a draft of
+/// this sequence is already there.
+pub(crate) fn write_draft_once(
+    data_dir: &Path,
+    ledger_id: &str,
+    draft: &SignedLedgerUpdate,
+    signer: &dyn deposits_signer_api::Signer,
+) -> Result<PathBuf, String> {
+    if let Some(kept) = read_draft(data_dir, ledger_id) {
+        if kept.sequence_number == draft.sequence_number && kept.operator_digest() != draft.operator_digest() {
+            let marked = signer.operator_mark_digest(&draft.ledger_id).ok().flatten();
+            if marked == Some(kept.operator_digest()) {
+                return Err(format!(
+                    "seq {} was signed already and its signature did not come back: nothing more is signed on this ledger until the node is restarted, which completes that update",
+                    draft.sequence_number
+                ));
+            }
+        }
+    }
+    write_draft(data_dir, ledger_id, draft)
+}
+
+pub(crate) fn read_draft(data_dir: &Path, ledger_id: &str) -> Option<SignedLedgerUpdate> {
+    read_update(&draft_path(data_dir, ledger_id))
+}
+
 fn write_durable(dir: &Path, name: &str, update: &SignedLedgerUpdate, sync: bool) -> Result<PathBuf, String> {
     use std::io::Write;
     std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {}", dir.display(), e))?;
@@ -274,7 +330,7 @@ impl Node {
         let l = arc.read().unwrap();
         deposits_core::ledger::updates_at_seq(&l.history, seq)
             .iter()
-            .find(|u| u.operator_id == self.node_id)
+            .find(|u| self.is_me(&u.operator_id))
             .cloned()
     }
 }

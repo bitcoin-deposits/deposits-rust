@@ -248,7 +248,8 @@ fn custody_chain(ledger_id: &str, rows: Vec<SignedLedgerUpdate>) -> Vec<SignedLe
     let acquires_for = |u: &SignedLedgerUpdate| {
         matches!(
             LedgerOperation::tlv_decode(&u.message),
-            Ok(LedgerOperation::DisputeAcquire { new_custodian, .. }) if new_custodian == u.operator_id
+            Ok(LedgerOperation::DisputeAcquire { new_custodian, .. })
+                if deposits_core::acceptance::same_party(&new_custodian, &u.operator_id)
         )
     };
     let mut kept: Vec<SignedLedgerUpdate> = Vec::new();
@@ -259,7 +260,10 @@ fn custody_chain(ledger_id: &str, rows: Vec<SignedLedgerUpdate>) -> Vec<SignedLe
             continue;
         }
         let here = &at[&seq];
-        if let Some(u) = here.iter().find(|u| u.operator_id == custodian) {
+        if let Some(u) = here
+            .iter()
+            .find(|u| deposits_core::acceptance::same_party(&u.operator_id, &custodian))
+        {
             kept.push(u.clone());
             continue;
         }
@@ -400,6 +404,12 @@ pub struct DepositsHandler {
     pub pending_rotation_cutoffs: Mutex<HashMap<String, u32>>,
     /// DEP-20 §4 splice-in requested for a ledger's next rotation (txid internal order, vout).
     pub requested_splices: Mutex<HashMap<String, ([u8; 32], u32)>>,
+    /// Ledgers of our own, loaded at this start, that we sign nothing on yet, each with why: not
+    /// read back from the relays in this process, or read back and not followed
+    /// ([`Self::own_ledger_refusal`]).
+    pub own_unread: Mutex<HashMap<String, String>>,
+    /// Ledgers of ours opened in this process: relays that hold nothing of one are no surprise.
+    pub opened_here: Mutex<std::collections::HashSet<String>>,
     /// The splice a pending rotation spends (txid internal order, vout, sats).
     pub pending_rotation_splices: Mutex<HashMap<String, ([u8; 32], u32, u64)>>,
 
@@ -443,6 +453,9 @@ pub struct DepositsHandler {
     /// (`(tip, read)`: does it hold the operator's next?), still running when a pass gave it up.
     #[allow(clippy::type_complexity)]
     pub lapse_reads: Mutex<HashMap<String, (u64, tokio::task::JoinHandle<Result<bool, String>>)>>,
+    /// Ledger id -> our replica's tip and the height we first saw it there, while its quorum has
+    /// expired ([`crate::node::Node::replica_advancing`]).
+    pub lapse_tips: Mutex<HashMap<String, (u64, u32)>>,
     /// Per ledger: the challenges published before this time are read; and those (txid, anchor).
     #[allow(clippy::type_complexity)]
     pub challenges_read: Mutex<HashMap<String, (u64, Vec<(Vec<u8>, Vec<u8>)>)>>,
@@ -587,6 +600,32 @@ thread_local! {
     static TEST_RETAIN: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
+/// Of `ours`, one key's updates of one ledger, those it signed as the ledger's operator: not what it
+/// signed on a dispute fork of its own (from a `DisputeEnter` up to its `DisputeAcquire`), where a
+/// second entry off the same base is lawful, and a losing or replaced fork stays on the relays for
+/// good (review 2026-12-24: a custodian that had replaced its expiry dispute by a punitive one read
+/// that entry back as another update of its own and signed nothing more). As cl-deposits'
+/// `signed-as-operator`.
+pub(crate) fn as_operator(mut ours: Vec<&SignedLedgerUpdate>) -> Vec<&SignedLedgerUpdate> {
+    use deposits_core::messages::LedgerOperation as Op;
+    use deposits_core::TlvDecode;
+    ours.sort_by_key(|u| u.sequence_number);
+    let mut aside: std::collections::HashSet<[u8; 32]> = Default::default();
+    ours.retain(|u| {
+        let on_fork = match Op::tlv_decode(&u.message) {
+            Ok(Op::DisputeAcquire { .. }) => false,
+            // (by type too: the fork's entry may lie below what was read)
+            Ok(Op::DisputeEnter { .. } | Op::DisputeArmed { .. } | Op::DisputeYield { .. }) => true,
+            _ => aside.contains(&u.previous_hash),
+        };
+        if on_fork {
+            aside.insert(u.chain_hash());
+        }
+        !on_fork
+    });
+    ours
+}
+
 impl DepositsHandler {
 
     /// DEP-06 §Spend challenge: the answers published to challenges of `ledger_id`'s spends.
@@ -626,6 +665,19 @@ impl DepositsHandler {
         // RAM cap (below) so the daemon comes back up in the same steady state
         // it maintains after a compaction: full chain on disk, capped in RAM.
         let ledgers = Self::load_ledgers_from_disk(&data_dir);
+        // What the disk holds of a ledger of ours may be older than what we signed (a restored
+        // backup, a lost write): nothing is signed on it until the relays have been read.
+        let own_unread: HashMap<String, String> = ledgers
+            .iter()
+            .filter(|(id, l)| {
+                id.len() == 64
+                    && deposits_core::acceptance::same_party(
+                        &l.read().unwrap().operator_key(),
+                        &our_node_id,
+                    )
+            })
+            .map(|(id, _)| (id.clone(), OWN_NOT_READ_YET.to_string()))
+            .collect();
 
         // Populate event store from the FULL loaded history (before capping RAM)
         // so the resync/heal live cache holds every event up to the store's own
@@ -706,6 +758,8 @@ impl DepositsHandler {
             pending_migration_manifests: Mutex::new(HashMap::new()),
             pending_rotation_cutoffs: Mutex::new(HashMap::new()),
             requested_splices: Mutex::new(HashMap::new()),
+            own_unread: Mutex::new(own_unread),
+            opened_here: Mutex::new(std::collections::HashSet::new()),
             pending_rotation_splices: Mutex::new(HashMap::new()),
             inflight_rotations: Mutex::new(HashMap::new()),
             pending_rotation_plans: Mutex::new(HashMap::new()),
@@ -722,6 +776,7 @@ impl DepositsHandler {
             challenge_answer_pass: Mutex::new(None),
             challenges_read: Mutex::new(HashMap::new()),
             lapse_reads: Mutex::new(HashMap::new()),
+            lapse_tips: Mutex::new(HashMap::new()),
             rotation_lookups: Mutex::new(std::collections::HashSet::new()),
             scanned_non_conforming: Mutex::new(HashMap::new()),
             last_file_modtimes: Mutex::new(HashMap::new()),
@@ -792,9 +847,40 @@ impl DepositsHandler {
         f()
     }
 
+    /// Whether `k` is this node's key, in either form (DEP-02 "Keys are compared by x").
+    pub fn is_me(&self, k: &PublicKey) -> bool {
+        deposits_core::acceptance::same_party(k, &self.our_node_id)
+    }
+
+    /// This node's key in the form the ledger `ledger_id` (a fork's key: its base ledger) names
+    /// for it; its own key where we hold no such ledger or it does not name us
+    /// (`node::self_key::key_form_on`).
+    pub fn key_on(&self, ledger_id: &str) -> PublicKey {
+        let base = crate::node::self_key::base_id(ledger_id);
+        let arc = self.ledgers.lock().unwrap().get(base).cloned();
+        match arc {
+            Some(a) => crate::node::self_key::key_form_in(&self.our_node_id, &a.read().unwrap()),
+            None => self.our_node_id,
+        }
+    }
+
+    /// The tracking key of our fork of `ledger_id` at `fork_seq`: the one we hold, under either
+    /// form of our key (a fork written before a node wrote the ledger's form is under its own);
+    /// else the key a new one takes, under the form the ledger names for us ([`Self::key_on`]).
+    pub fn our_fork_key(&self, ledger_id: &str, fork_seq: u64) -> String {
+        let named = self.key_on(ledger_id);
+        let (x, parity) = named.x_only_public_key();
+        let other = PublicKey::from_x_only_public_key(x, parity ^ bitcoin::secp256k1::Parity::Odd);
+        let ledgers = self.ledgers.lock().unwrap();
+        [named, other]
+            .iter()
+            .map(|k| Self::fork_tracking_key(ledger_id, fork_seq, k))
+            .find(|k| ledgers.contains_key(k))
+            .unwrap_or_else(|| Self::fork_tracking_key(ledger_id, fork_seq, &named))
+    }
+
     pub fn find_our_fork(&self, ledger_id: &str) -> Option<String> {
         use deposits_core::types::DisputeState;
-        let ours = &hex::encode(self.our_node_id.serialize())[..16];
         let ledgers = self.ledgers.lock().unwrap();
         // A fork of a dispute the ledger has left behind never hides the one in the current dispute.
         let start = custody_start(&ledgers, ledger_id);
@@ -812,7 +898,7 @@ impl DepositsHandler {
                 };
                 let over = crate::node::dispute_era::left_behind(k, start)
                     || crate::node::dispute_era::superseded(&ledgers, k, &self.our_node_id);
-                ((!k.ends_with(ours), over, rank, k.clone()), k)
+                ((!crate::node::self_key::fork_key_is_of(k, &self.our_node_id), over, rank, k.clone()), k)
             })
             .min_by(|a, b| a.0.cmp(&b.0))
             .map(|(_, k)| k.clone())
@@ -852,7 +938,7 @@ impl DepositsHandler {
                         .get(*k)
                         .map(|arc| {
                             let l = arc.read().unwrap();
-                            l.state.operator_key == our_id
+                            deposits_core::acceptance::same_party(&l.state.operator_key, &our_id)
                                 && l.state.dispute_state
                                     == deposits_core::types::DisputeState::Normal
                                 && l.role == deposits_core::ledger::LedgerRole::Operator
@@ -899,7 +985,7 @@ impl DepositsHandler {
                     {
                         let b = base_arc.read().unwrap();
                         if b.role == deposits_core::ledger::LedgerRole::Operator
-                            && b.state.operator_key == our_id
+                            && deposits_core::acceptance::same_party(&b.state.operator_key, &our_id)
                             // The promoted base grows past the fork it came from (its
                             // QuorumAddMembers, its QuorumBegin): never put the fork back.
                             && b.next_sequence() >= resolved.next_sequence()
@@ -2097,6 +2183,21 @@ impl DepositsHandler {
         split_msats: Option<(u64, u64)>,
         outpoint: Option<String>,
     ) -> Arc<RwLock<Ledger>> {
+        self.try_get_or_create_ledger_with_outpoint(operator, reserves_address, split_msats, outpoint)
+            .expect("the LedgerOpen of a new ledger of ours is signed")
+    }
+
+    /// [`Self::get_or_create_ledger_with_outpoint`], for a caller that can be refused: the signer
+    /// may refuse the LedgerOpen of a ledger of ours (a signed mark of this very ledger, whose
+    /// data dir is gone: its sequence 0 is used). The ledger is then not held, and the refusal
+    /// is the error.
+    pub fn try_get_or_create_ledger_with_outpoint(
+        &self,
+        operator: PublicKey,
+        reserves_address: String,
+        split_msats: Option<(u64, u64)>,
+        outpoint: Option<String>,
+    ) -> Result<Arc<RwLock<Ledger>>, String> {
         use deposits_core::types::LedgerState;
 
         // Get current block height for genesis_block
@@ -2120,7 +2221,7 @@ impl DepositsHandler {
         let ledger = ledgers
             .entry(ledger_id.clone())
             .or_insert_with(|| {
-                let role = if operator == self.our_node_id {
+                let role = if self.is_me(&operator) {
                     deposits_core::LedgerRole::Operator
                 } else {
                     deposits_core::LedgerRole::Partner
@@ -2136,7 +2237,7 @@ impl DepositsHandler {
             .clone();
 
         // If we created a new ledger for ourselves, add initial operations
-        if is_new && operator == self.our_node_id {
+        if is_new && self.is_me(&operator) {
             // Resolve the LedgerOpen split. Caller-provided value
             // takes precedence; otherwise this is genesis mode with
             // zero on-chain commitment yet (the first QuorumBegin will
@@ -2161,8 +2262,13 @@ impl DepositsHandler {
                     ledger_guard.append_operation_with_block(operation, genesis_block, genesis_hash)
                 {
                     tracing::error!("Failed to append LedgerOpen: {:?}", e);
-                } else {
-                    self.sign_ledger_update(&mut ledger_guard);
+                } else if let Err(e) = self.sign_ledger_update(&mut ledger_guard) {
+                    drop(ledger_guard);
+                    ledgers.remove(&ledger_id);
+                    return Err(format!(
+                        "ledger {} is not opened: its LedgerOpen was not signed: {e}",
+                        &ledger_id[..16.min(ledger_id.len())]
+                    ));
                 }
             }
 
@@ -2179,7 +2285,7 @@ impl DepositsHandler {
             }
         }
 
-        ledger
+        Ok(ledger)
     }
 
     /// Read the chain tip (last sequence_number and content_hash) from the JSONL file on disk.
@@ -2331,7 +2437,7 @@ impl DepositsHandler {
         };
         // A custodian that has seated no quorum yet is not among them: it wrote what is in memory.
         let tip = all.last().map(|u| u.operator_id);
-        let unseated = tip.filter(|by| *by != custody.operator());
+        let unseated = tip.filter(|by| !deposits_core::acceptance::same_party(by, &custody.operator()));
         let mut at = 0;
         all.retain(|u| {
             at += 1;
@@ -2970,8 +3076,34 @@ impl DepositsHandler {
     /// judging it never depends on the history or on a relay, and nothing that rewrites the log, nor
     /// relays that no longer give the update, can take the evidence away. Only our own copy failing
     /// to prove a fault drops the note.
+    /// `update` with each header key in the form our replica of its ledger and that ledger's
+    /// dispute forks seat that party in (`acceptance::restored_update`); as it came when we hold
+    /// no record of the ledger. `ledger_id` may be a fork's key: the forms are the ledger's.
+    /// `Node::restored_at_the_door` is this. It locks the ledgers and reads each: never to be called
+    /// with one locked (a whole-lib run hung in thirteen tests when `note_fault_kept` did).
+    pub(crate) fn restored(&self, ledger_id: &str, update: SignedLedgerUpdate) -> SignedLedgerUpdate {
+        let base = ledger_id.split('_').next().unwrap_or(ledger_id);
+        let known: Vec<_> = {
+            let ledgers = self.ledgers.lock().unwrap();
+            // the base first: a party keeps the form its ledger gives it
+            let mut keys: Vec<_> = ledgers.keys().filter(|k| k.starts_with(base)).cloned().collect();
+            keys.sort();
+            keys.iter()
+                .flat_map(|k| deposits_core::acceptance::seated_keys(&ledgers[k].read().unwrap().state))
+                .collect()
+        };
+        if known.is_empty() {
+            return update;
+        }
+        let forms = deposits_core::acceptance::key_forms_from(&[], &known);
+        // one update is a part of its ledger: a key our seats do not name stays as written
+        deposits_core::acceptance::restored_update(update, &forms, false)
+    }
+
     pub(crate) fn note_fault_kept(&self, ledger_id: &str, update: &SignedLedgerUpdate) {
         use deposits_core::TlvEncode;
+        // (called with the ledger locked: no restore here. A parity copy has the update's hash, so
+        // its file: whichever was kept, `Node::judge_fault` judges the update it copies.)
         let path = self.kept_fault_path(ledger_id, update.sequence_number, &update.content_hash);
         let written = path
             .parent()
@@ -3164,6 +3296,8 @@ impl DepositsHandler {
             for (seq, hash) in notes {
                 // our own copy first: it needs neither the history nor a relay
                 if let Some(kept) = self.kept_fault(&id, seq, hash) {
+                    // what was kept may be a parity copy of the update (no lock is held here)
+                    let kept = self.restored(&id, kept);
                     let before: Vec<_> = {
                         let history = if held.first().is_some_and(|u| u.sequence_number < seq) {
                             &held
@@ -4024,15 +4158,13 @@ impl DepositsHandler {
     /// operator_digest` for the layout and the rationale
     /// (closes the `message ↔ cosignatures` boundary ambiguity and
     /// adds domain separation against cross-protocol sig replay).
-    fn sign_ledger_update(&self, ledger: &mut Ledger) {
+    fn sign_ledger_update(&self, ledger: &mut Ledger) -> Result<(), deposits_signer_api::SignerError> {
         let ledger_id = ledger.ledger_id();
         if let Some(update) = ledger.history.last_mut() {
             let digest = update.operator_digest();
             let ctx = SignContext::operator_update(ledger_id, update.sequence_number);
-            let sig = self
-                .signer
-                .bip340_sign(&ctx, &digest)
-                .expect("LocalSigner cannot fail; RemoteSigner errors propagate when wired");
+            // a signer refuses: its policy (a sequence at or below its mark), or it is gone
+            let sig = self.signer.bip340_sign(&ctx, &digest)?;
 
             update.operator_signature = sig;
             tracing::debug!("Signed update seq={}", update.sequence_number);
@@ -4041,6 +4173,7 @@ impl DepositsHandler {
         // Finalize state.hash = chain_hash = SHA256(content_hash || operator_signature)
         // so the next append_operation uses chain_hash as prev_hash (per protocol spec).
         ledger.finalize_chain_hash();
+        Ok(())
     }
 
     /// Import a ledger from an export file (JSON or binary)
@@ -4057,7 +4190,7 @@ impl DepositsHandler {
         export: LedgerExport,
     ) -> Result<(ValidationReport, Arc<RwLock<Ledger>>), String> {
         // Check if this is our own ledger (not allowed to import our own)
-        if export.operator_id == self.our_node_id {
+        if self.is_me(&export.operator_id) {
             return Err("Cannot import your own ledger. Use 'ledger open' instead.".to_string());
         }
 
@@ -4438,6 +4571,219 @@ impl DepositsHandler {
         Ok(true)
     }
 
+    /// Why we sign nothing on our own ledger `ledger_id` for now, in words a client can show; `None`
+    /// once it has been read back from the relays in this process and followed. A disk that is
+    /// behind what we signed (an older backup, a lost write) would otherwise have us sign a
+    /// sequence a second time: an Equivocation (DEP-06 proof 3). As cl-deposits'
+    /// read-own-ledger-back.
+    /// A ledger of ours opened in this process is read back like any other before its next
+    /// signature: from an empty data dir, at the block it was first opened at, it is the same
+    /// ledger again, and the relays hold what the key signed on it.
+    pub fn own_ledger_opened(&self, ledger_id: &str) {
+        self.opened_here.lock().unwrap().insert(ledger_id.to_string());
+        self.own_unread
+            .lock()
+            .unwrap()
+            .insert(ledger_id.to_string(), OWN_NOT_READ_YET.to_string());
+    }
+
+    pub fn own_ledger_refusal(&self, ledger_id: &str) -> Option<String> {
+        self.own_unread.lock().unwrap().get(ledger_id).map(|why| {
+            format!(
+                "not signing on our ledger {} yet: {why}",
+                &ledger_id[..16.min(ledger_id.len())]
+            )
+        })
+    }
+
+    /// The read of our own ledger `ledger_id` failed: it stays unsigned-on, and says why.
+    pub fn own_ledger_unreadable(&self, ledger_id: &str, why: String) {
+        if let Some(w) = self.own_unread.lock().unwrap().get_mut(ledger_id) {
+            *w = why;
+        }
+    }
+
+    /// A read of our own ledger `ledger_id` from the relays has ended (`fetched`, what they gave of
+    /// it) and what we could follow of it has been adopted. We sign on it again unless:
+    /// - the signer's mark (the highest sequence it signed as this ledger's operator, kept where
+    ///   the data dir is not, [`Signer::operator_mark`]) is beyond our tip, whatever the relays
+    ///   gave: a read cut short looks like a whole one;
+    /// - the relays gave nothing of it, and no mark equal to our tip says the data dir is whole
+    ///   (with one, we sign, and `true` is returned: the ledger is to be sent to the relays again);
+    /// - they hold an update of ours beyond our tip, or another update of ours than the one we
+    ///   hold at a sequence (same parent, other content).
+    /// Our ledger `ledger_id` is exactly one update behind the signer's mark, and the mark keeps
+    /// the digest signed there: we asked for that signature and died before the update was kept
+    /// (or this data dir is a copy one short of it). The draft as it was signed is in the data
+    /// dir (`write_ahead::write_draft`, fsynced before the signer was asked): the signer signs
+    /// that digest again and no other, and the very update is applied and kept. `Ok(Some)`: it
+    /// is to be published. `Err`: the draft is not here, or is not what the mark names; nothing
+    /// may be signed at that sequence, and the words say what to restore.
+    pub fn complete_signed_draft(&self, ledger_id: &str) -> Result<Option<SignedLedgerUpdate>, String> {
+        // only before this process signs on the ledger: later, one behind the mark is a commit
+        // of our own between its signature and its keeping
+        if !self.own_unread.lock().unwrap().contains_key(ledger_id) {
+            return Ok(None);
+        }
+        let (lid, tip, tail) = {
+            let ledgers = self.ledgers.lock().unwrap();
+            let Some(l) = ledgers.get(ledger_id) else { return Ok(None) };
+            let l = l.read().unwrap();
+            (l.ledger_id(), l.state.sequence, l.tail_hash())
+        };
+        let (Ok(Some(n)), Ok(Some(marked))) =
+            (self.signer.operator_mark(&lid), self.signer.operator_mark_digest(&lid))
+        else {
+            return Ok(None);
+        };
+        if tip + 1 != n {
+            return Ok(None);
+        }
+        let at = crate::node::write_ahead::draft_path(&self.data_dir, ledger_id);
+        let draft = crate::node::write_ahead::read_draft(&self.data_dir, ledger_id);
+        let fits = |u: &SignedLedgerUpdate| {
+            u.sequence_number == n && u.operator_digest() == marked && u.previous_hash == tail
+        };
+        let Some(mut update) = draft.clone().filter(fits) else {
+            return Err(format!(
+                "this data dir (seq {tip}) is one behind its signed mark (seq {n}), and the update signed there is {} ({}): nothing else may be signed at seq {n}; restore the data dir that holds seq {n}, or that draft as it was when the update was signed, or relays that hold the update",
+                if draft.is_some() { "another than the draft kept here" } else { "not kept here" },
+                at.display()
+            ));
+        };
+        let ctx = SignContext::operator_update(lid, n);
+        update.operator_signature = self.signer.bip340_sign(&ctx, &marked).map_err(|e| {
+            format!("this data dir (seq {tip}) is one behind its signed mark (seq {n}) and the signer did not sign the update kept for it again: {e}")
+        })?;
+        if self.adopt_owned_updates(ledger_id, vec![update.clone()]) != 1 {
+            return Err(format!(
+                "this data dir (seq {tip}) is one behind its signed mark (seq {n}) and the update kept for it ({}) does not apply here: restore the data dir that holds seq {n}",
+                at.display()
+            ));
+        }
+        tracing::warn!(
+            "our ledger {}: seq {n} was signed and never kept (a crash before the write); completed from {}, the very update",
+            &ledger_id[..16.min(ledger_id.len())],
+            at.display()
+        );
+        Ok(Some(update))
+    }
+
+    pub fn own_ledger_read(&self, ledger_id: &str, fetched: &[SignedLedgerUpdate]) -> bool {
+        if !self.own_unread.lock().unwrap().contains_key(ledger_id) {
+            return false;
+        }
+        let mut resend = false;
+        let verdict = (|| {
+            let ledgers = self.ledgers.lock().unwrap();
+            let l = ledgers.get(ledger_id)?.read().unwrap();
+            let tip = l.state.sequence;
+            let mark = self.signer.operator_mark(&l.ledger_id());
+            if let Err(deposits_signer_api::SignerError::Unsupported(why)) = &mark {
+                // no floor from the signer's record: say so once per read
+                tracing::warn!(
+                    "our ledger {}: no signed mark to hold this data dir to: {why}",
+                    &ledger_id[..16.min(ledger_id.len())]
+                );
+            }
+            // what was signed at the mark, where the record keeps it
+            let marked = self.signer.operator_mark_digest(&l.ledger_id()).ok().flatten();
+            if let Ok(Some(n)) = mark {
+                // (One behind a mark that keeps its digest, with the draft signed there in the
+                // data dir, was completed before this: `complete_signed_draft`.)
+                if tip < n {
+                    return Some(format!(
+                        "this data dir (seq {tip}) is behind its signed mark (seq {n}): not signing"
+                    ));
+                }
+            }
+            if fetched.is_empty() && tip == 0 && self.opened_here.lock().unwrap().contains(ledger_id) {
+                // opened in this process and nothing of it anywhere: a new ledger
+                return None;
+            }
+            if fetched.is_empty() {
+                return match mark {
+                    Ok(Some(n))
+                        if n == tip
+                            && marked.is_some_and(|d| {
+                                l.history.last().is_some_and(|u| u.operator_digest() != d)
+                            }) =>
+                    {
+                        Some(format!(
+                            "its relays gave nothing of it (unreachable, or they do not hold it), and its signed mark (seq {n}) is of another update than this data dir's tip: not signing"
+                        ))
+                    }
+                    Ok(Some(n)) if n == tip => {
+                        tracing::warn!(
+                            "the relays hold nothing of our ledger {}; the signed mark is our tip (seq {n}): signing, and sending the ledger to the relays again",
+                            &ledger_id[..16.min(ledger_id.len())]
+                        );
+                        resend = true;
+                        None
+                    }
+                    Ok(Some(n)) => Some(format!(
+                        "its relays gave nothing of it (unreachable, or they do not hold it), and its signed mark (seq {n}) is not this data dir's tip (seq {tip}): nothing says this data dir is whole, not signing"
+                    )),
+                    Err(deposits_signer_api::SignerError::Unsupported(why)) => Some(format!(
+                        "its relays gave nothing of it (unreachable, or they do not hold it), and no signed mark says this data dir is whole: {why}"
+                    )),
+                    Ok(None) => Some(
+                        "its relays gave nothing of it (unreachable, or they do not hold it), and there is no signed mark for it: nothing says this data dir is whole, not signing"
+                            .to_string(),
+                    ),
+                    Err(e) => Some(format!(
+                        "its relays gave nothing of it (unreachable, or they do not hold it), and the signer could not be asked for its mark ({e}): not signing"
+                    )),
+                };
+            }
+            let signed_as_operator = as_operator(
+                fetched
+                    .iter()
+                    .filter(|u| {
+                        deposits_core::acceptance::same_party(&u.operator_id, &self.our_node_id)
+                            && u.verify_authentic().is_ok()
+                    })
+                    .collect(),
+            );
+            let ours = || signed_as_operator.iter().copied();
+            if let Some(u) = ours().filter(|u| u.sequence_number > tip).max_by_key(|u| u.sequence_number) {
+                return Some(format!(
+                    "its relays hold our update {} and we could follow them only to {tip}",
+                    u.sequence_number
+                ));
+            }
+            for held in &l.history {
+                if let Some(u) = ours().find(|u| {
+                    u.sequence_number == held.sequence_number
+                        && u.previous_hash == held.previous_hash
+                        && u.content_hash != held.content_hash
+                }) {
+                    return Some(format!(
+                        "its relays hold another update of ours at sequence {} ({}) than the one we hold ({})",
+                        held.sequence_number,
+                        &hex::encode(u.content_hash)[..8],
+                        &hex::encode(held.content_hash)[..8]
+                    ));
+                }
+            }
+            None
+        })();
+        let mut unread = self.own_unread.lock().unwrap();
+        match verdict {
+            Some(why) => {
+                tracing::error!(
+                    "our ledger {}: read back from the relays, not signing on it: {why}",
+                    &ledger_id[..16.min(ledger_id.len())]
+                );
+                unread.insert(ledger_id.to_string(), why);
+            }
+            None => {
+                unread.remove(ledger_id);
+            }
+        }
+        resend
+    }
+
     /// Adopt the relay's newer cosigned updates for a ledger we operate, IN
     /// PLACE on the shared `Arc<RwLock<Ledger>>` (the same one the ledger's
     /// actor holds — so this advances the operator's writer view, never a second
@@ -4599,6 +4945,10 @@ impl HandlerContext for DepositsHandler {
 /// Whether the latest `DisputeEnter` in a fork's history is an expiry dispute
 /// by its own label (an anchor, or the `quorum_expired` reason). Used only to
 /// rank forks; the stand-down judges by `dispute_is_expiry` against the base.
+/// Why an own ledger loaded from disk is not signed on before its first read from the relays.
+pub const OWN_NOT_READ_YET: &str =
+    "this node has not read it back from its relays since it started; ask again shortly";
+
 pub(crate) fn fork_enters_on_expiry(history: &[SignedLedgerUpdate]) -> bool {
     use deposits_core::messages::LedgerOperation;
     use deposits_core::TlvDecode;
@@ -6619,7 +6969,7 @@ mod tests {
             };
             let r = h[from..].iter().any(|u| {
                 u.message_type == 55 && matches!(LedgerOperation::tlv_decode(&u.message),
-                    Ok(LedgerOperation::DisputeAcquire { new_custodian, .. }) if new_custodian == us)
+                    Ok(LedgerOperation::DisputeAcquire { new_custodian, .. }) if deposits_core::acceptance::same_party(&new_custodian, &us))
             });
             *c = Some((r, h.len()));
             r
@@ -6846,7 +7196,10 @@ impl Fault {
             ledger_id: ledger_id.to_string(),
             update: update.clone(),
             governing_qb: deposits_core::fraud::governing_quorum_begin_seq(before, update),
-            cosigned: !update.cosignatures.is_empty() && update.operator_id == operator,
+            // by x: a parity copy of the operator's update is the operator's (by 33 bytes a copy
+            // kept in the update's place read as not cosigned, and was never disputed)
+            cosigned: !update.cosignatures.is_empty()
+                && deposits_core::acceptance::same_party(&update.operator_id, &operator),
             note,
         }
     }

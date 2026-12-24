@@ -104,6 +104,8 @@ tikv-jemallocator = "0.6"
 
 [features]
 default = []
+# Tests only: every verifier call again with parity copies (deposits-protocol src/twins.rs).
+twins = ["deposits-core/twins"]
 # WARNING: This feature enables commands that can create invalid/malicious ledger updates.
 # Only use for testing recovery mechanisms. Never enable in production builds.
 dangerous-testing = []
@@ -112,6 +114,8 @@ dangerous-testing = []
 workspace = true
 
 [dev-dependencies]
+# the unit tests' fixtures (custody::SYNTHETIC_ORIGIN): never in a build without tests
+deposits-core = { path = "../deposits-core", features = ["synthetic-origin"] }
 tokio-test = "0.4"
 # The in-process relay of src/node/test_net.rs (both already in the lock file, via nostr-sdk).
 tokio-tungstenite = { version = "0.24", default-features = false, features = ["handshake"] }

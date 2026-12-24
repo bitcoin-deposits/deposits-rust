@@ -59,6 +59,8 @@ pub(crate) const PARK_VARIANTS: usize = 4;
 /// can make a copy that is refused and has the hash of one that waits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ProofId {
+    /// The fault it proves (`same_fault`, DEP-06): the proof under the other form of its accused's
+    /// key, or carrying a parity copy of an update, waits in the same place.
     pub hash: [u8; 32],
     whole: [u8; 32],
 }
@@ -68,7 +70,7 @@ impl ProofId {
         use bitcoin::hashes::{sha256, Hash};
         let json = serde_json::to_vec(b).expect("a broadcast has a JSON form");
         Self {
-            hash: b.proof.proof_hash(),
+            hash: b.proof.same_fault(),
             whole: sha256::Hash::hash(&json).to_byte_array(),
         }
     }

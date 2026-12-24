@@ -1643,3 +1643,33 @@ mod tests {
         }
     }
 }
+
+/// DEP-10 §Offers: why a `make_offer`'s terms are refused, or `None`. `max_sats`, `min_sats` and
+/// `blocks_valid` are JSON integers with 1 <= min_sats < max_sats <= floor((2^64 - 1) / 1000) and
+/// 1 <= blocks_valid <= 2^32 - 1; one missing or out of range is refused, never cut or defaulted
+/// (the lifetime's own bound, 1008 blocks, is the operator's policy, judged after). Pinned by the
+/// shared vector `offer_terms.json` (cl-deposits `cf:offer-terms-refusal`).
+pub fn offer_terms_refusal(params: &serde_json::Value) -> Option<String> {
+    let int = |name: &str, lo: u64, hi: u64| -> Result<u64, String> {
+        match params.get(name) {
+            None | Some(serde_json::Value::Null) => Err(format!("Missing {name} parameter")),
+            Some(v) => v
+                .as_u64()
+                .filter(|n| (lo..=hi).contains(n))
+                .ok_or_else(|| format!("{name} must be an integer from {lo} to {hi}")),
+        }
+    };
+    let most = u64::MAX / 1000;
+    let max_sats = match int("max_sats", 2, most) {
+        Ok(n) => n,
+        Err(e) => return Some(e),
+    };
+    let min_sats = match int("min_sats", 1, most) {
+        Ok(n) => n,
+        Err(e) => return Some(e),
+    };
+    if let Err(e) = int("blocks_valid", 1, u64::from(u32::MAX)) {
+        return Some(e);
+    }
+    (min_sats >= max_sats).then(|| "min_sats must be less than max_sats".to_string())
+}

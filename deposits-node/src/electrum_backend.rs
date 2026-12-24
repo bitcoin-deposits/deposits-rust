@@ -48,7 +48,7 @@ pub struct ElectrumBackend {
     /// connections and we save the connect cost per call. Mutex serializes
     /// concurrent calls (electrum is request/response; out-of-order replies
     /// would need a correlation table we don't have).
-    conn: Mutex<Option<TcpStream>>,
+    conn: Mutex<Option<(TcpStream, BufReader<TcpStream>)>>,
 }
 
 impl ElectrumBackend {
@@ -73,6 +73,25 @@ impl ElectrumBackend {
         Ok(Self::new(host, port))
     }
 
+    fn connect(&self) -> Result<(TcpStream, BufReader<TcpStream>), Error> {
+        let stream = TcpStream::connect(&self.addr)
+            .map_err(|e| Error::Wallet(format!("electrum connect {}: {}", self.addr, e)))?;
+        stream
+            .set_read_timeout(Some(self.timeout))
+            .and_then(|_| stream.set_write_timeout(Some(self.timeout)))
+            .map_err(|e| Error::Wallet(format!("electrum socket timeout: {}", e)))?;
+        let reader = BufReader::new(
+            stream
+                .try_clone()
+                .map_err(|e| Error::Wallet(format!("electrum stream clone: {}", e)))?,
+        );
+        Ok((stream, reader))
+    }
+
+    /// One request and its answer: the line that carries its id. A server pushes notifications
+    /// for what we subscribed to (`blockchain.headers.subscribe` for the tip) on the same
+    /// connection, at any time; those are no answer, and are skipped. The reader lives with the
+    /// connection, so what it read ahead of one answer is there for the next.
     fn call<P: serde::Serialize, R: for<'de> serde::Deserialize<'de>>(
         &self,
         method: &str,
@@ -82,17 +101,6 @@ impl ElectrumBackend {
             .conn
             .lock()
             .map_err(|_| Error::Wallet("electrum conn mutex poisoned".to_string()))?;
-        // Connect lazily; reconnect on EOF (server dropped us, common on idle).
-        if guard.is_none() {
-            let stream = TcpStream::connect(&self.addr)
-                .map_err(|e| Error::Wallet(format!("electrum connect {}: {}", self.addr, e)))?;
-            stream
-                .set_read_timeout(Some(self.timeout))
-                .and_then(|_| stream.set_write_timeout(Some(self.timeout)))
-                .map_err(|e| Error::Wallet(format!("electrum socket timeout: {}", e)))?;
-            *guard = Some(stream);
-        }
-
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let req = serde_json::json!({
             "jsonrpc": "2.0",
@@ -103,71 +111,44 @@ impl ElectrumBackend {
         let mut req_bytes = serde_json::to_vec(&req)
             .map_err(|e| Error::Wallet(format!("electrum serialize {}: {}", method, e)))?;
         req_bytes.push(b'\n');
-
-        let stream = guard.as_mut().expect("just connected above");
-        let mut try_call = || -> Result<String, Error> {
-            stream
+        let exchange = |conn: &mut (TcpStream, BufReader<TcpStream>)| -> Result<serde_json::Value, Error> {
+            conn.0
                 .write_all(&req_bytes)
+                .and_then(|_| conn.0.flush())
                 .map_err(|e| Error::Wallet(format!("electrum write {}: {}", method, e)))?;
-            stream
-                .flush()
-                .map_err(|e| Error::Wallet(format!("electrum flush {}: {}", method, e)))?;
-            let mut reader = BufReader::new(
-                stream
-                    .try_clone()
-                    .map_err(|e| Error::Wallet(format!("electrum stream clone: {}", e)))?,
-            );
-            let mut line = String::new();
-            reader
-                .read_line(&mut line)
-                .map_err(|e| Error::Wallet(format!("electrum read {}: {}", method, e)))?;
-            if line.is_empty() {
-                return Err(Error::Wallet(format!(
-                    "electrum {}: empty response (socket closed?)",
-                    method
-                )));
-            }
-            Ok(line)
-        };
-
-        // One retry on connection-level error — common after idle.
-        let line = match try_call() {
-            Ok(l) => l,
-            Err(_first_err) => {
-                // Drop the connection, reconnect once.
-                *guard = None;
-                let stream = TcpStream::connect(&self.addr)
-                    .map_err(|e| Error::Wallet(format!("electrum reconnect: {}", e)))?;
-                stream
-                    .set_read_timeout(Some(self.timeout))
-                    .and_then(|_| stream.set_write_timeout(Some(self.timeout)))
-                    .map_err(|e| Error::Wallet(format!("electrum socket timeout: {}", e)))?;
-                *guard = Some(stream);
-                let stream = guard.as_mut().expect("just reconnected");
-                stream
-                    .write_all(&req_bytes)
-                    .map_err(|e| Error::Wallet(format!("electrum write {}: {}", method, e)))?;
-                stream
-                    .flush()
-                    .map_err(|e| Error::Wallet(format!("electrum flush {}: {}", method, e)))?;
-                let mut reader = BufReader::new(stream.try_clone().map_err(|e| {
-                    Error::Wallet(format!("electrum stream clone after reconnect: {}", e))
-                })?);
+            loop {
                 let mut line = String::new();
-                reader
+                conn.1
                     .read_line(&mut line)
-                    .map_err(|e| Error::Wallet(format!("electrum read after reconnect: {}", e)))?;
-                line
+                    .map_err(|e| Error::Wallet(format!("electrum read {}: {}", method, e)))?;
+                if line.is_empty() {
+                    return Err(Error::Wallet(format!("electrum {}: empty response (socket closed?)", method)));
+                }
+                let v: serde_json::Value = serde_json::from_str(&line).map_err(|e| {
+                    Error::Wallet(format!("electrum parse {}: {} (raw: {})", method, e, line.trim()))
+                })?;
+                if v.get("id").and_then(|i| i.as_u64()) == Some(id) {
+                    return Ok(v);
+                }
+                // a notification, or the answer to a request we gave up on
             }
         };
-
-        let resp: ElectrumRpcResponse<R> = serde_json::from_str(&line).map_err(|e| {
-            Error::Wallet(format!(
-                "electrum parse {}: {} (raw: {})",
-                method,
-                e,
-                line.trim()
-            ))
+        // One retry on connection-level error: common after idle.
+        if guard.is_none() {
+            *guard = Some(self.connect()?);
+        }
+        let v = match exchange(guard.as_mut().expect("connected above")) {
+            Ok(v) => v,
+            Err(_) => {
+                *guard = None;
+                let mut conn = self.connect()?;
+                let v = exchange(&mut conn);
+                *guard = Some(conn);
+                v?
+            }
+        };
+        let resp: ElectrumRpcResponse<R> = serde_json::from_value(v.clone()).map_err(|e| {
+            Error::Wallet(format!("electrum parse {}: {} (raw: {})", method, e, v))
         })?;
         if let Some(err) = resp.error {
             return Err(Error::Wallet(format!("electrum {} error: {}", method, err)));
@@ -178,6 +159,28 @@ impl ElectrumBackend {
                 method
             ))
         })
+    }
+
+    /// The spender of `outpoint` asked by the outpoint (`blockchain.outpoint.subscribe`, protocol
+    /// 1.6, which Fulcrum serves), and the subscription dropped at once. `Ok(None)`: the server has
+    /// no such method; `Ok(Some(None))`: it says the output is unspent or unknown.
+    fn spender_by_outpoint(&self, outpoint: &bitcoin::OutPoint) -> Result<Option<Option<bitcoin::Txid>>, Error> {
+        let args = serde_json::json!([outpoint.txid.to_string(), outpoint.vout]);
+        let status: serde_json::Value = match self.call("blockchain.outpoint.subscribe", args.clone()) {
+            Ok(v) => v,
+            // the server's own answer, an error: it has no such method (electrs, ElectrumX)
+            Err(e) if e.to_string().contains("electrum blockchain.outpoint.subscribe error:") => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let _: Result<serde_json::Value, Error> = self.call("blockchain.outpoint.unsubscribe", args);
+        let spender = match status.get("spender_txhash").and_then(|t| t.as_str()) {
+            Some(t) => Some(
+                t.parse()
+                    .map_err(|e| Error::Wallet(format!("electrum spender_txhash parse: {}", e)))?,
+            ),
+            None => None,
+        };
+        Ok(Some(spender))
     }
 }
 
@@ -408,9 +411,23 @@ impl ChainBackend for ElectrumBackend {
         // outpoint necessarily appears in the script's history (it
         // touches the script by consuming the output), so walk the
         // history and find the tx whose inputs include the outpoint.
+        // Asked by the outpoint where the server can: an address's history is one call with no
+        // paging, servers cap it, and anyone can pay dust to a vault's address until it fails.
+        if let Some(spender) = self.spender_by_outpoint(outpoint)? {
+            let Some(txid) = spender else {
+                return Ok(None);
+            };
+            return self.get_tx(&txid);
+        }
         let sh = scripthash_hex(script);
-        let history: Vec<ScripthashHistoryItem> =
-            self.call("blockchain.scripthash.get_history", serde_json::json!([sh]))?;
+        let history: Vec<ScripthashHistoryItem> = self
+            .call("blockchain.scripthash.get_history", serde_json::json!([sh]))
+            .map_err(|e| {
+                Error::Wallet(format!(
+                    "the history of {outpoint}'s address cannot be read whole, and this server is not \
+                     asked by outpoint ({e}): its spender is unknown"
+                ))
+            })?;
         let funding_txid_hex = outpoint.txid.to_string();
         for item in history {
             // Skip the funding tx itself — it pays TO the script, it
@@ -536,5 +553,83 @@ mod tests {
         let r: ElectrumRpcResponse<u32> = serde_json::from_str(json).unwrap();
         assert!(r.result.is_none());
         assert!(r.error.is_some());
+    }
+
+    /// A server on loopback that answers each method as `answer` says (`Err`: a JSON-RPC error),
+    /// and pushes a header notification before every answer.
+    fn fake_server(
+        answer: impl Fn(&str, &serde_json::Value) -> Result<serde_json::Value, String> + Send + 'static,
+    ) -> (String, u16) {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for conn in l.incoming() {
+                let Ok(mut conn) = conn else { return };
+                let mut lines = BufReader::new(conn.try_clone().unwrap());
+                loop {
+                    let mut line = String::new();
+                    if lines.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+                    let note = serde_json::json!({"jsonrpc": "2.0", "method": "blockchain.headers.subscribe", "params": [{"height": 7}]});
+                    let body = match answer(req["method"].as_str().unwrap(), &req["params"]) {
+                        Ok(r) => serde_json::json!({"jsonrpc": "2.0", "id": req["id"], "result": r}),
+                        Err(m) => serde_json::json!({"jsonrpc": "2.0", "id": req["id"], "error": {"code": -32601, "message": m}}),
+                    };
+                    let out = format!("{note}\n{body}\n");
+                    if conn.write_all(out.as_bytes()).is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+        ("127.0.0.1".to_string(), port)
+    }
+
+    fn spends(o: bitcoin::OutPoint) -> bitcoin::Transaction {
+        bitcoin::Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: vec![bitcoin::TxIn { previous_output: o, ..Default::default() }],
+            output: vec![bitcoin::TxOut { value: bitcoin::Amount::from_sat(1), script_pubkey: bitcoin::ScriptBuf::new() }],
+        }
+    }
+
+    /// Review 2026-12-22: an address's history is one call with no paging, and servers cap it, so
+    /// anyone could pay dust to a vault's address until the call failed, and its theft was never
+    /// read. Asked by the outpoint where the server can; where it cannot, the failure is an error
+    /// (never "unspent"). Every answer comes after a notification, which is no answer.
+    #[test]
+    fn a_vault_s_spender_is_asked_by_outpoint_and_a_capped_history_is_no_answer() {
+        use bitcoin::hashes::Hash as _;
+        let vault = bitcoin::OutPoint::new(bitcoin::Txid::from_byte_array([7; 32]), 1);
+        let theft = spends(vault);
+        let (txid, raw) = (theft.compute_txid().to_string(), hex::encode(bitcoin::consensus::serialize(&theft)));
+        let get = move |m: &str, p: &serde_json::Value, by_outpoint: bool, history: bool| match m {
+            "blockchain.outpoint.subscribe" if by_outpoint => {
+                Ok(serde_json::json!({"height": 5, "spender_txhash": txid, "spender_height": 6}))
+            }
+            "blockchain.outpoint.unsubscribe" if by_outpoint => Ok(serde_json::json!(true)),
+            "blockchain.scripthash.get_history" if history => Ok(serde_json::json!([{"tx_hash": txid, "height": 6}])),
+            "blockchain.scripthash.get_history" => Err("history too large".to_string()),
+            "blockchain.transaction.get" if p[0] == serde_json::json!(txid) => Ok(serde_json::json!(raw)),
+            _ => Err(format!("unknown method {m}")),
+        };
+        let script = bitcoin::ScriptBuf::new();
+        // Fulcrum: by outpoint, whatever the history
+        let g = get.clone();
+        let (h, port) = fake_server(move |m, p| g(m, p, true, false));
+        let found = ElectrumBackend::new(h, port).find_spending_tx(&vault, &script, 0).unwrap();
+        assert_eq!(found.map(|t| t.compute_txid()), Some(theft.compute_txid()), "by outpoint");
+        // electrs: no such method, the history whole
+        let g = get.clone();
+        let (h, port) = fake_server(move |m, p| g(m, p, false, true));
+        let found = ElectrumBackend::new(h, port).find_spending_tx(&vault, &script, 0).unwrap();
+        assert_eq!(found.map(|t| t.compute_txid()), Some(theft.compute_txid()), "by history");
+        // and the history capped: no answer, said
+        let (h, port) = fake_server(move |m, p| get(m, p, false, false));
+        let e = ElectrumBackend::new(h, port).find_spending_tx(&vault, &script, 0).unwrap_err();
+        assert!(e.to_string().contains("cannot be read whole"), "{e}");
     }
 }

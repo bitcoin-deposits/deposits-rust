@@ -1,0 +1,20 @@
+{
+ "what": "DEP-06 Phase 3: a Kind 9106 CustodyLotteryReveal is authored by its member's operator key (the event's pubkey is the x-only of member_pubkey), and carries tags l (the ledger id) and member; its content signature is over reveal_message",
+ "member_secret": "7777777777777777777777777777777777777777777777777777777777777777",
+ "member_pubkey": "037962d45b38e8bcf82fa8efa8432a01f20c9a53e24c7d3f11df197cb8e70926da",
+ "author": "7962d45b38e8bcf82fa8efa8432a01f20c9a53e24c7d3f11df197cb8e70926da",
+ "ledger_id": "abababababababababababababababababababababababababababababababab",
+ "preimage": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
+ "reveal_message": "240319705c67f372a2a135c5c007d7c35958f113a8612a4c11d681eb83f44bab",
+ "kind": 9106,
+ "tags": [
+  [
+   "l",
+   "abababababababababababababababababababababababababababababababab"
+  ],
+  [
+   "member",
+   "037962d45b38e8bcf82fa8efa8432a01f20c9a53e24c7d3f11df197cb8e70926da"
+  ]
+ ]
+}

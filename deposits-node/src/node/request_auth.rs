@@ -246,7 +246,7 @@ impl Node {
         }
         ledgers.values().find_map(|arc| {
             let l = arc.read().unwrap();
-            if l.operator_key() != self.node_id {
+            if !self.is_me(&l.operator_key()) {
                 return None;
             }
             l.state

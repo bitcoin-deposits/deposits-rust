@@ -41,6 +41,10 @@ pub async fn run_node(args: &[String]) -> Result<(), Box<dyn std::error::Error>>
     }
 
     let config = parse_config(&filtered_args)?;
+    // One daemon per data dir, before anything there is read: a second would act on what this one
+    // writes (receive nonces, invoices, offers, ledgers) and write over it. Held for the process's
+    // life. (Other commands that open the data dir are short-lived and take no lock.)
+    let _data_dir_lock = crate::node::receive_nonces::lock_data_dir(&config.data_dir)?;
 
     // Snapshot the bits we need for the hub task before `config` moves
     // into `Node::new`. The hub thread runs alongside the daemon's
@@ -217,6 +221,9 @@ pub async fn run_node(args: &[String]) -> Result<(), Box<dyn std::error::Error>>
 
     // Refresh ledger advertisements so the chain tip and obligation counters
     // reflect reality after a restart (the original ad could be hours old).
+    if let Err(e) = node.load_retracted_adverts() {
+        tracing::warn!("adverts.json cannot be read ({e}): no advertisement is republished");
+    }
     let published = super::republish_ledger_advertisements(&node).await;
     if published > 0 {
         tracing::info!("Refreshed {} ledger advertisement(s)", published);

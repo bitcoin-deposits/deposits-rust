@@ -47,7 +47,7 @@ pub(crate) fn unrotated_acquire(
                 new_custodian,
                 ..
             }) => {
-                found = (new_custodian == *us).then_some((
+                found = (deposits_core::acceptance::same_party(&new_custodian, us)).then_some((
                     claim_txid,
                     u.block_height,
                     u.sequence_number,
@@ -80,7 +80,9 @@ pub(crate) fn candidates(
     let mut pick = |from: &[(PublicKey, String)]| -> Vec<(PublicKey, String)> {
         let mut out = Vec::new();
         for (pk, lid) in from {
-            if pk != us && !deposed.contains(pk) && lid.len() == 64 && !seen.contains(pk) {
+            // by x: nobody is seated twice, under the other form of a key that is ours, deposed or taken
+            let among = |ks: &[PublicKey]| ks.iter().any(|k| deposits_core::acceptance::same_party(k, pk));
+            if !deposits_core::acceptance::same_party(pk, us) && !among(deposed) && lid.len() == 64 && !among(&seen) {
                 seen.push(*pk);
                 out.push((*pk, lid.clone()));
             }
@@ -282,7 +284,7 @@ pub(crate) fn between_custodians_allows(
 /// Whether a `QuorumJoin` can go on a ledger of ours in this `state` at `height` (DEP-05
 /// §Consent): its quorum can still cosign one, or it has none (a ledger just opened or acquired).
 pub(crate) fn takes_join(state: &LedgerState, us: &PublicKey, height: u32) -> bool {
-    state.operator_key == *us
+    deposits_core::acceptance::same_party(&state.operator_key, us)
         && state.dispute_state == DisputeState::Normal
         && deposits_core::cosign_threshold::cosign_requirement(
             state,
@@ -383,7 +385,7 @@ impl Node {
                     id.len() == 64 && {
                         let l = arc.read().unwrap();
                         l.role == LedgerRole::Operator
-                            && l.state.operator_key == self.node_id
+                            && self.is_me(&l.state.operator_key)
                             && l.state.dispute_state == DisputeState::Normal
                             && ((!l.state.vault_current
                                 && (l.state.custody_fork_sequence.is_some()
@@ -471,14 +473,14 @@ impl Node {
                         .collect()
                 }
                 Ok(LedgerOperation::DisputeAcquire { new_custodian, .. })
-                    if new_custodian != self.node_id =>
+                    if !self.is_me(&new_custodian) =>
                 {
                     deposed.push(new_custodian)
                 }
                 _ => {}
             }
         }
-        deposed.retain(|p| *p != self.node_id);
+        deposed.retain(|p| !self.is_me(p));
         let due = rotation_due(&history, acquired_at, acquired_seq);
         if height > due {
             tracing::warn!(
@@ -1587,7 +1589,7 @@ impl Node {
             .commit_taproot_reserves(crate::wallet::TaprootReservesInfo {
                 outpoint: OutPoint::new(txid, 0),
                 amount: sats,
-                operator: self.node_id,
+                operator: self.key_on(ledger_id),
                 // The same script, its keys sorted, with the members in the order they are staged.
                 quorum_members: staged,
                 quorum_expiry: plan.vault.quorum_expiry,
@@ -1623,7 +1625,16 @@ fn newest_quorum_begin(
 ) -> Option<LedgerOperation> {
     updates
         .iter()
-        .filter(|u| by.is_none_or(|k| u.operator_id == *k && u.verify_operator_signature().is_ok()))
+        // by x: a window of a ledger we do not hold names no forms, so its header keys came restored
+        // to the even one, and an odd-keyed operator's own QuorumBegin was not its (no collateral
+        // read, no stranger of an odd key ever seated; acquisition_tests, on this branch since the
+        // windowed restore)
+        .filter(|u| {
+            by.is_none_or(|k| {
+                deposits_core::acceptance::same_party(&u.operator_id, k)
+                    && u.verify_operator_signature().is_ok()
+            })
+        })
         .filter_map(|u| match LedgerOperation::tlv_decode(&u.message) {
             Ok(op @ LedgerOperation::QuorumBegin { .. }) => Some((u.sequence_number, op)),
             _ => None,

@@ -1888,7 +1888,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let client = Client::builder().signer(keys.clone()).opts(opts).build();
 
     for url in &relay_urls {
-        client.add_relay(url).await?;
+        client.pool().add_relay(url, deposits_nostr::relay_options()).await?;
     }
     client
         .connect_with_timeout(std::time::Duration::from_secs(30))
@@ -1929,7 +1929,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .opts(att_opts)
             .build();
         for url in att_urls {
-            att_client.add_relay(url).await?;
+            att_client.pool().add_relay(url, deposits_nostr::relay_options()).await?;
         }
         att_client
             .connect_with_timeout(std::time::Duration::from_secs(30))

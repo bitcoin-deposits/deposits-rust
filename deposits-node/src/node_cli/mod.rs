@@ -312,10 +312,8 @@ RECOVERY SUBCOMMANDS:
     recovery claim <ledger_id>
                     After the entropy block, publish `DisputeAcquire`
                     (winner) or `DisputeYield` (loser)
-    recovery confiscate <ledger_id>
-                    Build + broadcast the confiscation transaction that
-                    spends the operator's reserves UTXO into the lottery
-                    output
+    recovery confiscate
+                    Withdrawn: a running node confiscates by itself
     recovery lottery-claim <ledger_id>
                     Spend the lottery output if we are the winner
     recovery rotate-to-quorum <ledger_id>
@@ -429,6 +427,13 @@ OPTIONS (most subcommands accept these):
                        the seed doesn't leak via `ps`.
                        (If neither flag is given, <data-dir>/seed.hex is
                        used when present — so a data-dir is self-sufficient.)
+    --signed-marks <path>
+                       Where a daemon that holds its own key records the highest
+                       sequence it signed on each ledger it operates. Default:
+                       <seed file>.signed with --seed-file, else
+                       <data-dir>/anti_equivocation.json. Keep it off the storage
+                       the data dir is backed up from: restored older, it lets an
+                       update signed since be signed again.
     --network <net>    Bitcoin network: mainnet, testnet, signet, regtest (default: signet)
     --esplora <url>    Esplora server URL (default: https://mempool.space/signet/api)
     --relay <url>      Nostr relay URL (can be specified multiple times)
@@ -492,6 +497,8 @@ pub fn parse_config(args: &[String]) -> Result<NodeConfig, String> {
     let mut signer_socket: Option<PathBuf> = None;
     let mut signer_pubkey: Option<bitcoin::secp256k1::PublicKey> = None;
     let mut rotate_before_expiry_days: u32 = 3;
+    let mut signed_marks: Option<PathBuf> = None;
+    let mut seed_file: Option<PathBuf> = None;
     let mut hub_pubkey: Option<String> = None;
     let mut hub_relays: Vec<String> = Vec::new();
     let mut data_dir = dirs::home_dir()
@@ -533,6 +540,7 @@ pub fn parse_config(args: &[String]) -> Result<NodeConfig, String> {
                     return Err("--seed-file requires a path".to_string());
                 }
                 let path = &args[i];
+                seed_file = Some(PathBuf::from(path));
                 let raw = std::fs::read_to_string(path)
                     .map_err(|e| format!("Failed to read --seed-file {}: {}", path, e))?;
                 let hex = raw.trim();
@@ -614,6 +622,13 @@ pub fn parse_config(args: &[String]) -> Result<NodeConfig, String> {
                     bitcoin::secp256k1::PublicKey::from_slice(&bytes)
                         .map_err(|e| format!("--signer-pubkey: {}", e))?,
                 );
+            }
+            "--signed-marks" => {
+                i += 1;
+                if i >= args.len() {
+                    return Err("--signed-marks requires a path".to_string());
+                }
+                signed_marks = Some(PathBuf::from(&args[i]));
             }
             "--rotate-before-expiry-days" => {
                 i += 1;
@@ -759,6 +774,15 @@ pub fn parse_config(args: &[String]) -> Result<NodeConfig, String> {
         fast_poll,
         skip_nostr_verify,
         signer,
+        // beside the key, where the key has a place of its own (cl-deposits' `<keyfile>.signed`):
+        // a marks file inside the data dir comes back as old as a backup of it
+        signed_marks: signed_marks.or_else(|| {
+            seed_file.map(|f| {
+                let mut name = f.into_os_string();
+                name.push(".signed");
+                PathBuf::from(name)
+            })
+        }),
         rotate_before_expiry_days,
         hub,
     })
@@ -1132,7 +1156,12 @@ pub async fn auto_advertise_ledger(
     // Use the node's existing transport — avoids ephemeral connection race where
     // a new transport disconnects before the relay processes the write.
     match node.nostr.publish_ledger_advertisement(&ad).await {
-        Ok(_) => println!("  Advertised ledger for wallet discovery"),
+        Ok(_) => {
+            if let Err(e) = node.note_advertised(&ad) {
+                eprintln!("  Warning: the advertised terms were not kept (adverts.json): {}", e);
+            }
+            println!("  Advertised ledger for wallet discovery")
+        }
         Err(e) => eprintln!("  Warning: Failed to advertise ledger: {}", e),
     }
 }
@@ -1176,9 +1205,37 @@ pub async fn republish_ledger_advertisements(node: &Node) -> usize {
 
     let wallet_tip = node.wallet.get_block_height().unwrap_or(0);
     let mut published = 0;
+    // What the operator last said (node/advert_store.rs). Unreadable: nothing is republished, for
+    // read as empty a retracted advert would go out again, and held terms would give way to defaults.
+    match node.held_adverts() {
+        Ok(_) => {}
+        Err(e) => {
+            tracing::warn!("adverts.json cannot be read ({e}): no advertisement is republished");
+            return 0;
+        }
+    };
 
     for ledger_id in ledger_ids {
-        let mut ad = match node.nostr.fetch_own_ledger_advertisement(&ledger_id).await {
+        // (read for each ledger, not once a pass: the operator speaks meanwhile)
+        let Ok(ours) = node.held_adverts().map(|mut h| h.remove(&ledger_id)) else {
+            continue;
+        };
+        let word = ours.as_ref().map_or(0, |h| h.word);
+        let withdrawn = ours.as_ref().is_some_and(|h| h.withdrawn);
+        if ours.as_ref().is_some_and(|h| h.retracted) {
+            tracing::debug!(
+                "ledger {}: its advertisement was retracted by the operator; not republished",
+                &ledger_id[..16.min(ledger_id.len())]
+            );
+            continue;
+        }
+        // The terms we hold come first: what a relay gives may be older, and a relay that lost the
+        // advert gives nothing, which is not "never advertised".
+        let fetched = match ours.and_then(|h| h.ad.clone()) {
+            Some(ad) => Ok(Some(ad)),
+            None => node.nostr.fetch_own_ledger_advertisement(&ledger_id).await,
+        };
+        let mut ad = match fetched {
             Ok(Some(ad)) => ad,
             Ok(None) => {
                 // No prior ad — this ledger has never been advertised. The
@@ -1248,17 +1305,30 @@ pub async fn republish_ledger_advertisements(node: &Node) -> usize {
                 })
                 .unwrap_or(false)
         };
+        if !is_active && withdrawn {
+            continue;
+        }
         if !is_active {
             tracing::info!(
                 "Retracting advertisement for non-active ledger {}",
                 &ledger_id[..16.min(ledger_id.len())]
             );
-            if let Err(e) = node.nostr.delete_ledger_advertisement(&ledger_id).await {
-                tracing::warn!(
+            match node.nostr.delete_ledger_advertisement(&ledger_id).await {
+                Err(e) => tracing::warn!(
                     "Failed to retract advertisement for {}: {}",
                     &ledger_id[..16.min(ledger_id.len())],
                     e
-                );
+                ),
+                Ok(r) if r.advertised() => tracing::warn!(
+                    "The advertisement for {} is still served: {}",
+                    &ledger_id[..16.min(ledger_id.len())],
+                    r.reply(&ledger_id)
+                ),
+                Ok(_) => {
+                    if let Err(e) = node.note_withdrawn(&ledger_id) {
+                        tracing::warn!("that {} is taken down was not kept: {e}", &ledger_id[..16]);
+                    }
+                }
             }
             continue;
         }
@@ -1330,9 +1400,31 @@ pub async fn republish_ledger_advertisements(node: &Node) -> usize {
         }
         ad.max_deposit_balance_msats = node.max_deposit_balance_msats();
 
-        match node.nostr.publish_ledger_advertisement(&ad).await {
+        // The operator may have spoken since this ledger was begun, and may while the advert is on
+        // its way (review 2026-12-24: a retraction in that time left the advert up, and every later
+        // pass skipped it): before, nothing is sent; after, a retracted advert is taken down again,
+        // and other terms are put back over ours.
+        let now = || node.held_adverts().ok().map(|mut h| h.remove(&ledger_id).unwrap_or_default());
+        if now().is_none_or(|h| h.word != word) {
+            continue;
+        }
+        let sent = node.nostr.publish_ledger_advertisement(&ad).await;
+        if let Some(h) = now().filter(|h| h.word != word) {
+            let put_right = match h.ad.filter(|_| !h.retracted) {
+                Some(theirs) => node.nostr.publish_ledger_advertisement(&theirs).await.map(|_| ()),
+                None => node.nostr.delete_ledger_advertisement(&ledger_id).await.map(|_| ()),
+            };
+            if let Err(e) = put_right {
+                tracing::warn!("the operator's word on the advert of {} came during a republish and was not sent again: {e}", &ledger_id[..16]);
+            }
+            continue;
+        }
+        match sent {
             Ok(_) => {
                 published += 1;
+                if let Err(e) = node.note_republished(&ad, word) {
+                    tracing::warn!("the advertised terms of {} were not kept: {e}", &ledger_id[..16]);
+                }
                 tracing::debug!("Republished advertisement for {}", &ledger_id[..16]);
             }
             Err(e) => {

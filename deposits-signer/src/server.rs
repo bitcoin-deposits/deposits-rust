@@ -223,9 +223,28 @@ where
             }
             Err(e) => return Err(ServerError::Frame(e)),
         };
+        if matches!(req.op, SignOp::OperatorMark { .. })
+            && older_for().lock().unwrap().contains(&hello.node_pubkey)
+        {
+            // as a deposits-signer built before the request existed: the frame does not decode
+            return Err(ServerError::Handshake("unknown request".into()));
+        }
         let response = handle_request(&*conn_signer, &ctx.policy, req);
         write_frame(stream, &response).await?;
     }
+}
+
+fn older_for() -> &'static std::sync::Mutex<std::collections::HashSet<PublicKey>> {
+    static M: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<PublicKey>>> =
+        std::sync::OnceLock::new();
+    M.get_or_init(Default::default)
+}
+
+/// For tests: answer the daemon whose transport key is `node` as a deposits-signer that does not
+/// know [`SignOp::OperatorMark`] does, by dropping the connection at it.
+#[doc(hidden)]
+pub fn act_older_for(node: PublicKey) {
+    older_for().lock().unwrap().insert(node);
 }
 
 /// What the log says of a refused signature: the daemon may show its user only a timeout.
@@ -252,8 +271,8 @@ fn handle_request(signer: &dyn Signer, policy: &SeqPolicy, req: SignRequest) -> 
     // Anti-equivocation gate. Only BIP-340 ops with a ledger-bound role
     // run through the policy; ECDSA sighashes and ECDH have no SeqContext,
     // PubkeyQuery is read-only.
-    if matches!(&req.op, SignOp::Bip340 { .. }) {
-        if let Err(e) = policy.check_and_record(&req.ctx.role) {
+    if let SignOp::Bip340 { digest } = &req.op {
+        if let Err(e) = policy.check_and_record_digest(&req.ctx.role, Some(digest)) {
             tracing::warn!("{}", refusal_log(&e));
             return SignResponse {
                 id: req.id,
@@ -287,6 +306,10 @@ fn handle_request(signer: &dyn Signer, policy: &SeqPolicy, req: SignRequest) -> 
         SignOp::PubkeyQuery => SignResult::Pubkey {
             pubkey: signer.pubkey(),
             xonly: signer.xonly_pubkey(),
+        },
+        SignOp::OperatorMark { ledger_id } => SignResult::OperatorMark {
+            seq: policy.operator_mark(&ledger_id),
+            digest: policy.operator_mark_digest(&ledger_id).map(hex::encode),
         },
         SignOp::IssueNostrSecret => match signer.issue_nostr_secret() {
             Ok(sk) => SignResult::IssuedSecret { sk },

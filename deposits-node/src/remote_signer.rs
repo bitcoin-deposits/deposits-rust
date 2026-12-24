@@ -255,7 +255,32 @@ fn worker_main(
                 op: req.op,
             };
             let result = rpc_one(&mut reader, &mut writer, wire_req, id).await;
+            let lost = matches!(result, Err(SignerError::Transport(_)));
             let _ = req.reply.send(result);
+            if lost {
+                // The signer closed on us (a request it does not know, a restart). One dead
+                // connection must not end every signature until the daemon restarts: open again.
+                match UnixStream::connect(&socket_path).await {
+                    Ok(mut again) => {
+                        match handshake(
+                            &mut again,
+                            node_transport_secret,
+                            expected_signer_pubkey,
+                            network,
+                        )
+                        .await
+                        {
+                            Ok(()) => {
+                                let (r, w) = tokio::io::split(again);
+                                reader = r;
+                                writer = w;
+                            }
+                            Err(e) => tracing::error!("signer: connection lost, handshake again: {e}"),
+                        }
+                    }
+                    Err(e) => tracing::error!("signer: connection lost, connect again: {e}"),
+                }
+            }
         }
     });
 }
@@ -350,6 +375,39 @@ impl Signer for RemoteSigner {
 
     fn xonly_pubkey(&self) -> XOnlyPublicKey {
         self.xonly
+    }
+
+    fn operator_mark(&self, ledger_id: &[u8; 32]) -> Result<Option<u64>, SignerError> {
+        let ctx = SignContext::no_ledger(SigPurpose::Bip340Untagged);
+        match self.rpc(&ctx, SignOp::OperatorMark { ledger_id: *ledger_id }) {
+            Ok(SignResult::OperatorMark { seq, .. }) => Ok(seq),
+            Ok(SignResult::Error { kind, message }) => Err(map_sign_result_to_error(kind, message)),
+            Ok(other) => Err(SignerError::Transport(format!(
+                "OperatorMark returned unexpected variant: {:?}",
+                other
+            ))),
+            // A deposits-signer built before this request closes the connection at it. If it
+            // answers the next thing it is asked, it is there, and older.
+            Err(SignerError::Transport(e)) => {
+                match self.pubkey_at(deposits_signer_api::KeyPath::Operator) {
+                    Ok(_) => Err(SignerError::Unsupported(
+                        "this deposits-signer is older than this node: upgrade it".to_string(),
+                    )),
+                    Err(_) => Err(SignerError::Transport(e)),
+                }
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn operator_mark_digest(&self, ledger_id: &[u8; 32]) -> Result<Option<[u8; 32]>, SignerError> {
+        let ctx = SignContext::no_ledger(SigPurpose::Bip340Untagged);
+        match self.rpc(&ctx, SignOp::OperatorMark { ledger_id: *ledger_id })? {
+            SignResult::OperatorMark { digest, .. } => Ok(digest
+                .and_then(|d| hex::decode(d).ok())
+                .and_then(|d| d.try_into().ok())),
+            _ => Ok(None),
+        }
     }
 
     fn issue_nostr_secret(&self) -> Result<[u8; 32], SignerError> {

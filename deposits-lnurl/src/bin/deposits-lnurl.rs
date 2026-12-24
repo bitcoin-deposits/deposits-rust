@@ -1059,7 +1059,7 @@ async fn publish_zap_receipt(state: &AppState, zap: PendingZap) {
     if !zap.request_relays.is_empty() {
         let secondary = Client::builder().signer(state.keys.clone()).build();
         for url in &zap.request_relays {
-            let _ = secondary.add_relay(url).await;
+            let _ = secondary.pool().add_relay(url, deposits_nostr::relay_options()).await;
         }
         secondary
             .connect_with_timeout(std::time::Duration::from_secs(3))
@@ -1383,7 +1383,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let opts = Options::default().connection_timeout(Some(std::time::Duration::from_secs(30)));
     let client = Client::builder().signer(keys.clone()).opts(opts).build();
     for url in &relay_urls {
-        client.add_relay(url).await?;
+        client.pool().add_relay(url, deposits_nostr::relay_options()).await?;
     }
     client
         .connect_with_timeout(std::time::Duration::from_secs(10))

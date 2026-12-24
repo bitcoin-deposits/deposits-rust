@@ -394,7 +394,7 @@ impl Node {
                 for (lid, arc) in ledgers.iter() {
                     let ledger = arc.read().unwrap();
                     // Check if this ledger is operated by us
-                    if ledger.operator_key() != self.node_id {
+                    if !self.is_me(&ledger.operator_key()) {
                         continue;
                     }
                     // Check if this ledger has the withdrawal's deposit
@@ -474,7 +474,7 @@ impl Node {
         };
         let operated: Vec<_> = ledgers
             .into_iter()
-            .filter(|(_, arc)| arc.read().unwrap().operator_key() == self.node_id)
+            .filter(|(_, arc)| self.is_me(&arc.read().unwrap().operator_key()))
             .collect();
 
         for (ledger_id, ledger_arc) in operated {
@@ -572,7 +572,7 @@ impl Node {
         };
         let operated: Vec<_> = ledgers
             .into_iter()
-            .filter(|(_, arc)| arc.read().unwrap().operator_key() == self.node_id)
+            .filter(|(_, arc)| self.is_me(&arc.read().unwrap().operator_key()))
             .collect();
 
         for (ledger_id, ledger_arc) in operated {
@@ -1215,7 +1215,7 @@ impl Node {
                         return None;
                     }
                     let l = arc.read().unwrap();
-                    if l.operator_key() != self.node_id {
+                    if !self.is_me(&l.operator_key()) {
                         return None;
                     }
                     let expiry = l.state.quorum_expiry?;

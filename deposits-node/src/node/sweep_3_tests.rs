@@ -512,7 +512,14 @@ async fn one_migration_is_accused_once() {
     a["broadcast"]["proof"] = serde_json::to_value(&bare).unwrap();
     let mut b = a.clone();
     b["until"] = (first + 20).into();
-    let old = serde_json::json!({ hex::encode(later.proof_hash()): b, hex::encode(bare.proof_hash()): a });
+    // and one whose proof is none any more (a hex digit in upper case): that one is lost, not all
+    let mut unread = a.clone();
+    let accused = unread["broadcast"]["proof"]["accused"].as_str().unwrap().to_uppercase();
+    assert_ne!(accused, accused.to_lowercase());
+    unread["broadcast"]["proof"]["accused"] = accused.into();
+    let old = serde_json::json!({
+        hex::encode(later.proof_hash()): b, hex::encode(bare.proof_hash()): a, "ff": unread,
+    });
     std::fs::write(&path, old.to_string()).unwrap();
     *w.m.node.accusations.lock().unwrap() = None;
     assert_eq!(until(&w), first);
@@ -685,4 +692,187 @@ async fn an_accusation_is_held_until_it_is_judged() {
     w.net.mine(1, &[&w.m]);
     w.net.chain.blind.store(false, std::sync::atomic::Ordering::Relaxed);
     assert!(w.driven(&p).await);
+}
+
+/// An admin request as the operator's own key sends it.
+fn admin(n: &TestNode, action: &str, params: serde_json::Value) -> crate::nostr::LedgerRequest {
+    let mut r: crate::nostr::LedgerRequest =
+        serde_json::from_value(serde_json::json!({"action": action, "ledger_id": "", "params": params})).unwrap();
+    r.gift_wrap_sender = Some(hex::encode(n.pk().x_only_public_key().0.serialize()));
+    r
+}
+
+/// Review of 98b1fa7 (its probe, with what must hold): an operator retracts its active ledger's
+/// advert. The node's own periodic republish found no advert and "published a first ad with default
+/// terms": the advert was back within ten minutes. It stays down now, through the republish and a
+/// restart, the reply and the status say so, and an explicit `advertise set` brings it back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_retracted_advert_is_not_put_back_by_the_republish_nor_after_a_restart() {
+    let net = TestNet::new(1011).await;
+    let mut n = net.node(1).await;
+    let c = with_vault(&net, &n.kp, "bcrt1qad", &seats(), 9000, RES, COL);
+    n.hold(&c);
+    n.start().await;
+    let id = hex::encode(c.id);
+    crate::node_cli::republish_ledger_advertisements(&n.node).await;
+    let author = nostr_sdk::PublicKey::from_slice(&n.pk().x_only_public_key().0.serialize()).unwrap();
+    let reader = crate::nostr::NostrTransport::new(kp(89).secret_key(), vec![net.relay.clone()]).await.unwrap();
+    let wait = || tokio::time::sleep(std::time::Duration::from_millis(500));
+    wait().await;
+    let there = || async { reader.fetch_ledger_advertisement_by(&id, author).await.unwrap().is_some() };
+    assert!(there().await, "advertised at first");
+
+    let (ok, reply, why) = n.node.process_advertise_retract_request(&admin(&n, "advertise_retract", serde_json::json!({"ledger_id": id}))).await;
+    assert!(ok, "{why:?}");
+    let reply: serde_json::Value = serde_json::from_str(&reply.unwrap()).unwrap();
+    assert_eq!((reply["advertised"].as_bool(), reply["retracted_by_operator"].as_bool()), (Some(false), Some(true)), "{reply}");
+    wait().await;
+    assert!(!there().await, "retracted");
+
+    let k = crate::node_cli::republish_ledger_advertisements(&n.node).await;
+    wait().await;
+    assert_eq!((k, there().await), (0, false), "the periodic republish leaves a retracted advert down");
+    let status = |n: &TestNode| {
+        let (node, req, id) = (n.node.clone(), admin(n, "advertise_status", serde_json::json!({})), id.clone());
+        async move {
+            let (_, body, _) = node.process_advertise_status_request(&req).await;
+            let body: serde_json::Value = serde_json::from_str(&body.unwrap()).unwrap();
+            let ad = body["ads"].as_array().unwrap().iter().find(|a| a["ledger_id"] == id.as_str()).unwrap().clone();
+            (ad["advertised"].as_bool().unwrap(), ad["retracted_by_operator"].as_bool())
+        }
+    };
+    assert_eq!(status(&n).await, (false, Some(true)));
+
+    // the node is stopped and started again on the same data directory
+    drop(n);
+    let mut n = net.node(1).await;
+    n.hold(&c);
+    n.start().await;
+    let k = crate::node_cli::republish_ledger_advertisements(&n.node).await;
+    wait().await;
+    assert_eq!((k, there().await), (0, false), "nor after a restart");
+    assert_eq!(status(&n).await, (false, Some(true)));
+
+    // the operator advertises again: that clears it
+    let (ok, _, why) = n.node.process_advertise_set_request(&admin(&n, "advertise_set", serde_json::json!({"ledger_id": id, "annual_fee_bps": 150}))).await;
+    assert!(ok, "{why:?}");
+    wait().await;
+    assert!(there().await, "advertised again at the operator's word");
+    assert_eq!(status(&n).await, (true, Some(false)));
+    assert_eq!(crate::node_cli::republish_ledger_advertisements(&n.node).await, 1);
+}
+
+/// The worse half: a relay that lost the advert, and a node started again. The republish found
+/// nothing and published default terms in the operator's name over the fees it had set. It
+/// publishes the terms the node holds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_republish_publishes_the_terms_the_operator_set_and_not_defaults() {
+    let net = TestNet::new(1012).await;
+    let mut n = net.node(1).await;
+    let c = with_vault(&net, &n.kp, "bcrt1qad", &seats(), 9000, RES, COL);
+    n.hold(&c);
+    n.start().await;
+    let id = hex::encode(c.id);
+    let (ok, _, why) = n.node.process_advertise_set_request(&admin(&n, "advertise_set", serde_json::json!({"ledger_id": id, "annual_fee_bps": 777, "withdrawal_fee_bps": 55}))).await;
+    assert!(ok, "{why:?}");
+    let author = nostr_sdk::PublicKey::from_slice(&n.pk().x_only_public_key().0.serialize()).unwrap();
+    let reader = crate::nostr::NostrTransport::new(kp(89).secret_key(), vec![net.relay.clone()]).await.unwrap();
+    let wait = || tokio::time::sleep(std::time::Duration::from_millis(500));
+    wait().await;
+    let terms = || async {
+        let ad = reader.fetch_ledger_advertisement_by(&id, author).await.unwrap();
+        ad.map(|a| (a.annual_fee_bps, a.withdrawal_fee_bps))
+    };
+    assert_eq!(terms().await, Some((777, 55)), "as the operator set them");
+
+    // the relay loses the advert, and the node is started again
+    super::test_net::lose(&net.relay, |e| e.kind.as_u16() == 39100);
+    assert_eq!(terms().await, None, "lost");
+    drop(n);
+    let mut n = net.node(1).await;
+    n.hold(&c);
+    n.start().await;
+    assert_eq!(crate::node_cli::republish_ledger_advertisements(&n.node).await, 1);
+    wait().await;
+    println!("REPUBLISH after the relay lost the advert and a restart: {:?}", terms().await);
+    assert_eq!(terms().await, Some((777, 55)), "the terms held, not defaults");
+}
+
+/// A retraction, and new terms, that come while the republish is at work: the operator's word stands
+/// on the relay, whichever came first (review 2026-12-24: a retraction up to 2 ms into the pass left
+/// the advert up, marked retracted, and every later pass skipped it).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_operators_word_during_a_republish_stands() {
+    let net = TestNet::new(1013).await;
+    let mut n = net.node(1).await;
+    let c = with_vault(&net, &n.kp, "bcrt1qad", &seats(), 9000, RES, COL);
+    n.hold(&c);
+    n.start().await;
+    let id = hex::encode(c.id);
+    let author = nostr_sdk::PublicKey::from_slice(&n.pk().x_only_public_key().0.serialize()).unwrap();
+    let reader = crate::nostr::NostrTransport::new(kp(89).secret_key(), vec![net.relay.clone()]).await.unwrap();
+    let set = |fee: u32| admin(&n, "advertise_set", serde_json::json!({"ledger_id": id, "annual_fee_bps": fee}));
+    let mut left_up = Vec::new();
+    for ms in [0u64, 1, 2, 3, 5, 10] {
+        assert!(n.node.process_advertise_set_request(&set(100)).await.0);
+        // (an advert is replaced only by one of a later second)
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        let node = n.node.clone();
+        let pass = tokio::spawn(async move { crate::node_cli::republish_ledger_advertisements(&node).await });
+        tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+        let (ok, _, why) = n.node.process_advertise_retract_request(&admin(&n, "advertise_retract", serde_json::json!({"ledger_id": id}))).await;
+        assert!(ok, "{why:?}");
+        pass.await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        if reader.fetch_ledger_advertisement_by(&id, author).await.unwrap().is_some() {
+            left_up.push(ms);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    }
+    assert!(left_up.is_empty(), "still served after a retraction begun so many ms into the pass: {left_up:?}");
+    // a pass that began before new terms does not keep its own over them
+    assert!(n.node.process_advertise_set_request(&set(100)).await.0);
+    let before = n.node.held_adverts().unwrap()[&id].clone();
+    assert!(n.node.process_advertise_set_request(&set(200)).await.0);
+    n.node.note_republished(before.ad.as_ref().unwrap(), before.word).unwrap();
+    assert_eq!(n.node.held_adverts().unwrap()[&id].ad.as_ref().unwrap().annual_fee_bps, 200);
+}
+
+/// A ledger whose quorum is not active: its advert is taken down once, not with a new deletion every
+/// pass (review 2026-12-24), and it is advertised again, on the same terms, once it is active.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_inactive_ledgers_advert_is_taken_down_once() {
+    use nostr_sdk::prelude::*;
+    let net = TestNet::new(1014).await;
+    let mut n = net.node(1).await;
+    let c = with_vault(&net, &n.kp, "bcrt1qad", &seats(), 9000, RES, COL);
+    n.hold(&c);
+    n.start().await;
+    let id = hex::encode(c.id);
+    let set = admin(&n, "advertise_set", serde_json::json!({"ledger_id": id, "annual_fee_bps": 321}));
+    assert!(n.node.process_advertise_set_request(&set).await.0);
+    let author = PublicKey::from_slice(&n.pk().x_only_public_key().0.serialize()).unwrap();
+    let reader = crate::nostr::NostrTransport::new(kp(89).secret_key(), vec![net.relay.clone()]).await.unwrap();
+    let state = |s: deposits_core::QuorumState| {
+        n.node.handler.ledgers.lock().unwrap()[&id].write().unwrap().state.quorum_state = s;
+    };
+    let client = Client::default();
+    client.add_relay(&net.relay).await.unwrap();
+    client.connect().await;
+    state(deposits_core::QuorumState::Expired);
+    let mut deletions = Vec::new();
+    for _ in 0..4 {
+        assert_eq!(crate::node_cli::republish_ledger_advertisements(&n.node).await, 0);
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        let f = Filter::new().author(author).kind(Kind::EventDeletion);
+        deletions.push(client.fetch_events(vec![f], Some(std::time::Duration::from_secs(5))).await.unwrap().len());
+    }
+    println!("DELETIONS after each pass: {deletions:?}");
+    assert!(reader.fetch_ledger_advertisement_by(&id, author).await.unwrap().is_none(), "taken down");
+    assert!(deletions[0] > 0 && deletions[3] == deletions[0], "{deletions:?}");
+    state(deposits_core::QuorumState::Active);
+    assert_eq!(crate::node_cli::republish_ledger_advertisements(&n.node).await, 1);
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let ad = reader.fetch_ledger_advertisement_by(&id, author).await.unwrap().expect("advertised again");
+    assert_eq!(ad.annual_fee_bps, 321, "on the terms it had");
 }

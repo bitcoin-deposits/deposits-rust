@@ -1283,6 +1283,55 @@ async fn rotated(w: &World) -> Result<(), String> {
     done.map(|_| ()).map_err(|e| e.to_string())
 }
 
+/// Before it won, the custodian had replaced one dispute of its own by another off the same base, and
+/// kept arming the first: that fork stays on the relays, beside its chain and past its tip. After a
+/// restart it reads its ledger back and signs on it: what it signed as a disputant is no other
+/// update of the operator's (review 2026-12-24: it never signed again).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_custodians_own_abandoned_dispute_stops_no_signing_after_a_restart() {
+    let w = World::new(4, 2_000_000_000, 49_000_000).await;
+    w.settle(6).await.unwrap();
+    w.mine(3);
+    in_step(&w).await;
+    let held = w.w.ledger(&w.id);
+    let history = w.w.node.handler.complete_history(&w.id, held.history.clone());
+    let at = |f: fn(&LedgerOperation) -> bool| {
+        ops(&history).iter().position(|o| f(o)).expect("on its chain")
+    };
+    let enter = at(|o| matches!(o, LedgerOperation::DisputeEnter { .. }));
+    let armed = at(|o| matches!(o, LedgerOperation::DisputeArmed { .. }));
+    let mut fork = super::test_net::Chain {
+        id: history[0].ledger_id,
+        opener: history[0].operator_id,
+        reserves: String::new(),
+        updates: history[..enter].to_vec(),
+    };
+    let height = history[enter].block_height + 1;
+    fork.push(&w.w.kp, ops(&history)[enter].clone(), height, &[]);
+    while fork.updates.last().unwrap().sequence_number < held.state.sequence + 2 {
+        fork.push(&w.w.kp, ops(&history)[armed].clone(), height, &[]);
+    }
+    assert_ne!(fork.updates[enter].content_hash, history[enter].content_hash);
+    for u in &fork.updates[enter..] {
+        w.w.node.nostr.broadcast_ledger_update_at(u, None).await.unwrap();
+    }
+    let last = fork.updates.last().unwrap().chain_hash();
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let read = w.w.node.fetch_all_ledger_updates_paginated(&w.id).await;
+        if read.iter().any(|u| u.chain_hash() == last) {
+            break;
+        }
+        assert!(std::time::Instant::now() < until, "the relay never held the fork");
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    // as a start leaves it
+    w.w.node.handler.own_unread.lock().unwrap().insert(w.id.clone(), "not read yet".into());
+    w.w.node.catch_up_owned_ledger(&w.id).await.unwrap();
+    assert_eq!(w.w.node.handler.own_ledger_refusal(&w.id), None);
+    assert_eq!(w.w.ledger(&w.id).state.sequence, held.state.sequence);
+}
+
 /// The rungs of a custodian's ordinary rotation, and the vault they pay, are rebuilt by every
 /// cosigner under the operator in force: the custodian, not the key the ledger was opened by.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

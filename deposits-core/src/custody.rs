@@ -35,6 +35,13 @@ use crate::vault_spend::{
 #[derive(Clone, Debug)]
 struct Span {
     custodian: PublicKey,
+    /// The custodian as its record names it, under that record's hash and signature: the
+    /// `LedgerOpen`'s operator_id, or the `DisputeAcquire`'s new_custodian. What leaves this module
+    /// ([`Custody::operator`] and the like: hashed into scripts and addresses, shown). `custodian`
+    /// is the same party as its updates' headers have it in the set read, for telling its updates;
+    /// the two differ for a custodian no record seats whose key is odd, in a whole read (its
+    /// headers are evened).
+    named: PublicKey,
     /// The sequence of the `DisputeAcquire` that gave custody; `None` for the first operator.
     acquired: Option<u64>,
     /// The `content_hash`es of the winner's fork from its `DisputeEnter` to that acquire.
@@ -49,7 +56,7 @@ impl Span {
     }
 
     fn holds(&self, u: &SignedLedgerUpdate) -> bool {
-        u.operator_id == self.custodian
+        crate::acceptance::same_party(&u.operator_id, &self.custodian)
             && self.end.is_none_or(|e| u.sequence_number <= e)
             && match self.acquired {
                 None => true,
@@ -97,8 +104,10 @@ fn enter_lvs(u: &SignedLedgerUpdate) -> Option<u64> {
 /// the ledger by a stranger's chain (found by review 2026-12-16; cl-deposits `ledger-open-in`,
 /// vector `reader_poison.json`). The signature is not asked for here: a copy of that
 /// `LedgerOpen` with a forged one names the same operator.
-fn origin_of(updates: &[SignedLedgerUpdate]) -> Option<PublicKey> {
-    genuine_origin(updates).or_else(|| {
+pub(crate) fn origin_of(updates: &[SignedLedgerUpdate]) -> Option<PublicKey> {
+    let genuine = genuine_origin(updates);
+    #[cfg(feature = "synthetic-origin")]
+    let genuine = genuine.or_else(|| {
         if SYNTHETIC_ORIGIN.load(std::sync::atomic::Ordering::Relaxed) {
             updates
                 .iter()
@@ -107,17 +116,28 @@ fn origin_of(updates: &[SignedLedgerUpdate]) -> Option<PublicKey> {
         } else {
             None
         }
-    })
+    });
+    genuine
 }
 
-/// For tests only, and never set outside them: fixtures written before 2026-12-16 (shared
-/// vectors re-signed with test keys, chains built with arbitrary ledger ids) open with an update
-/// that does not derive the id it carries. With this set, a list that holds NO `LedgerOpen`
-/// deriving its id is read as it used to be, from its first update at sequence 0. A list that
-/// holds one is always read from that one. To be removed with those fixtures.
+/// For tests only: fixtures written before 2026-12-16 (shared vectors re-signed with test keys,
+/// chains built with arbitrary ledger ids) open with an update that does not derive the id it
+/// carries. With this set, a list that holds NO `LedgerOpen` deriving its id is read as it used to
+/// be, from its first update at sequence 0. A list that holds one is always read from that one. To
+/// be removed with those fixtures.
+///
+/// It says who a ledger's operator is, for the whole process: it exists only under the
+/// `synthetic-origin` feature, which test builds alone ask for (the dev-dependencies of this
+/// crate and of deposits-node), and which does not compile in a release build.
+#[cfg(feature = "synthetic-origin")]
 #[doc(hidden)]
 pub static SYNTHETIC_ORIGIN: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(all(feature = "synthetic-origin", not(debug_assertions)))]
+compile_error!(
+    "deposits-core's `synthetic-origin` feature is for tests: it lets a process-wide switch say who a ledger's operator is, and must not be in a release build"
+);
 
 fn genuine_origin(updates: &[SignedLedgerUpdate]) -> Option<PublicKey> {
     updates
@@ -129,7 +149,13 @@ fn genuine_origin(updates: &[SignedLedgerUpdate]) -> Option<PublicKey> {
                 reserves_id,
                 genesis_block,
                 ..
-            }) if operator_id == u.operator_id
+            // its signer by x (DEP-02 "Keys are compared by x"): a parity copy of the LedgerOpen is
+            // the LedgerOpen, and the operator is the key the operation names, which the id derives
+            // from. By 33 bytes a set that held only the copy had no origin (and, in a test process
+            // where SYNTHETIC_ORIGIN was set, the copy's header key for its operator: a respectful
+            // confiscation then paid the change to the hash of the key's other form, and a judge
+            // that rebuilt it excused nothing)
+            }) if crate::acceptance::same_party(&operator_id, &u.operator_id)
                 && crate::types::LedgerState::compute_ledger_id(
                     &operator_id,
                     &reserves_id,
@@ -161,6 +187,7 @@ impl Custody {
         let mut custody = Custody {
             spans: vec![Span {
                 custodian: origin,
+                named: origin,
                 acquired: None,
                 fork: HashSet::new(),
                 end: None,
@@ -176,7 +203,9 @@ impl Custody {
             let cur = custody.spans.last().expect("the first operator's");
             let mut next = None;
             for a in &acquires {
-                if a.sequence_number <= cur.start() || a.operator_id == cur.custodian {
+                if a.sequence_number <= cur.start()
+                    || crate::acceptance::same_party(&a.operator_id, &cur.custodian)
+                {
                     continue;
                 }
                 let Some((fork, lvs)) = fork_to_acquire(updates, a) else {
@@ -197,7 +226,12 @@ impl Custody {
                 else {
                     continue;
                 };
-                if new_custodian != a.operator_id || !completed(updates, a) {
+                // its signer by x: a whole read gives a key nobody names its even form, while the
+                // field keeps the form the signer wrote (an unseated odd-keyed winner's custody
+                // never moved; cl-deposits 8692287)
+                if !crate::acceptance::same_party(&new_custodian, &a.operator_id)
+                    || !completed(updates, a)
+                {
                     continue;
                 }
                 let judged = Acquisition {
@@ -215,6 +249,10 @@ impl Custody {
             custody.spans.last_mut().expect("the first operator's").end = Some(lvs);
             custody.spans.push(Span {
                 custodian: a.operator_id,
+                named: match decode(a) {
+                    Some(LedgerOperation::DisputeAcquire { new_custodian, .. }) => new_custodian,
+                    _ => a.operator_id,
+                },
                 acquired: Some(a.sequence_number),
                 fork: fork.iter().map(|u| u.content_hash).collect(),
                 end: None,
@@ -271,12 +309,12 @@ impl Custody {
 
     /// The operator in force: the latest custodian, else the one `LedgerOpen` names.
     pub fn operator(&self) -> PublicKey {
-        self.spans.last().expect("the first operator's").custodian
+        self.spans.last().expect("the first operator's").named
     }
 
     /// The operator `LedgerOpen` names: whose state a replay from sequence 0 starts with.
     pub fn first_operator(&self) -> PublicKey {
-        self.spans[0].custodian
+        self.spans[0].named
     }
 
     /// Who operated the ledger just before `seq`: the custodian of the latest acquire below it.
@@ -288,12 +326,12 @@ impl Custody {
             .rev()
             .find(|s| s.acquired.is_none_or(|a| a < seq))
             .unwrap_or(&self.spans[0])
-            .custodian
+            .named
     }
 
     /// The operator of the part of the chain that holds `seq`.
     pub fn operator_at(&self, seq: u64) -> PublicKey {
-        self.span_at(seq).custodian
+        self.span_at(seq).named
     }
 
     /// The sequence of the latest acquire that moved custody; 0 with none. A dispute forking
@@ -316,7 +354,7 @@ impl Custody {
     /// Whether `u` was signed by a disputant of the latest custodian: not on the chain, and not
     /// another fork of the custodian's own (the losing disputes it entered before it won).
     pub fn disputant(&self, u: &SignedLedgerUpdate) -> bool {
-        u.operator_id != self.operator() && !self.on_chain(u)
+        !crate::acceptance::same_party(&u.operator_id, &self.operator()) && !self.on_chain(u)
     }
 
     /// The last_valid_sequence of `u` when it is a `DisputeEnter` that may name the current
@@ -333,7 +371,7 @@ impl Custody {
             .iter()
             .filter(|u| {
                 !self.changed()
-                    || u.operator_id != self.operator()
+                    || !crate::acceptance::same_party(&u.operator_id, &self.operator())
                     || u.sequence_number > self.start()
                     || self.on_chain(u)
             })
@@ -384,7 +422,9 @@ impl Custody {
             .and_then(|q| LedgerOperation::tlv_decode(&q.message).ok())
             .is_some_and(|op| match op {
                 LedgerOperation::QuorumBegin { quorum_members, .. } => {
-                    quorum_members.iter().any(|m| m.pubkey == u.operator_id)
+                    quorum_members
+                        .iter()
+                        .any(|m| crate::acceptance::same_party(&m.pubkey, &u.operator_id))
                 }
                 _ => false,
             })
@@ -1056,7 +1096,8 @@ impl Custody {
         };
         let acquired = next.start();
         let later = |u: &SignedLedgerUpdate| {
-            (u.sequence_number > acquired && u.operator_id == next.custodian)
+            (u.sequence_number > acquired
+                && crate::acceptance::same_party(&u.operator_id, &next.custodian))
                 || self.spans[k + 2..].iter().any(|s| s.holds(u))
         };
         // The disputes of a later custodian: a DisputeEnter off its part of the chain, and what its

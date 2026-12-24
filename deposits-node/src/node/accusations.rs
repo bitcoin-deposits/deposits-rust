@@ -43,11 +43,13 @@ pub(crate) struct Accusation {
 /// lapsed vault spend, the spend and the signer: anybody signs any number of challenges.
 fn fault_key(b: &FraudBroadcast) -> String {
     use bitcoin::hashes::{sha256, Hash, HashEngine};
-    let whole = || hex::encode(b.proof.proof_hash());
+    let whole = || hex::encode(b.proof.same_fault());
     let mut e = sha256::Hash::engine();
     e.input(b.proof.ledger_id.to_ascii_lowercase().as_bytes());
     if let Some((_, txid, _)) = lapsed_challenge(&b.proof) {
-        e.input(b.proof.accused.to_ascii_lowercase().as_bytes());
+        // the party, not the form of its key the proof names (DEP-06)
+        let accused = b.proof.accused.to_ascii_lowercase();
+        e.input(accused.get(accused.len().saturating_sub(64)..).unwrap_or(&accused).as_bytes());
         e.input(&txid);
         return sha256::Hash::from_engine(e).to_string();
     }
@@ -105,6 +107,27 @@ fn answer_by(kept: Option<u32>, tip: u32, w: u32) -> (u32, bool) {
 /// How the verdict on a lapsed proof starts whose signers may still answer.
 pub(crate) const MAY_ANSWER: &str = "the spend's signers may answer until block ";
 
+/// The accusations a file holds, each read by itself: one that is not read (a proof filed before
+/// DEP-06 "Hex in a proof is lower-case" with a digit in upper case, say) is lost and said so, and
+/// the others stand. Read as one map, one such entry emptied the file without a word.
+fn read_filed(bytes: &[u8]) -> Vec<Accusation> {
+    let all: HashMap<String, serde_json::Value> = match serde_json::from_slice(bytes) {
+        Ok(all) => all,
+        Err(e) => {
+            tracing::error!("accusations.json is not read, and every accusation it held is lost: {e}");
+            return Vec::new();
+        }
+    };
+    let mut out = Vec::new();
+    for (key, v) in all {
+        match serde_json::from_value::<Accusation>(v) {
+            Ok(a) => out.push(a),
+            Err(e) => tracing::error!("the accusation filed under {key} is not read, and is lost: {e}"),
+        }
+    }
+    out
+}
+
 /// By [`fault_key`]. `None` until read from disk.
 pub(crate) type Accusations = Option<HashMap<String, Accusation>>;
 
@@ -124,13 +147,10 @@ impl crate::node::Node {
         let mut held = self.accusations.lock().unwrap();
         let path = self.accusations_path();
         let map = held.get_or_insert_with(|| {
-            let read: HashMap<String, Accusation> = std::fs::read(&path)
-                .ok()
-                .and_then(|b| serde_json::from_slice(&b).ok())
-                .unwrap_or_default();
+            let read = std::fs::read(&path).map(|b| read_filed(&b)).unwrap_or_default();
             // an older build filed them by proof: of several about one migration the first window counts
             let mut held = HashMap::<String, Accusation>::new();
-            for a in read.into_values() {
+            for a in read {
                 let key = fault_key(&a.broadcast);
                 if held.get(&key).is_none_or(|h| a.until < h.until) {
                     held.insert(key, a);
@@ -150,7 +170,7 @@ impl crate::node::Node {
         out
     }
 
-    fn with_answer_by<T>(&self, f: impl FnOnce(&mut HashMap<String, u32>) -> (T, bool)) -> T {
+    pub(crate) fn with_answer_by<T>(&self, f: impl FnOnce(&mut HashMap<String, u32>) -> (T, bool)) -> T {
         let mut held = self.answer_by.lock().unwrap();
         let path = self.data_dir.join("answer_by.json");
         let map = held.get_or_insert_with(|| {

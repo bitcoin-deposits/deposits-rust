@@ -62,9 +62,10 @@ fn continues_chain(
     use crate::messages::LedgerOperation;
     use crate::TlvDecode;
     let Some(parent) = parent else {
-        return genesis_operator.is_none_or(|op| child.operator_id == *op);
+        return genesis_operator
+            .is_none_or(|op| crate::acceptance::same_party(&child.operator_id, op));
     };
-    if child.operator_id == parent.operator_id {
+    if crate::acceptance::same_party(&child.operator_id, &parent.operator_id) {
         return true;
     }
     if matches!(
@@ -75,7 +76,8 @@ fn continues_chain(
     }
     matches!(
         LedgerOperation::tlv_decode(&parent.message),
-        Ok(LedgerOperation::DisputeAcquire { new_custodian, .. }) if new_custodian == child.operator_id
+        Ok(LedgerOperation::DisputeAcquire { new_custodian, .. })
+            if crate::acceptance::same_party(&new_custodian, &child.operator_id)
     )
 }
 
@@ -255,6 +257,8 @@ pub(crate) fn valid_steps(
     struct Step<'a> {
         /// `None`: where the walk starts.
         u: Option<&'a U>,
+        /// It with its keys as the state below seats them, where it was given otherwise.
+        seated: Option<U>,
         below: usize,
         /// The state after `u`, until the last branch on it takes it over.
         ledger: Option<Box<Ledger>>,
@@ -321,6 +325,7 @@ pub(crate) fn valid_steps(
     };
     let mut steps = vec![Step {
         u: None,
+        seated: None,
         below: 0,
         todo: next(&base, last, &last.map_or([0; 32], |u| u.chain_hash())),
         ledger: Some(base),
@@ -338,6 +343,7 @@ pub(crate) fn valid_steps(
                 step.ledger.clone()
             };
             let Some(mut ledger) = ledger else { continue };
+            let seated = crate::acceptance::as_seated(&ledger.state, u);
             let op = match take_step(&mut ledger, u, rules) {
                 Ok(op) => op,
                 Err(why) => {
@@ -360,6 +366,7 @@ pub(crate) fn valid_steps(
             }
             steps.push(Step {
                 u: Some(u),
+                seated,
                 below: at,
                 todo: next(&ledger, Some(u), &u.chain_hash()),
                 ledger: Some(ledger),
@@ -393,7 +400,8 @@ pub(crate) fn valid_steps(
     let mut chain = Vec::new();
     let mut at = 0;
     while let Some((_, next, _)) = steps[at].best {
-        chain.extend(steps[next].u.cloned());
+        let seated = steps[next].seated.take();
+        chain.extend(seated.or(steps[next].u.cloned()));
         at = next;
     }
     let end = steps[at].ledger.take();
@@ -434,7 +442,7 @@ pub(crate) fn may_be_next(
     use crate::TlvDecode;
     match u {
         None => {
-            c.operator_id == ledger.state.operator_key
+            crate::acceptance::same_party(&c.operator_id, &ledger.state.operator_key)
                 && ledger_open_of(std::slice::from_ref(c), id).is_some()
         }
         Some(u) => {
@@ -538,11 +546,34 @@ pub fn verified_ledger(
     updates: &[crate::SignedLedgerUpdate],
     ledger_id: &str,
 ) -> Result<crate::ledger::Ledger, String> {
+    #[cfg(feature = "twins")]
+    let outermost = deposits_protocol::twins::enter();
+    let plain = verified_ledger_plain(updates, ledger_id);
+    #[cfg(feature = "twins")]
+    if outermost.is_some() {
+        deposits_protocol::twins::again("verified_ledger", None, true, &plain.as_ref().map(|l| format!("accepts {} {}", l.history.len(), l.history.last().map(|u| hex::encode(u.chain_hash())).unwrap_or_default())).unwrap_or_else(|_| "refuses".into()), &|p, m| {
+            let _ = &p;
+            let got = verified_ledger_plain(&deposits_protocol::twins::updates(updates, m), ledger_id);
+            got.as_ref().map(|l| format!("accepts {} {}", l.history.len(), l.history.last().map(|u| hex::encode(u.chain_hash())).unwrap_or_default())).unwrap_or_else(|_| "refuses".into())
+        });
+    }
+    plain
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verified_ledger_plain(
+    updates: &[crate::SignedLedgerUpdate],
+    ledger_id: &str,
+) -> Result<crate::ledger::Ledger, String> {
     let authentic: Vec<crate::SignedLedgerUpdate> = updates
         .iter()
         .filter(|u| u.verify_authentic().is_ok())
         .cloned()
         .collect();
+    // every key in its party's one form first (`acceptance::one_per_update`): a set that holds only
+    // the parity copy of an update holds that update (review 2026-12-23; as cl-deposits'
+    // `verified-ledger`). Unrestored, a ledger handed as copies read as one with no history.
+    let authentic = crate::acceptance::one_per_update(authentic);
     ledger_of_authentic(&authentic, ledger_id)
 }
 

@@ -93,6 +93,13 @@ pub trait ChainBackend: Send + Sync {
         Ok((self.get_tx_block_height(txid)? == Some(height)).then_some(tx))
     }
 
+    /// Whether [`Self::scan_outpoint_spends`] is answered. A backend that cannot read whole blocks
+    /// with their prevouts (esplora, electrum) says no: the vault watch then asks it for each vault's
+    /// spender instead ([`Self::find_spending_tx`]: esplora's outspend).
+    fn scans_blocks(&self) -> bool {
+        false
+    }
+
     /// Whether [`Self::block_outputs`] is answered. A backend with no way to fetch a block (the
     /// Electrum protocol serves headers only) says no.
     fn reads_blocks(&self) -> bool {

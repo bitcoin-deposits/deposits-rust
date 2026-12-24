@@ -10,29 +10,34 @@ use deposits_core::messages::LedgerOperation as Op;
 use deposits_core::signing::sign_op;
 use deposits_core::types::{DepositId, DescriptorWitness};
 
-const ALICE: u8 = 0x55;
-const BOB: u8 = 0x66;
-const MALLORY: u8 = 0x21;
+pub(super) const ALICE: u8 = 0x55;
+pub(super) const BOB: u8 = 0x66;
+pub(super) const MALLORY: u8 = 0x21;
 const PRE: [u8; 32] = [0x77; 32];
 
-fn desc(k: u8) -> String {
+pub(super) fn desc(k: u8) -> String {
     format!("pk({})", kp(k).public_key())
 }
 
-fn dep(k: u8) -> DepositId {
+pub(super) fn dep(k: u8) -> DepositId {
     deposits_core::compute_deposit_id(&desc(k))
 }
 
-struct L {
+pub(super) struct L {
     chain: Chain,
-    net: TestNet,
-    op: TestNode,
+    pub(super) net: TestNet,
+    pub(super) op: TestNode,
     ms: Vec<TestNode>,
-    id: String,
+    pub(super) id: String,
 }
 
 /// A ledger with a quorum of three; Alice has 10,000,000 msat and Mallory 100,000.
 async fn ledger() -> L {
+    ledger_with(false).await
+}
+
+/// [`ledger`], Bob's deposit opened with `receive_requires_sig` = `bob_asks` (DEP-08).
+pub(super) async fn ledger_with(bob_asks: bool) -> L {
     let net = TestNet::new(1010).await;
     let mut op = net.node(20).await;
     let mut ms = vec![net.node(21).await, net.node(22).await, net.node(23).await];
@@ -48,7 +53,7 @@ async fn ledger() -> L {
         payment_hash: None,
         invoice: None,
         cosigner_guarantee_signature: None,
-        receive_requires_sig: false,
+        receive_requires_sig: bob_asks && k == BOB,
         fee_change_after_blocks: None,
         fee_change_notice_blocks: None,
         fee_change_limit_bps: None,
@@ -94,7 +99,7 @@ async fn ledger() -> L {
 }
 
 impl L {
-    fn locked(&self, k: u8) -> u64 {
+    pub(super) fn locked(&self, k: u8) -> u64 {
         self.op.ledger(&self.id).state.deposits[&dep(k)].locked_balance
     }
 
@@ -133,7 +138,7 @@ impl L {
         panic!("a member is behind");
     }
 
-    async fn ask(&self, action: &str, p: serde_json::Value) -> Result<(), String> {
+    pub(super) async fn ask(&self, action: &str, p: serde_json::Value) -> Result<(), String> {
         // the reviewer's: a key that is nobody's here
         let r = ask(&self.net, &kp(0x31).secret_key(), &self.id, action, p, 25).await;
         match r {
@@ -144,7 +149,7 @@ impl L {
     }
 }
 
-fn lock(nonce: u64, from: u8, to: u8, amount: u64, id: [u8; 32]) -> Op {
+pub(super) fn lock(nonce: u64, from: u8, to: u8, amount: u64, id: [u8; 32]) -> Op {
     let op = Op::TransferLock {
         transfer_nonce: id,
         source_deposit_id: dep(from),
@@ -162,7 +167,7 @@ fn lock(nonce: u64, from: u8, to: u8, amount: u64, id: [u8; 32]) -> Op {
     sign_op(op, &kp(from).secret_key()).unwrap()
 }
 
-fn params(o: &Op) -> serde_json::Value {
+pub(super) fn params(o: &Op) -> serde_json::Value {
     let Op::TransferLock {
         transfer_nonce,
         source_deposit_id,

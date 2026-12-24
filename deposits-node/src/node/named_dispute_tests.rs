@@ -49,12 +49,23 @@ impl Spread {
     /// The same, where the members `behind` hold the chain only to `low`, and so does the relay:
     /// the operator has kept the finished credit from them.
     pub async fn with_behind(behind: &[usize]) -> Spread {
+        Self::on_a_relay(behind, |_| {}).await
+    }
+
+    /// The same, `prepare` having had the relay's url before anything was published to it.
+    pub async fn on_a_relay(behind: &[usize], prepare: impl FnOnce(&str)) -> Spread {
+        Self::of_parity(2, behind, prepare).await
+    }
+
+    /// The same, its members' keys all of the parity byte `parity`.
+    pub async fn of_parity(parity: u8, behind: &[usize], prepare: impl FnOnce(&str)) -> Spread {
         // A ledger and coins of its own each time: what a node published, what it excused and what it
         // found of a pledge are remembered by txid for the whole process, and two equal worlds would
         // answer for each other.
         static WORLDS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
         let n = WORLDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let net = TestNet::new(1010).await;
+        prepare(&net.relay);
         net.chain
             .world
             .store(n, std::sync::atomic::Ordering::Relaxed);
@@ -62,7 +73,7 @@ impl Spread {
         // of even keys, the only ones a cl-deposits node has (confiscation_proposal.json)
         for seed in 10.. {
             let m = net.node(seed).await;
-            if m.pk().serialize()[0] == 2 {
+            if m.pk().serialize()[0] == parity {
                 ms.push(m);
             }
             if ms.len() == 3 {
@@ -550,10 +561,20 @@ pub(super) async fn judged(s: &Spread, judge: &TestNode, tx: &Transaction, h: u3
     let chain = n.wallet.chain_backend();
     let net = bitcoin::Network::Regtest;
     use super::confiscation_rebuild::{rebuild_matching, rebuild_matching_manifest};
-    (
-        rebuild_matching_manifest(&*chain, &s.chain.id, net, tx, Some(h), &named).is_ok(),
-        rebuild_matching(&*chain, &s.chain.id, &ups, net, tx, Some(h), &grounds).is_ok(),
-    )
+    let by_name = rebuild_matching_manifest(&*chain, &s.chain.id, net, tx, Some(h), &named);
+    let by_scope = rebuild_matching(&*chain, &s.chain.id, &ups, net, tx, Some(h), &grounds);
+    if by_name.is_err() || by_scope.is_err() {
+        // why, where a test fails on it
+        eprintln!(
+            "not excused: {} updates read, {} manifests, {} named; by name {:?}; by scope {:?}",
+            ups.len(),
+            manifests.len(),
+            named.len(),
+            by_name.as_ref().err(),
+            by_scope.as_ref().err()
+        );
+    }
+    (by_name.is_ok(), by_scope.is_ok())
 }
 
 /// An event `by` publishes: a manifest of `arms` as a Challenge Answer.
@@ -1613,7 +1634,8 @@ async fn settled(s: &Spread, judge: &TestNode, tx: &Transaction, h: u32) -> Opti
 }
 
 /// Whether a lapsed challenge of `tx`, the confiscation confirmed at `h`, convicts `signer`: what
-/// any node makes of the proof that a lapse publishes against each of its signers.
+/// any node makes of the proof that a lapse publishes against each of its signers. One without an anchor
+/// needs no challenge.
 pub(super) async fn convicts(
     s: &Spread,
     judge: &TestNode,
@@ -1624,11 +1646,12 @@ pub(super) async fn convicts(
     use deposits_core::fraud::{FraudBroadcast, FraudEvidence, FraudProof, FraudProofType};
     use deposits_core::TlvEncode;
     let challenger = kp(181);
+    let anchor = deposits_core::tapscript_reserves::anchor_of(tx);
     let mut own = Chain::open(&challenger, "bcrt1qchallenger", 0, 0);
     let challenge = LedgerOperation::QuorumChallenge {
         challenged_ledger_id: s.chain.id,
         challenged_txid: tx.compute_txid().to_byte_array(),
-        challenged_anchor: deposits_core::tapscript_reserves::anchor_of(tx).unwrap(),
+        challenged_anchor: anchor.unwrap_or_default(),
     };
     own.push(&challenger, challenge, h, &[]);
     let qb = s.chain.updates.iter().rfind(|u| {
@@ -1660,8 +1683,8 @@ pub(super) async fn convicts(
             spend_tx_hex: bitcoin::consensus::encode::serialize_hex(tx),
             spend_block_hash: FakeChain::hash_at(h),
             prevouts: tx.input.iter().map(spent).collect(),
-            challenge_update: Some(hex::encode(own.updates[1].tlv_encode())),
-            lapse_block_hash: Some(FakeChain::hash_at(h + 79)),
+            challenge_update: anchor.map(|_| hex::encode(own.updates[1].tlv_encode())),
+            lapse_block_hash: anchor.map(|_| FakeChain::hash_at(h + 79)),
         },
     };
     let broadcast = FraudBroadcast {
@@ -1756,10 +1779,16 @@ async fn a_ground_the_judge_cannot_judge_is_no_verdict() {
 
 /// `tx` paying one satoshi less, signed anew by whoever signed it: a theft its signers really made.
 pub(super) fn resigned(s: &Spread, tx: &Transaction) -> Transaction {
+    let less = |t: &mut Transaction| t.output[0].value -= bitcoin::Amount::from_sat(1);
+    resigned_as(s, tx, less)
+}
+
+/// `tx` as `change` makes it, signed anew by whoever signed it.
+fn resigned_as(s: &Spread, tx: &Transaction, change: impl Fn(&mut Transaction)) -> Transaction {
     use bitcoin::sighash::{Prevouts, SighashCache, TapSighashType};
     use bitcoin::taproot::{LeafVersion, TapLeafHash};
     let mut theft = tx.clone();
-    theft.output[0].value -= bitcoin::Amount::from_sat(1);
+    change(&mut theft);
     let at = (tx.input.iter())
         .position(|i| i.previous_output == s.vault)
         .unwrap();
@@ -1806,6 +1835,267 @@ pub(super) fn resigned(s: &Spread, tx: &Transaction) -> Transaction {
     witness.push(&stack[n - 1]);
     theft.input[at].witness = witness;
     theft
+}
+
+/// DEP-06 §"Arm-and-reveal forfeiture" has a punitive confiscation pay each armer a share, and
+/// `recovery confiscate` builds one. No node does, and no judge reads one: whoever signs it is convicted.
+/// At the tier where one signature is enough, that command needs nobody else's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_confiscation_that_pays_armer_shares_convicts_its_signers() {
+    use deposits_core::tapscript_reserves::build_armer_share_output;
+    let s = Spread::new().await;
+    for i in 0..3 {
+        s.dispute(i, s.tip).await;
+    }
+    s.settle().await;
+    let (honest, _) = s.confiscate(0).await;
+    let ctx = s.ms[0].node.lottery_context(&s.id).await.unwrap();
+    let owed = bitcoin::Amount::from_sat(8_000);
+    let shares = |t: &mut Transaction| {
+        let (n, fee) = (ctx.participants.len() as u64, 400);
+        let each = ((RES + COL) / 1000 - fee - owed.to_sat()) / n;
+        t.output.truncate(1);
+        t.output[0].value = owed;
+        for (_, p) in &ctx.participants {
+            let net = bitcoin::Network::Regtest;
+            let (voters, of) = (&ctx.recovery_voters, ctx.recovery_threshold);
+            let o =
+                build_armer_share_output(&p.pubkey, &p.commitment_hash, voters, of, net).unwrap();
+            t.output.push(bitcoin::TxOut {
+                value: bitcoin::Amount::from_sat(each),
+                script_pubkey: o.script_pubkey(),
+            });
+        }
+    };
+    let tx = resigned_as(&s, &honest, shares);
+    s.net.chain.swap(&honest, &tx);
+    let h = s.net.chain.tip();
+    let judge = s.net.node(77).await;
+    assert!(!s.excused(&judge, &tx, h).await);
+    for m in &s.ms {
+        assert!(convicts(&s, &judge, &tx, h, m).await);
+    }
+}
+
+/// `reserves spend` (dangerous-testing only) builds its spend with `ReservesSpendBuilder`: the vault
+/// alone, to an address and splits, with no anchor. Whoever signs one is convicted, with no challenge to
+/// answer: that is why the command is not in a release build.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reserves_spend_to_an_address_convicts_its_signers() {
+    use deposits_core::tapscript_reserves::{anchor_of, ReservesSpendBuilder, SpendTxParams};
+    let s = Spread::new().await;
+    for i in 0..3 {
+        s.dispute(i, s.tip).await;
+    }
+    s.settle().await;
+    let (honest, _) = s.confiscate(0).await;
+    let confirmed = s.net.chain.confirmed();
+    let (from, _) = (confirmed.iter())
+        .find(|(t, _)| t.compute_txid() == s.vault.txid)
+        .unwrap();
+    let address = |seed: u8| {
+        let key = bitcoin::PublicKey::new(kp(seed).public_key());
+        let key = bitcoin::CompressedPublicKey::try_from(key).unwrap();
+        bitcoin::Address::p2wpkh(&key, bitcoin::Network::Regtest).script_pubkey()
+    };
+    let params = SpendTxParams {
+        reserves_outpoint: s.vault,
+        reserves_amount: from.output[s.vault.vout as usize].value.to_sat(),
+        destination_script: address(191),
+        splits: vec![(address(192), 12_000), (address(193), 12_000)],
+        fee_rate_sat_vbyte: 2,
+        lock_time: honest.lock_time.to_consensus_u32(),
+    };
+    let mut shaped =
+        ReservesSpendBuilder::build_spend_transaction(&params, &Default::default()).unwrap();
+    let at = (honest.input.iter())
+        .position(|i| i.previous_output == s.vault)
+        .unwrap();
+    shaped.input[0].witness = honest.input[at].witness.clone();
+    let tx = resigned_as(&s, &shaped, |_| {});
+    assert_eq!((tx.input.len(), anchor_of(&tx)), (1, None));
+    s.net.chain.swap(&honest, &tx);
+    let h = s.net.chain.tip();
+    let judge = s.net.node(78).await;
+    assert!(!s.excused(&judge, &tx, h).await);
+    for m in &s.ms {
+        assert!(convicts(&s, &judge, &tx, h, m).await);
+    }
+}
+
+/// A theft on its face (no anchor) by members whose own ledgers nobody advertised and the watcher does
+/// not hold: it is proven against the ledger the vault's own `QuorumAddMember` seated each signer with
+/// (regtest 2026-12-22: every member saw such a theft and none proved it, and the owed record was
+/// counted complete with nothing sent).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_theft_is_proven_against_the_ledger_its_signer_was_seated_with() {
+    let s = Spread::new().await;
+    for i in 0..3 {
+        s.dispute(i, s.tip).await;
+    }
+    s.mine(1);
+    let (tx, h) = s.confiscate(0).await;
+    let theft = resigned_as(&s, &tx, |t| t.output.truncate(1));
+    assert_eq!(deposits_core::tapscript_reserves::anchor_of(&theft), None);
+    s.net.chain.swap(&tx, &theft);
+    let w = s.net.node(79).await;
+    w.hold(&s.chain);
+    *w.node.vault_scanned.lock().unwrap() = Some(h - 1);
+    let nodes: Vec<&TestNode> = s.ms.iter().chain([&w]).collect();
+    for _ in 0..3 {
+        s.net.mine(10, &nodes);
+        w.node.drive_vault_watch().await;
+    }
+    use nostr_sdk::{Filter, Kind};
+    let proofs = Filter::new().kind(Kind::Custom(deposits_nostr::KIND_FRAUD_PROOF));
+    let wait = Some(std::time::Duration::from_secs(5));
+    let got = w
+        .node
+        .nostr
+        .client()
+        .fetch_events(vec![proofs], wait)
+        .await
+        .unwrap();
+    let mut against: Vec<String> = got
+        .iter()
+        .filter_map(|e| serde_json::from_str::<serde_json::Value>(&e.content).ok())
+        .filter_map(|v| v["proof"]["ledger_id"].as_str().map(String::from))
+        .collect();
+    against.sort();
+    let mut seated: Vec<String> = (s.ms.iter())
+        .map(|m| hex::encode(Chain::open(&m.kp, "bcrt1qown", 0, 0).id))
+        .collect();
+    seated.sort();
+    assert_eq!(
+        against, seated,
+        "one proof against each signer's seated ledger"
+    );
+    // a signer of whom no ledger is known: its theft stays owed, never reported with nothing sent
+    let key = super::vault_watch::vault_spend_key(&s.id, &theft);
+    let owed = (w.node.owed_vault_spends.lock().unwrap().get(&key).cloned()).expect("owed");
+    let mut stranger = owed.theft().unwrap();
+    stranger.signers = vec![kp(222).x_only_public_key().0];
+    let mut published = std::collections::BTreeSet::new();
+    let complete = w
+        .node
+        .report_vault_spend(&stranger, &mut published, None)
+        .await;
+    assert!(!complete && published.is_empty());
+}
+
+/// What a theft costs a member whose own vault's quorum has lapsed, the usual case on signet (where the
+/// ledger a member is seated with has no quorum at all, and the vaults it operates are found by their
+/// advertisements). The proof reaches that vault's members, who still hold keys in its script: alive, joined
+/// and with a coin to pledge each, they confiscate it. Nothing else makes a theft cost its signer anything
+/// (a member's stake is not checked when it is seated: docs/ADVERSARIAL.md).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_theft_costs_its_signer_the_vault_its_lapsed_quorum_confiscates() {
+    let s = Spread::new().await;
+    for i in 0..3 {
+        s.dispute(i, s.tip).await;
+    }
+    s.mine(1);
+    let (tx, h) = s.confiscate(0).await;
+    // member 0's own vault, guarded by three others; its quorum lapsed ten blocks ago
+    let mut guards = Vec::new();
+    for seed in 150..153 {
+        guards.push(s.net.node(seed).await);
+    }
+    let quorum: Vec<(Keypair, String)> = (guards.iter())
+        .map(|g| (g.kp, hex::encode(Chain::open(&g.kp, "bcrt1qown", 0, 0).id)))
+        .collect();
+    let thief = &s.ms[0];
+    let lapsed = s.net.chain.tip() - 10;
+    let own = with_vault(&s.net, &thief.kp, "bcrt1qthief", &quorum, lapsed, RES, COL);
+    let own_id = hex::encode(own.id);
+    for g in &guards {
+        g.hold(&own);
+        let join = LedgerOperation::QuorumJoin {
+            operator_id: own.opener,
+            ledger_id: own_id.clone(),
+            membership_expires: 9000,
+        };
+        let mut theirs = Chain::open(&g.kp, "bcrt1qown", 0, 0);
+        theirs.push(&g.kp, join, 1000, &[]);
+        g.hold(&theirs);
+    }
+    for g in guards.iter_mut() {
+        g.start().await;
+    }
+    let ad = crate::nostr::LedgerAdvertisement::new(
+        own_id.clone(),
+        thief.pk().to_string(),
+        String::new(),
+        "regtest".into(),
+    );
+    (thief.node.nostr.publish_ledger_advertisement(&ad).await).unwrap();
+    // the theft, and a watcher that holds the vault it took
+    let theft = resigned_as(&s, &tx, |t| t.output.truncate(1));
+    s.net.chain.swap(&tx, &theft);
+    let w = s.net.node(79).await;
+    w.hold(&s.chain);
+    *w.node.vault_scanned.lock().unwrap() = Some(h - 1);
+    let mut nodes: Vec<&TestNode> = s.ms.iter().chain([&w]).collect();
+    nodes.extend(guards.iter());
+    for _ in 0..3 {
+        s.net.mine(10, &nodes);
+        w.node.drive_vault_watch().await;
+    }
+    use nostr_sdk::{Filter, Kind};
+    let proofs = Filter::new().kind(Kind::Custom(deposits_nostr::KIND_FRAUD_PROOF));
+    let wait = Some(std::time::Duration::from_secs(5));
+    let got = w
+        .node
+        .nostr
+        .client()
+        .fetch_events(vec![proofs], wait)
+        .await
+        .unwrap();
+    let against_own: Vec<deposits_core::fraud::FraudBroadcast> = got
+        .iter()
+        .filter_map(|e| {
+            serde_json::from_str::<deposits_core::fraud::FraudBroadcast>(&e.content).ok()
+        })
+        .filter(|b| b.proof.ledger_id == own_id)
+        .collect();
+    assert_eq!(
+        against_own.len(),
+        1,
+        "one proof against the thief's own vault"
+    );
+    // its guards take the proof, enter and arm on it, and confiscate
+    for g in &guards {
+        s.net.chain.fund(g.script(), 70_000_000);
+    }
+    s.net.mine(1, &nodes);
+    for g in &guards {
+        g.node
+            .handle_fraud_proof(crate::nostr::FraudProofEvent {
+                broadcast: against_own[0].clone(),
+                event_id: "0".repeat(64),
+                sender: "0".repeat(64),
+            })
+            .await;
+    }
+    let entered = (guards.iter())
+        .filter(|g| g.node.handler.find_our_fork(&own_id).is_some())
+        .count();
+    s.net.mine(7, &nodes);
+    let vault = super::vault_watch::current_vault(&own.updates).unwrap().0;
+    assert_eq!(entered, 3);
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    while s.net.chain.spender(vault).is_none() && std::time::Instant::now() < until {
+        for g in &guards {
+            g.node.initiate_confiscations().await;
+            g.node.collect_confiscation_signatures().await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    }
+    let spent = s.net.chain.spender(vault);
+    assert!(
+        spent.is_some(),
+        "its lapsed quorum confiscates the thief's own vault"
+    );
 }
 
 /// DEP-03 §Signing: a voter signs only after the arm window closes, as it counts it. Its builder's own
@@ -2587,7 +2877,7 @@ async fn an_update_the_operator_signs_alone_stops_no_confiscation() {
     s.settle().await;
     // what a ruleset whose entries need no grounds asks for
     let found = s.ms[1].node.fetch_quorum_expired_inline_evidence(&s.id);
-    assert!(found.await.is_some());
+    assert!(found.await.unwrap().is_some());
     let (tx, h) = s.confiscate(0).await;
     assert_eq!(tx.lock_time.to_consensus_u32(), 0, "by its majority");
     let judge = s.net.node(77).await;
@@ -2619,7 +2909,7 @@ async fn entries_a_few_blocks_ahead_are_waited_for_in_both() {
 
 /// Every member reveals, and the one the draw picks never claims: its machine is gone, or its coin is.
 /// Who the draw picked, and the confiscation and its height.
-async fn unclaimed(s: &Spread) -> (usize, Transaction, u32) {
+pub(super) async fn unclaimed(s: &Spread) -> (usize, Transaction, u32) {
     for i in 0..3 {
         s.dispute(i, s.tip).await;
     }
@@ -2712,6 +3002,261 @@ async fn a_lottery_its_winner_cannot_claim_is_armed_again() {
         }
         assert!(claimed, "{coin_gone}");
     }
+}
+
+/// The watch behind by hundreds of blocks (an outage, or blocks mined at once) reads them in one
+/// pass, not 50 a pass: on regtest a theft 720 blocks back waited 850 s (2026-12-22).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_theft_deep_in_a_long_catch_up_is_found_in_one_pass() {
+    let s = Spread::new().await;
+    for i in 0..3 {
+        s.dispute(i, s.tip).await;
+    }
+    s.mine(1);
+    let (tx, h) = s.confiscate(0).await;
+    let theft = resigned_as(&s, &tx, |t| t.output.truncate(1));
+    s.net.chain.swap(&tx, &theft);
+    let w = s.net.node(79).await;
+    w.hold(&s.chain);
+    *w.node.vault_scanned.lock().unwrap() = Some(h - 300);
+    s.net.mine(400, &[&w]);
+    w.node.drive_vault_watch().await;
+    let key = super::vault_watch::vault_spend_key(&s.id, &theft);
+    assert!(
+        w.node.owed_vault_spends.lock().unwrap().contains_key(&key),
+        "the theft 300 blocks into the gap is owed after one pass"
+    );
+}
+
+/// Behind by hundreds of blocks with every vault unspent, the watch moves to the tip without reading
+/// a block: the vaults themselves say nothing in them is ours. Shown on a chain that gives no block.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_catch_up_over_unspent_vaults_reads_no_block() {
+    let s = Spread::new().await;
+    let w = s.net.node(79).await;
+    w.hold(&s.chain);
+    let start = s.net.chain.tip();
+    *w.node.vault_scanned.lock().unwrap() = Some(start);
+    s.net.mine(400, &[&w]);
+    (s.net.chain.blind).store(true, std::sync::atomic::Ordering::Relaxed);
+    w.node.drive_vault_watch().await;
+    let scanned = *w.node.vault_scanned.lock().unwrap();
+    assert_eq!(
+        scanned,
+        Some(s.net.chain.tip() - 3),
+        "caught up to the grace depth"
+    );
+    let marks = w.node.vault_scan_marks.lock().unwrap().clone();
+    assert!(marks.at.is_some(), "the block it stopped at is marked");
+}
+
+/// A reorganisation below the scan height puts a theft where the honest spend was. The watch had read
+/// those blocks, and never read them again: it now sees that the block it read is gone, and rereads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_theft_a_reorganisation_puts_below_the_scan_is_found() {
+    let s = Spread::new().await;
+    for i in 0..3 {
+        s.dispute(i, s.tip).await;
+    }
+    s.mine(1);
+    let (tx, h) = s.confiscate(0).await;
+    let w = s.net.node(79).await;
+    w.hold(&s.chain);
+    *w.node.vault_scanned.lock().unwrap() = Some(h - 1);
+    for _ in 0..2 {
+        s.net.mine(10, &[&w]);
+        w.node.drive_vault_watch().await;
+    }
+    assert!(w.node.vault_scanned.lock().unwrap().unwrap() > h + 5);
+    assert!(
+        w.node.owed_vault_spends.lock().unwrap().is_empty(),
+        "the confiscation is no theft"
+    );
+    // the honest spend is reorganised out, and a theft confirms in its place
+    let theft = resigned_as(&s, &tx, |t| t.output.truncate(1));
+    s.net.chain.forget(tx.compute_txid());
+    s.net.chain.reorg(h, Some(theft.clone()));
+    s.net.mine(1, &[&w]);
+    w.node.drive_vault_watch().await;
+    let key = super::vault_watch::vault_spend_key(&s.id, &theft);
+    assert!(
+        w.node.owed_vault_spends.lock().unwrap().contains_key(&key),
+        "the theft the reorganisation confirmed below the scan height is owed"
+    );
+}
+
+/// The watch's truth is the outpoint (review 2026-12-22): a reorganisation forty blocks deep, deeper than
+/// the scan goes back after one, puts a theft of a vault the watch saw unspent below its scan height.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_theft_a_deep_reorganisation_puts_below_the_scan_is_found() {
+    let s = Spread::new().await;
+    for i in 0..3 {
+        s.dispute(i, s.tip).await;
+    }
+    s.mine(1);
+    let (tx, _) = s.confiscate(0).await;
+    // the vault unspent again: the confiscation never happened on this chain
+    s.net.chain.forget(tx.compute_txid());
+    let w = s.net.node(78).await;
+    w.hold(&s.chain);
+    *w.node.vault_scanned.lock().unwrap() = Some(s.net.chain.tip() - 4);
+    s.net.mine(2, &[&w]);
+    w.node.drive_vault_watch().await;
+    assert!(
+        w.node.vault_scan_marks.lock().unwrap().seen.contains_key(&format!("{}:{}", s.vault.txid, s.vault.vout)),
+        "the watch saw the vault unspent"
+    );
+    s.net.mine(45, &[&w]);
+    w.node.drive_vault_watch().await;
+    let theft = resigned_as(&s, &tx, |t| t.output.truncate(1));
+    s.net.chain.reorg(s.net.chain.tip() - 40, Some(theft.clone()));
+    for _ in 0..3 {
+        s.net.mine(1, &[&w]);
+        w.node.drive_vault_watch().await;
+    }
+    let key = super::vault_watch::vault_spend_key(&s.id, &theft);
+    assert!(
+        w.node.owed_vault_spends.lock().unwrap().contains_key(&key),
+        "the theft forty blocks below the scan height is owed"
+    );
+}
+
+/// The reviewer's other cases, by whole nodes (review 2026-12-22): a vault the watch saw unspent is
+/// stolen in a block it never reads right. `how`: the chain reorganises to a shorter one and grows
+/// again; the backend answers the theft's block empty once; or the watcher learns of the ledger only
+/// after its scan passed the theft (it joined late, and never saw the vault unspent).
+async fn theft_the_scan_misses(how: &str) {
+    let s = Spread::new().await;
+    for i in 0..3 {
+        s.dispute(i, s.tip).await;
+    }
+    s.mine(1);
+    let (tx, _) = s.confiscate(0).await;
+    s.net.chain.forget(tx.compute_txid());
+    let w = s.net.node(77).await;
+    let theft = resigned_as(&s, &tx, |t| t.output.truncate(1));
+    if how == "esplora" || how == "wrong" {
+        // a backend that scans no block: it names each vault's spender
+        s.net.chain.no_scans.store(true, std::sync::atomic::Ordering::Relaxed);
+        if how == "wrong" {
+            // review 2026-12-22: it names, once, a confirmed transaction that does not spend the vault
+            let out = || bitcoin::TxOut { value: bitcoin::Amount::from_sat(5_000), script_pubkey: bitcoin::ScriptBuf::new() };
+            let tx = |input: Vec<bitcoin::TxIn>| bitcoin::Transaction {
+                version: bitcoin::transaction::Version::TWO,
+                lock_time: bitcoin::absolute::LockTime::ZERO,
+                input,
+                output: vec![out()],
+            };
+            let coin = s.net.chain.confirm(tx(Vec::new()));
+            let wrong = tx(vec![bitcoin::TxIn { previous_output: bitcoin::OutPoint::new(coin, 0), ..Default::default() }]);
+            s.net.chain.confirm(wrong.clone());
+            *s.net.chain.wrong_spender.lock().unwrap() = Some((s.vault, wrong));
+        }
+        w.hold(&s.chain);
+        *w.node.vault_scanned.lock().unwrap() = Some(s.net.chain.tip() - 4);
+        s.net.mine(2, &[&w]);
+        w.node.drive_vault_watch().await;
+        s.net.mine(1, &[&w]);
+        s.net.chain.confirm(theft.clone());
+        s.net.mine(4, &[&w]);
+    } else if how == "joined" {
+        s.net.chain.confirm(theft.clone());
+        s.net.mine(10, &[&w]);
+        *w.node.vault_scanned.lock().unwrap() = Some(s.net.chain.tip() - 3);
+        w.node.drive_vault_watch().await; // it holds no ledger yet: the scan passes the theft
+        w.hold(&s.chain);
+    } else {
+        w.hold(&s.chain);
+        *w.node.vault_scanned.lock().unwrap() = Some(s.net.chain.tip() - 4);
+        s.net.mine(2, &[&w]);
+        w.node.drive_vault_watch().await;
+        let tip = s.net.chain.tip();
+        match how {
+            "short" => {
+                // a chain 6 blocks shorter, forking 40 below the old tip with the theft 35 below it, then
+                // longer again (forking within the 30 blocks a reorganisation reads again, the mark caught it)
+                s.net.mine(40, &[&w]);
+                w.node.drive_vault_watch().await;
+                let tip = s.net.chain.tip();
+                s.net.chain.shorten(tip - 40, tip - 6);
+                s.net.chain.confirm_at(theft.clone(), tip - 35);
+                w.node.drive_vault_watch().await;
+                s.net.chain.short.store(false, std::sync::atomic::Ordering::Relaxed);
+                s.net.mine(10, &[&w]);
+            }
+            _ => {
+                s.net.mine(1, &[&w]);
+                s.net.chain.confirm(theft.clone());
+                let at = s.net.chain.tip();
+                s.net.chain.lies.lock().unwrap().insert(at);
+                s.net.mine(4, &[&w]);
+            }
+        }
+    }
+    for _ in 0..3 {
+        w.node.drive_vault_watch().await;
+        s.net.mine(1, &[&w]);
+    }
+    let key = super::vault_watch::vault_spend_key(&s.id, &theft);
+    assert!(w.node.owed_vault_spends.lock().unwrap().contains_key(&key), "{how}: the theft is owed");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_theft_on_a_chain_shorter_than_the_scan_is_found() {
+    theft_the_scan_misses("short").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_theft_the_backend_answered_empty_once_is_found() {
+    theft_the_scan_misses("lie").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_theft_is_found_by_a_member_whose_backend_scans_no_block() {
+    theft_the_scan_misses("esplora").await;
+}
+
+/// Review 2026-12-22: one cursor served both, and every vault newly learned of lowered it, so an
+/// upgraded node read years of blocks back before it judged a theft at the tip. The read-back goes
+/// beside the live watch, on its own budget: a theft at the tip is judged within a pass or two.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_upgraded_node_judges_a_theft_at_the_tip_while_it_reads_back() {
+    let s = Spread::new().await;
+    for i in 0..3 {
+        s.dispute(i, s.tip).await;
+    }
+    s.mine(1);
+    let (tx, _) = s.confiscate(0).await;
+    s.net.chain.forget(tx.compute_txid());
+    let theft = resigned_as(&s, &tx, |t| t.output.truncate(1));
+    let w = s.net.node(79).await;
+    // an old ledger, its QuorumBegin 600 blocks down, on a node from before the vault was known; a
+    // theft at the tip
+    s.net.mine(600, &[&w]);
+    w.hold(&s.chain);
+    s.net.chain.confirm(theft.clone());
+    s.net.mine(4, &[&w]);
+    *w.node.vault_scan_budget.lock().unwrap() = std::time::Duration::ZERO; // one chunk a pass, each
+    *w.node.vault_scanned.lock().unwrap() = Some(s.net.chain.tip() - 8);
+    let key = super::vault_watch::vault_spend_key(&s.id, &theft);
+    for _ in 0..2 {
+        w.node.drive_vault_watch().await;
+    }
+    assert!(w.node.owed_vault_spends.lock().unwrap().contains_key(&key), "the theft at the tip is owed");
+    let back = w.node.vault_scan_marks.lock().unwrap().readback;
+    assert!(back.is_some_and(|(n, l)| l - n > 400), "and the read-back from its QuorumBegin goes on: {back:?}");
+}
+
+/// The backend names a spender that does not spend the vault: it is no spend of it, and the vault is
+/// asked for again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_theft_is_found_when_the_backend_named_a_wrong_spender_once() {
+    theft_the_scan_misses("wrong").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_theft_before_the_watcher_learned_of_the_vault_is_found() {
+    theft_the_scan_misses("joined").await;
 }
 
 /// The drawn winner comes back once the others have armed again: while their window is open (and arms
@@ -3284,6 +3829,184 @@ async fn a_proposer_asks_again_when_its_voters_said_they_sign() {
     );
 }
 
+/// A copy of any update with its operator key's parity byte flipped verifies (the signature is over
+/// the x-only key) and anyone makes one from public data. In cl-deposits one such copy on the relay
+/// made a judge convict an honest confiscation's signer (review 2026-12-22, found by a peer agent).
+/// Here: the verdict and a lapsed challenge, each with one copy more on the relay; the copies dated
+/// after the originals (so a newest-first relay gives them first) and before them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_parity_copy_on_the_relay_convicts_no_signer() {
+    for dated in [None, Some(1u64)] {
+        parity_copies_dated(dated).await;
+    }
+}
+
+async fn parity_copies_dated(dated: Option<u64>) {
+    let s = Spread::new().await;
+    for i in 0..3 {
+        s.dispute(i, s.tip).await;
+    }
+    s.mine(1);
+    let (tx, h) = s.confiscate(0).await;
+    let judge = s.net.node(77).await;
+    assert_eq!(judged(&s, &judge, &tx, h).await.0, true, "excused, with nothing added");
+    let ups = judge.node.fetch_settled_updates(&s.id).await;
+    let flip = |k: &bitcoin::secp256k1::PublicKey| {
+        let mut b = k.serialize();
+        b[0] ^= 1;
+        bitcoin::secp256k1::PublicKey::from_slice(&b).unwrap()
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut found = Vec::new();
+    for (n, u) in ups.iter().enumerate() {
+        let kind = deposits_core::TlvDecode::tlv_decode(&u.message)
+            .map(|o: LedgerOperation| format!("{o:?}").split([' ', '{', '(']).next().unwrap().to_string())
+            .unwrap_or_default();
+        if !seen.insert((kind.clone(), u.operator_id)) {
+            continue;
+        }
+        let mut c = u.clone();
+        c.operator_id = flip(&u.operator_id);
+        assert!(c.verify_authentic().is_ok(), "a parity copy verifies");
+        s.ms[0].node.nostr.broadcast_ledger_update_at(&c, dated).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let j = s.net.node(90 + n as u8).await;
+        let excused = settled(&s, &j, &tx, h).await;
+        let convicted = convicts(&s, &j, &tx, h, &s.ms[0]).await;
+        eprintln!("PARITY dated {dated:?} seq {} {kind} by {}: verdict {excused:?}, a signer convicted {convicted}", u.sequence_number, &u.operator_id.to_string()[..8]);
+        if convicted || excused != Some(true) {
+            found.push(format!("seq {} {kind}: {excused:?} {convicted}", u.sequence_number));
+        }
+    }
+    assert!(found.is_empty(), "copies that changed the verdict: {found:?}");
+}
+
+/// An update whose operation does not decode is no entry, arm, QuorumBegin or anything else: one a
+/// member signs at the sequence of its own arm, beside another member's entry, left that member's arm
+/// out of cl-deposits' rebuild (review 2026-12-23). Here: one of each member's, beside each update
+/// of the dispute's kinds, and the verdict and the lapsed challenge are unchanged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_update_that_does_not_decode_is_nothing_to_a_judge() {
+    let s = Spread::new().await;
+    for i in 0..3 {
+        s.dispute(i, s.tip).await;
+    }
+    s.mine(1);
+    let (tx, h) = s.confiscate(0).await;
+    let judge = s.net.node(77).await;
+    assert_eq!(settled(&s, &judge, &tx, h).await, Some(true), "excused, with nothing added");
+    let ups = judge.node.fetch_settled_updates(&s.id).await;
+    let secp = bitcoin::secp256k1::Secp256k1::new();
+    let mut n = 0u8;
+    for like in ups.iter().filter(|u| {
+        use deposits_core::vault_spend::{op_is, DISPUTE_ACQUIRE, DISPUTE_ENTER, QUORUM_BEGIN};
+        op_is(&u.message, DISPUTE_ENTER) || op_is(&u.message, QUORUM_BEGIN) || op_is(&u.message, DISPUTE_ACQUIRE) || op_is(&u.message, 57)
+    }) {
+        for m in &s.ms {
+            let mut u = like.clone();
+            u.operator_id = m.pk();
+            u.cosignatures.clear();
+            u.message.truncate(6.min(u.message.len() - 1));
+            assert!(deposits_core::TlvDecode::tlv_decode(&u.message).map(|_: LedgerOperation| ()).is_err());
+            u.content_hash = u.compute_hash();
+            u.operator_signature = secp
+                .sign_schnorr_no_aux_rand(&bitcoin::secp256k1::Message::from_digest(u.operator_digest()), &m.kp)
+                .serialize();
+            s.publish(m, &u).await;
+            n += 1;
+        }
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let j = s.net.node(120).await;
+    assert_eq!(settled(&s, &j, &tx, h).await, Some(true), "excused, with {n} that do not decode");
+    assert!(!convicts(&s, &j, &tx, h, &s.ms[0]).await, "and no signer convicted");
+}
+
+/// Review 2026-12-23 (adversarial): poisoning the naming one_per_update scores by. A stranger's own
+/// LedgerOpen at seq 0 under the ledger's id names itself; its QuorumAddMembers then name the FLIPPED
+/// form of every key on the ledger. Copies naming flipped keys then score as the originals do, and the
+/// tie goes to the least encoding: for a key whose real form is 03.., the 02.. copy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stranger_naming_the_flipped_forms_changes_no_verdict() {
+    for variant in ["clean", "copies only", "stranger only", "both"] {
+    let s = Spread::new().await;
+    for i in 0..3 {
+        s.dispute(i, s.tip).await;
+    }
+    s.mine(1);
+    let (tx, h) = s.confiscate(0).await;
+    let judge = s.net.node(77).await;
+    let all = judge.node.nostr.fetch_ledger_updates_range(&s.id, 0, u64::MAX).await.unwrap();
+    let flip = |k: &bitcoin::secp256k1::PublicKey| {
+        let mut b = k.serialize();
+        b[0] ^= 1;
+        bitcoin::secp256k1::PublicKey::from_slice(&b).unwrap()
+    };
+    let mut keys: Vec<bitcoin::secp256k1::PublicKey> = Vec::new();
+    for u in &all {
+        for k in std::iter::once(u.operator_id).chain(u.cosignatures.iter().map(|c| c.cosigner_pubkey)) {
+            if !keys.contains(&k) {
+                keys.push(k);
+            }
+        }
+    }
+    println!("REVIEW keys on the ledger: {} ({} with prefix 03)", keys.len(), keys.iter().filter(|k| k.serialize()[0] == 3).count());
+    // the stranger's seq-0 LedgerOpen under the ledger's id, and a QuorumAddMember per flipped key
+    let stranger = kp(199);
+    let mut theirs = Chain { id: s.chain.id, opener: stranger.public_key(), reserves: String::new(), updates: Vec::new() };
+    let mut open = <LedgerOperation as deposits_core::TlvDecode>::tlv_decode(&s.chain.updates[0].message).unwrap();
+    if let LedgerOperation::LedgerOpen { operator_id, .. } = &mut open {
+        *operator_id = stranger.public_key();
+    }
+    theirs.push(&stranger, open, 1, &[]);
+    let qam = s.chain.updates.iter().find_map(|u| match <LedgerOperation as deposits_core::TlvDecode>::tlv_decode(&u.message) {
+        Ok(o @ LedgerOperation::QuorumAddMember { .. }) => Some(o),
+        _ => None,
+    }).unwrap();
+    for k in &keys {
+        let mut o = qam.clone();
+        if let LedgerOperation::QuorumAddMember { quorum_member, .. } = &mut o {
+            *quorum_member = flip(k);
+        }
+        theirs.push(&stranger, o, 1, &[]);
+    }
+    let copies: Vec<SignedLedgerUpdate> = all.iter().filter_map(|u| {
+        let mut c = u.clone();
+        c.operator_id = flip(&u.operator_id);
+        for x in c.cosignatures.iter_mut() { x.cosigner_pubkey = flip(&x.cosigner_pubkey); }
+        (c.verify_authentic().is_ok() && c.chain_hash() == u.chain_hash()).then_some(c)
+    }).chain(all.iter().filter_map(|u| {
+        let mut c = u.clone();
+        c.operator_id = flip(&u.operator_id);
+        (c.verify_authentic().is_ok() && c.chain_hash() == u.chain_hash()).then_some(c)
+    })).collect();
+    println!("REVIEW stranger updates {}, copies {}", theirs.updates.len(), copies.len());
+    let publisher = s.net.node(90).await;
+    let sent: Vec<&SignedLedgerUpdate> = match variant {
+        "clean" => vec![],
+        "copies only" => copies.iter().collect(),
+        "stranger only" => theirs.updates.iter().collect(),
+        _ => theirs.updates.iter().chain(copies.iter()).collect(),
+    };
+    for u in sent {
+        let _ = publisher.node.nostr.broadcast_ledger_update(u).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    let mut back = judge.node.nostr.fetch_ledger_updates_range(&s.id, 0, u64::MAX).await.unwrap();
+    println!("REVIEW relay read gives {} updates", back.len());
+    back = deposits_core::acceptance::one_per_update(back);
+    let flipped_kept = back.iter().filter(|u| !all.iter().any(|a| a.operator_id == u.operator_id && a.chain_hash() == u.chain_hash())
+        && all.iter().any(|a| a.chain_hash() == u.chain_hash())).count();
+    println!("REVIEW after one_per_update: {} updates, {} of them a flipped copy kept in place of the original", back.len(), flipped_kept);
+    let v = convicts(&s, &judge, &tx, h, &s.ms[0]).await;
+    let (excused, _) = judged(&s, &s.net.node(79).await, &tx, h).await;
+    println!("REVIEW [{variant}] convicts the honest signer = {v}; a judge excuses the confiscation = {excused}");
+    assert!(!v, "[{variant}] an honest signer convicted");
+    assert_eq!(flipped_kept, 0, "[{variant}] a flipped copy kept in place of the original");
+    assert!(excused, "[{variant}] the honest confiscation not excused");
+    }
+}
+
 /// Whose place a spend takes in the line of outcomes: a member of the vault spent is seated on it;
 /// a judge that only reads the ledger, and so holds no replica of it, is not.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -3304,4 +4027,85 @@ async fn a_member_is_seated_on_the_vault_spent_and_a_reader_is_not() {
     let mut other = tx.clone();
     other.input[0].previous_output.vout += 1;
     assert!(!s.ms[1].node.seated_on_spent_vault(&s.id, &other));
+}
+
+/// A member (or the accused operator) names every key of the ledger in its other parity form, each on an
+/// update nobody cosigned, and a losing member's late entry forks off lower. The restored headers then
+/// carry forms the manifest does not, and an honest signer of a confirmed confiscation stood convicted
+/// before every judge (review 2026-12-23). Compared by party, each verdict is the one without them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn naming_the_other_forms_convicts_no_honest_signer() {
+    for (who, named, late) in [
+        ("a member", true, true),
+        ("a member", true, false),
+        ("the operator", true, true),
+        ("nobody", false, true),
+    ] {
+        let s = Spread::new().await;
+        for i in 0..3 {
+            s.dispute(i, s.tip).await;
+        }
+        s.mine(1);
+        let (tx, h) = s.confiscate(0).await;
+        let judge = s.net.node(77).await;
+        let read = || judge.node.nostr.fetch_ledger_updates_range(&s.id, 0, u64::MAX);
+        let all = read().await.unwrap();
+        let mut keys: Vec<bitcoin::secp256k1::PublicKey> = Vec::new();
+        for u in &all {
+            let cosigners = u.cosignatures.iter().map(|c| c.cosigner_pubkey);
+            for k in std::iter::once(u.operator_id).chain(cosigners) {
+                if !keys.contains(&k) {
+                    keys.push(k);
+                }
+            }
+        }
+        if named {
+            let by = if who == "the operator" { kp(1) } else { s.ms[2].kp };
+            let seat = super::test_net::ops(&s.chain.updates)
+                .into_iter()
+                .find(|o| matches!(o, LedgerOperation::QuorumAddMember { .. }))
+                .unwrap();
+            let mut theirs = Chain {
+                id: s.chain.id,
+                opener: by.public_key(),
+                reserves: String::new(),
+                updates: Vec::new(),
+            };
+            for k in &keys {
+                let mut other = k.serialize();
+                other[0] ^= 1;
+                let mut op = seat.clone();
+                if let LedgerOperation::QuorumAddMember { quorum_member, .. } = &mut op {
+                    *quorum_member = bitcoin::secp256k1::PublicKey::from_slice(&other).unwrap();
+                }
+                theirs.push(&by, op, 1, &[]);
+            }
+            let publisher = s.net.node(90).await;
+            for u in &theirs.updates {
+                publisher.node.nostr.broadcast_ledger_update(u).await.unwrap();
+            }
+            let on_relay = |us: &[SignedLedgerUpdate]| {
+                theirs.updates.iter().all(|t| us.iter().any(|u| u.chain_hash() == t.chain_hash()))
+            };
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while !on_relay(&read().await.unwrap()) {
+                assert!(std::time::Instant::now() < until, "the relay never held them");
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        }
+        if late {
+            let before = read().await.unwrap().len();
+            enter_lower_late(&s, &all).await;
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while read().await.unwrap().len() == before {
+                assert!(std::time::Instant::now() < until, "the relay never held the late entry");
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        }
+        let case = format!("{who} names them {named}, late entry {late}");
+        assert_eq!(settled(&s, &judge, &tx, h).await, Some(true), "{case}: no replica");
+        assert_eq!(settled(&s, &s.ms[1], &tx, h).await, Some(true), "{case}: a member");
+        assert!(!convicts(&s, &judge, &tx, h, &s.ms[0]).await, "{case}: convicted");
+        assert!(judged(&s, &s.net.node(79).await, &tx, h).await.0, "{case}: not excused");
+    }
 }

@@ -95,7 +95,7 @@ fn off_nothing(chain: &Chain, by: u8, at: u64, ops: &[LedgerOperation]) -> Vec<S
 /// entered on.
 async fn pass(m: &TestNode, fork: &Chain, published: usize) -> usize {
     let from = std::time::Instant::now();
-    let got = m.node.fetch_lottery_updates(&hex::encode(fork.id)).await;
+    let got = m.node.fetch_lottery_updates(&hex::encode(fork.id)).await.unwrap();
     let (n, took) = (got.len(), from.elapsed());
     println!("{n} of {published} updates read in {took:?}, complete: {}", lottery_updates_complete(&got));
     assert!(lottery_updates_complete(&got), "the LedgerOpen is among them");
@@ -170,7 +170,7 @@ async fn a_whole_read_cut_short_takes_nothing_from_what_was_read() {
     let held = (0u64..).zip(&w.chain.updates).map(|(i, u)| published(u, &keys, 1_000 + i));
     w.net.relay = spawn_small_relay(held.collect(), u64::MAX, 20).await;
     let m = w.net.node(30).await;
-    let got = m.node.fetch_lottery_updates(&hex::encode(w.chain.id)).await;
+    let got = m.node.fetch_lottery_updates(&hex::encode(w.chain.id)).await.unwrap();
     assert!(got.iter().any(|u| u.sequence_number == 0), "the LedgerOpen was read and lost");
 }
 

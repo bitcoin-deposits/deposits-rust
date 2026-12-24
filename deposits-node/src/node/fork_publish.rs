@@ -118,13 +118,13 @@ pub(crate) struct ForkFacts {
 
 /// Startup's verdict on one fork record (see the module comment).
 pub(crate) fn fork_fate(our_key: &bitcoin::secp256k1::PublicKey, f: &ForkFacts) -> ForkFate {
-    if f.fork_owner != *our_key || !f.live {
+    if !deposits_core::acceptance::same_party(&f.fork_owner, our_key) || !f.live {
         return ForkFate::NotOurs;
     }
     if f.promoted {
         return ForkFate::Publish;
     }
-    if f.base_operator.as_ref() == Some(our_key) {
+    if f.base_operator.as_ref().is_some_and(|o| deposits_core::acceptance::same_party(o, our_key)) {
         return ForkFate::Void;
     }
     ForkFate::Publish
@@ -142,12 +142,12 @@ pub(crate) fn own_conflicting_signatures(
 ) -> Vec<u64> {
     let ours: std::collections::HashMap<u64, [u8; 32]> = base_history
         .iter()
-        .filter(|u| u.operator_id == *our_key)
+        .filter(|u| deposits_core::acceptance::same_party(&u.operator_id, our_key))
         .map(|u| (u.sequence_number, u.content_hash))
         .collect();
     let mut seqs: Vec<u64> = fork_tail
         .iter()
-        .filter(|u| u.operator_id == *our_key)
+        .filter(|u| deposits_core::acceptance::same_party(&u.operator_id, our_key))
         .filter(|u| {
             ours.get(&u.sequence_number)
                 .is_some_and(|h| *h != u.content_hash)
@@ -170,7 +170,7 @@ fn unsendable(
 ) -> bool {
     use deposits_core::messages::LedgerOperation;
     use deposits_core::TlvDecode;
-    let ours = |b: &&SignedLedgerUpdate| b.operator_id == *us;
+    let ours = |b: &&SignedLedgerUpdate| deposits_core::acceptance::same_party(&b.operator_id, us);
     if chain.iter().any(|b| b.chain_hash() == u.chain_hash()) {
         return false;
     }
@@ -202,7 +202,6 @@ fn own_updates_to_send_again(
     us: &bitcoin::secp256k1::PublicKey,
     operated: &std::collections::BTreeSet<String>,
 ) -> std::io::Result<Vec<SignedLedgerUpdate>> {
-    let pk16 = hex::encode(us.serialize())[..16].to_string();
     let mut ledgers: std::collections::BTreeMap<String, Vec<std::path::PathBuf>> =
         operated.iter().map(|k| (k.clone(), vec![])).collect();
     for file in std::fs::read_dir(dir)? {
@@ -220,7 +219,7 @@ fn own_updates_to_send_again(
         };
         if key.len() > 64
             && key.is_ascii()
-            && key.ends_with(&pk16)
+            && crate::node::self_key::fork_key_is_of(key, us)
             && fork_key_last_valid_seq(key).is_some()
         {
             ledgers.entry(key[..64].into()).or_default().push(path);
@@ -235,7 +234,7 @@ fn own_updates_to_send_again(
             let own = read(path, &[54, 57], &[]).unwrap_or_default();
             sent.extend(
                 own.into_iter()
-                    .filter(|u| u.operator_id == *us)
+                    .filter(|u| deposits_core::acceptance::same_party(&u.operator_id, us))
                     .map(|u| ((u.sequence_number, u.chain_hash()), u)),
             );
         }
@@ -252,7 +251,7 @@ fn own_updates_to_send_again(
         };
         sent.retain(|_, u| !unsendable(us, &chain, u));
         let op = |u: &&SignedLedgerUpdate| u.message.get(2).copied();
-        let ours = || chain.iter().filter(|u| u.operator_id == *us);
+        let ours = || chain.iter().filter(|u| deposits_core::acceptance::same_party(&u.operator_id, us));
         let begin = ours()
             .filter(|u| op(u) == Some(12) && operated.contains(&id))
             .max_by_key(|u| u.sequence_number);
@@ -583,7 +582,7 @@ impl Node {
             let ledgers = self.handler.ledgers.lock().unwrap();
             ledgers
                 .iter()
-                .filter(|(k, l)| k.len() == 64 && l.read().unwrap().state.parent_pubkey == us)
+                .filter(|(k, l)| k.len() == 64 && deposits_core::acceptance::same_party(&l.read().unwrap().state.parent_pubkey, &us))
                 .map(|(k, _)| k.clone())
                 .collect()
         };

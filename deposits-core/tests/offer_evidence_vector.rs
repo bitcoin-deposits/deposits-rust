@@ -39,7 +39,7 @@ impl BlockOracle for Says<'_> {
 #[test]
 fn offer_evidence_matches_cl() {
     let v: Value = serde_json::from_str(include_str!("vectors/offer_evidence.json")).unwrap();
-    let mut wrong = Vec::new();
+    let (mut wrong, mut unread) = (Vec::new(), 0);
     for c in v["cases"].as_array().unwrap() {
         let name = c["name"].as_str().unwrap();
         let history: Vec<SignedLedgerUpdate> = v["histories"][c["history"].as_str().unwrap()]
@@ -50,7 +50,19 @@ fn offer_evidence_matches_cl() {
                 SignedLedgerUpdate::tlv_decode(&hex::decode(u.as_str().unwrap()).unwrap()).unwrap()
             })
             .collect();
-        let proof: FraudProof = serde_json::from_value(c["proof"].clone()).unwrap();
+        // DEP-06 "Hex in a proof is lower-case": what is not read as a proof is invalid, and has no
+        // proof hash to compare (the vector's hash is of the text read as it was before that rule).
+        let proof: FraudProof = match serde_json::from_value(c["proof"].clone()) {
+            Ok(p) => p,
+            Err(e) => {
+                assert!(e.to_string().contains(deposits_core::fraud::UPPER_CASE_HEX), "{name}: {e}");
+                if c["verdict"] != "invalid" {
+                    wrong.push(format!("{name}: not read as a proof: {e}"));
+                }
+                unread += 1;
+                continue;
+            }
+        };
         assert_eq!(hex::encode(proof.proof_hash()), c["hash"].as_str().unwrap(), "{name}");
         let chain = Says(&c["chain"]);
         let got = match proof.evidence {
@@ -85,6 +97,7 @@ fn offer_evidence_matches_cl() {
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
     assert_eq!(v["cases"].as_array().unwrap().len(), 96);
+    assert_eq!(unread, 1, "the ledger's id in capitals");
 }
 
 /// DEP-06 §Recorded offers. `recorded_offers.json` is cl-deposits' file: the offers that convicted

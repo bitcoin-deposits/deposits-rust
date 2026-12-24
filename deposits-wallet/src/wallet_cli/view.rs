@@ -93,7 +93,8 @@ impl LedgerView {
     pub fn of(ledger_id: &str, updates: &[SignedLedgerUpdate]) -> Self {
         let mut view = Self::empty(ledger_id);
         let authentic = updates.iter().filter(|u| u.verify_authentic().is_ok());
-        view.reader.take(authentic.cloned().collect());
+        let authentic = view.in_form(authentic.cloned().collect());
+        view.reader.take(authentic);
         view
     }
 
@@ -112,9 +113,26 @@ impl LedgerView {
         }
     }
 
+    /// What came off the relays with each header key in its party's one form, as a node's relay
+    /// read is restored (`acceptance::key_forms_from`, `restored_update`): the keys the ledger read
+    /// so far seats are known first, and a key nobody names is even only where the `LedgerOpen`
+    /// came too. A parity copy of an update is that update (DEP-02 "Keys are compared by x"), and
+    /// anyone can have a relay hold the copy in its place: taken as it came, a wallet whose relays
+    /// held the `LedgerOpen` only as its copy said "verified through seq 0" of a ledger that went
+    /// on, with no balance on it (wallet_verify_tests, 2026-12-23). At the view's door, not in the
+    /// reader, which tells every copy it is handed from another.
+    fn in_form(&self, fresh: Vec<SignedLedgerUpdate>) -> Vec<SignedLedgerUpdate> {
+        use deposits_core::acceptance::{key_forms_from, opener, restored_update, seated_keys};
+        let seed = self.verified().map(|l| seated_keys(&l.state)).unwrap_or_default();
+        let forms = key_forms_from(&fresh, &seed);
+        let whole = opener(&fresh).is_some();
+        fresh.into_iter().map(|u| restored_update(u, &forms, whole)).collect()
+    }
+
     /// Take `fresh`, authentic and in the order to judge them, and keep those worth it. Whether
     /// everything has to be read again ([`deposits_core::chain::Taken::reread`]).
     fn take(&mut self, fresh: Vec<SignedLedgerUpdate>) -> bool {
+        let fresh = self.in_form(fresh);
         let (mut reread, mut whole, mut settled) = (false, false, false);
         let mut fresh = fresh.into_iter().peekable();
         loop {
@@ -276,7 +294,9 @@ impl LedgerView {
         for part in index.chunks(self.at_once()) {
             // checked again: a file is only a file
             let lines = read_at(&log, part).unwrap_or_default();
-            let taken = self.reader.take(decode_authentic_all(&lines));
+            // (the log holds what came as it came: a long first read is spooled before it is judged)
+            let part = self.in_form(decode_authentic_all(&lines));
+            let taken = self.reader.take(part);
             settled |= !taken.settled.is_empty();
             whole = taken.whole;
             self.settle(&taken.settled);
@@ -293,7 +313,10 @@ impl LedgerView {
         let (index, end) = index_of(&log, 0).unwrap_or_default();
         self.log = end;
         let lines = read_at(&log, &index).unwrap_or_default();
-        self.reader.take(decode_authentic_all(&lines));
+        // in the ledger's forms, as every part above: read as it came, a log whose updates a relay
+        // gave only as parity copies was "verified through seq 0" on this path
+        let all = self.in_form(decode_authentic_all(&lines));
+        self.reader.take(all);
         drop(lines);
         self.keep_if(false);
     }

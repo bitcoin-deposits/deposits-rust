@@ -29,11 +29,10 @@ pub(crate) fn superseded(
     me: &bitcoin::secp256k1::PublicKey,
 ) -> bool {
     use deposits_core::types::DisputeState;
-    let pk16 = &hex::encode(me.serialize())[..16];
     let Some(lvs) = super::fork_publish::fork_key_last_valid_seq(key) else {
         return false;
     };
-    if !key.ends_with(pk16) {
+    if !crate::node::self_key::fork_key_is_of(key, me) {
         return false;
     }
     let expiry = |k: &str| {
@@ -44,7 +43,7 @@ pub(crate) fn superseded(
     ledgers.iter().any(|(k, l)| {
         k.len() > 64
             && k[..64] == key[..64]
-            && k.ends_with(pk16)
+            && crate::node::self_key::fork_key_is_of(k, me)
             && super::fork_publish::fork_key_last_valid_seq(k).is_some_and(|s| s > lvs)
             && matches!(
                 l.read().unwrap().state.dispute_state,
@@ -91,7 +90,7 @@ pub(crate) fn acquired_in(
     era: u64,
 ) -> bool {
     updates.iter().any(|u| {
-        u.operator_id == *me
+        deposits_core::acceptance::same_party(&u.operator_id, me)
             && u.sequence_number > era
             && matches!(
                 LedgerOperation::tlv_decode(&u.message),
@@ -136,7 +135,7 @@ impl super::Node {
             .filter(|(key, _)| key.len() > 64)
             .filter(|(_, arc)| {
                 let l = arc.read().unwrap();
-                l.state.parent_pubkey == self.node_id
+                self.is_me(&l.state.parent_pubkey)
                     && l.state.dispute_state == deposits_core::types::DisputeState::Armed
             })
             .filter(|(key, _)| {

@@ -611,7 +611,7 @@ impl Ledger {
                     .state
                     .disputing_quorum()
                     .iter()
-                    .any(|m| m.pubkey == *signer)
+                    .any(|m| crate::acceptance::same_party(&m.pubkey, signer))
                 {
                     return Err(DepositsError::ProtocolViolation {
                         violation_type: "custody_dispute_unauthorized".to_string(),
@@ -625,7 +625,7 @@ impl Ledger {
         }
 
         // Normal case: must be signed by parent_pubkey
-        if signer != &self.state.parent_pubkey {
+        if !crate::acceptance::same_party(signer, &self.state.parent_pubkey) {
             return Err(DepositsError::ProtocolViolation {
                 violation_type: "invalid_signer".to_string(),
                 details: format!(

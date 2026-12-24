@@ -1,0 +1,348 @@
+{
+"description": "DEP-08 receive_witness nonce store, as a file a crash may have left (shared cl-deposits / deposits-rust; each renders `file` in its own line format: cl receive-nonces.sexp, one (ledger deposit nonce expiry) a line; Rust receive-nonces.jsonl, one {ledger, deposit, nonce, expiry} a line). Items: entry (a whole line), torn_entry (the first half of an entry's line, no newline: a crash mid-append), entry_no_newline (a whole entry, no newline), junk_line (a line that is no entry), entry_then (an entry and more text on its line), two_entries (two entries on one line). `steps`: spends in order, on one operator instance, the tip each reads, and the result: taken, used (refused: spent already) or unreadable (refused: the receive nonce file does not read ... receives are refused until it is repaired; the node stays up). A torn last line is cut off the file before the next append. `compact_after` 0: every spend rewrites the file, dropping an entry dead (expiry + 6 < tip) at the lower of this spend's tip and the last one's. `nonces_after`: what the file reads as after the steps, sorted; null when it does not read. Written by hand in cl-deposits.",
+"ledger": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+"deposit": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+"cases": [
+{
+"name": "a clean file",
+"file": [
+{
+"entry": [
+1,
+1100
+]
+}
+],
+"steps": [
+{
+"tip": 1000,
+"nonce": 2,
+"expiry": 1100,
+"result": "taken"
+},
+{
+"tip": 1000,
+"nonce": 2,
+"expiry": 1100,
+"result": "used"
+},
+{
+"tip": 1000,
+"nonce": 1,
+"expiry": 1100,
+"result": "used"
+}
+],
+"nonces_after": [
+1,
+2
+]
+},
+{
+"name": "an entry cut mid-way by a crash",
+"file": [
+{
+"entry": [
+1,
+1100
+]
+},
+{
+"torn_entry": [
+5,
+1100
+]
+}
+],
+"steps": [
+{
+"tip": 1000,
+"nonce": 2,
+"expiry": 1100,
+"result": "taken"
+},
+{
+"tip": 1000,
+"nonce": 2,
+"expiry": 1100,
+"result": "used"
+},
+{
+"tip": 1000,
+"nonce": 5,
+"expiry": 1100,
+"result": "taken"
+},
+{
+"tip": 1000,
+"nonce": 6,
+"expiry": 1100,
+"result": "taken"
+}
+],
+"nonces_after": [
+1,
+2,
+5,
+6
+]
+},
+{
+"name": "a whole entry left without its newline",
+"file": [
+{
+"entry": [
+1,
+1100
+]
+},
+{
+"entry_no_newline": [
+3,
+1100
+]
+}
+],
+"steps": [
+{
+"tip": 1000,
+"nonce": 2,
+"expiry": 1100,
+"result": "taken"
+},
+{
+"tip": 1000,
+"nonce": 2,
+"expiry": 1100,
+"result": "used"
+},
+{
+"tip": 1000,
+"nonce": 3,
+"expiry": 1100,
+"result": "taken"
+},
+{
+"tip": 1000,
+"nonce": 3,
+"expiry": 1100,
+"result": "used"
+}
+],
+"nonces_after": [
+1,
+2,
+3
+]
+},
+{
+"name": "only a partial first line",
+"file": [
+{
+"torn_entry": [
+5,
+1100
+]
+}
+],
+"steps": [
+{
+"tip": 1000,
+"nonce": 2,
+"expiry": 1100,
+"result": "taken"
+},
+{
+"tip": 1000,
+"nonce": 2,
+"expiry": 1100,
+"result": "used"
+}
+],
+"nonces_after": [
+2
+]
+},
+{
+"name": "an empty file",
+"file": [],
+"steps": [
+{
+"tip": 1000,
+"nonce": 2,
+"expiry": 1100,
+"result": "taken"
+},
+{
+"tip": 1000,
+"nonce": 2,
+"expiry": 1100,
+"result": "used"
+}
+],
+"nonces_after": [
+2
+]
+},
+{
+"name": "a line that does not read, not the last",
+"file": [
+{
+"entry": [
+1,
+1100
+]
+},
+{
+"junk_line": "garbage"
+},
+{
+"entry": [
+4,
+1100
+]
+}
+],
+"steps": [
+{
+"tip": 1000,
+"nonce": 2,
+"expiry": 1100,
+"result": "unreadable"
+},
+{
+"tip": 1000,
+"nonce": 1,
+"expiry": 1100,
+"result": "unreadable"
+}
+],
+"nonces_after": null
+},
+{
+"name": "an entry with more after it on its line",
+"file": [
+{
+"entry_then": [
+1,
+1100,
+" x"
+]
+}
+],
+"steps": [
+{
+"tip": 1000,
+"nonce": 2,
+"expiry": 1100,
+"result": "unreadable"
+}
+],
+"nonces_after": null
+},
+{
+"name": "two entries on one line (what an append onto a missing newline wrote)",
+"file": [
+{
+"two_entries": [
+[
+1,
+1100
+],
+[
+2,
+1100
+]
+]
+}
+],
+"steps": [
+{
+"tip": 1000,
+"nonce": 2,
+"expiry": 1100,
+"result": "unreadable"
+},
+{
+"tip": 1000,
+"nonce": 3,
+"expiry": 1100,
+"result": "unreadable"
+}
+],
+"nonces_after": null
+},
+{
+"name": "a tip too high once does not purge a live entry",
+"compact_after": 0,
+"file": [],
+"steps": [
+{
+"tip": 1000,
+"nonce": 1,
+"expiry": 1100,
+"result": "taken"
+},
+{
+"tip": 1107,
+"nonce": 2,
+"expiry": 1200,
+"result": "taken"
+},
+{
+"tip": 1000,
+"nonce": 3,
+"expiry": 1200,
+"result": "taken"
+},
+{
+"tip": 1000,
+"nonce": 1,
+"expiry": 1100,
+"result": "used"
+}
+],
+"nonces_after": [
+1,
+2,
+3
+]
+},
+{
+"name": "dead at two successive readings, it is purged",
+"compact_after": 0,
+"file": [],
+"steps": [
+{
+"tip": 1000,
+"nonce": 1,
+"expiry": 1100,
+"result": "taken"
+},
+{
+"tip": 1107,
+"nonce": 2,
+"expiry": 1200,
+"result": "taken"
+},
+{
+"tip": 1108,
+"nonce": 3,
+"expiry": 1200,
+"result": "taken"
+},
+{
+"tip": 1108,
+"nonce": 1,
+"expiry": 1100,
+"result": "taken"
+}
+],
+"nonces_after": [
+1,
+2,
+3
+]
+}
+]
+}

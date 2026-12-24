@@ -246,7 +246,7 @@ async fn ledger_list(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
         let ledger = ledger_arc.read().unwrap();
         let operator = ledger.operator_key();
         let reserves_key = ledger.reserves_key();
-        let role = if operator == node.node_id {
+        let role = if node.is_me(&operator) {
             "Operator"
         } else {
             "Partner"
@@ -594,7 +594,7 @@ async fn ledger_health(args: &[String]) -> Result<(), Box<dyn std::error::Error>
     for (ledger_id, ledger) in &ledger_snapshots {
         let short_id = &ledger_id[..16.min(ledger_id.len())];
 
-        let is_operator = ledger.operator_key() == node.node_id;
+        let is_operator = node.is_me(&ledger.operator_key());
         let role = if is_operator { "Operator" } else { "Partner" };
 
         println!("Ledger {}... ({})", short_id, role);
@@ -1158,6 +1158,7 @@ async fn ledger_advertise(args: &[String]) -> Result<(), Box<dyn std::error::Err
         // Use the node's existing transport to avoid ephemeral connection race
         // where a new transport disconnects before the relay processes the write.
         let event_id = node.nostr.publish_ledger_advertisement(&ad).await?;
+        node.note_advertised(&ad)?;
         println!("Advertisement published!");
         println!("  Event ID: {}", event_id);
         println!();

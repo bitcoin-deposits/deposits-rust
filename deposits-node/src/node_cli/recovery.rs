@@ -40,7 +40,7 @@ pub(crate) async fn get_or_create_client(relay_url: &str) -> Result<Client, Box<
     let keys = Keys::generate();
     let client = Client::new(keys);
     client
-        .add_relay(relay_url)
+        .pool().add_relay(relay_url, deposits_nostr::relay_options())
         .await
         .map_err(|e| format!("Failed to add relay: {}", e))?;
     client.connect().await;
@@ -248,7 +248,7 @@ pub async fn recovery_command(args: &[String]) -> Result<(), Box<dyn std::error:
         eprintln!("  status <ledger_id>                     Show recovery status and candidates");
         eprintln!();
         eprintln!("Lottery Protocol (on-chain winner selection):");
-        eprintln!("  confiscate <ledger_id>                 Build and broadcast confiscation TX to lottery");
+        eprintln!("  confiscate                             Withdrawn: a running node confiscates by itself");
         eprintln!("  reveal <ledger_id>                     Reveal lottery preimage via Nostr");
         eprintln!("  lottery-claim <ledger_id>              Claim lottery output if winner");
         eprintln!("  forfeit-sweep <ledger_id> [--fee-sats <N>] [--dry-run]");
@@ -306,7 +306,7 @@ pub async fn recovery_command(args: &[String]) -> Result<(), Box<dyn std::error:
         eprintln!();
         eprintln!("Recovery flow (lottery-based):");
         eprintln!("  1-3. Same as above (dispute, rebuild, arm with commitment_hash)");
-        eprintln!("  4. confiscate - Quorum signs TX spending reserves to lottery output");
+        eprintln!("  4. (wait)     - The members' running nodes confiscate the reserves to the lottery output");
         eprintln!("  5. reveal     - All disputants reveal their preimages");
         eprintln!("  6. lottery-claim - Winner (determined by preimage sizes) claims lottery");
         eprintln!("  7. continue   - Winner adds operations to resume normal operation");
@@ -1210,6 +1210,10 @@ fn read_fault(updates: &[SignedLedgerUpdate], ledger_id: &str) -> Result<FaultRe
         .filter(|u| hex::encode(u.ledger_id) == ledger_id && u.verify_authentic().is_ok())
         .cloned()
         .collect();
+    // One update per update, under the key the ledger's records name: the chain its opener signed
+    // is found by the opener's key, and on a relay that holds the updates only as parity copies
+    // there was none ("does not start with the LedgerOpen that derives its id").
+    let of_it = deposits_core::acceptance::one_per_update(of_it);
     let (opener, reserves, genesis) =
         ledger_open_of(&of_it, ledger_id).ok_or("No LedgerOpen that derives this ledger's id")?;
     let history = verified_ledger(&of_it, ledger_id)?.history;
@@ -1554,7 +1558,7 @@ pub async fn recovery_release(args: &[String]) -> Result<(), Box<dyn std::error:
         .collect();
     let our_armed = updates
         .iter()
-        .filter(|u| u.operator_id == our_pubkey)
+        .filter(|u| deposits_core::acceptance::same_party(&u.operator_id, &our_pubkey))
         .filter(|u| {
             matches!(
                 LedgerOperation::tlv_decode(&u.message),
@@ -2014,7 +2018,7 @@ pub async fn recovery_rebuild_quorum_add(
     for event in events.iter() {
         if let Ok(tlv_bytes) = BASE64.decode(&event.content) {
             if let Ok(update) = SignedLedgerUpdate::decode_authentic(&tlv_bytes) {
-                if update.operator_id == our_pubkey {
+                if deposits_core::acceptance::same_party(&update.operator_id, &our_pubkey) {
                     our_updates.push(update);
                 }
             }
@@ -2112,7 +2116,8 @@ pub async fn recovery_rebuild_quorum_add(
     );
     let publishing_client = Client::new(publishing_keys.clone());
     publishing_client
-        .add_relay(&relay_url)
+        .pool()
+        .add_relay(&relay_url, deposits_nostr::relay_options())
         .await
         .map_err(|e| format!("Failed to add relay: {}", e))?;
     publishing_client.connect().await;
@@ -2179,7 +2184,7 @@ pub async fn recovery_rebuild_status(
     for event in events.iter() {
         if let Ok(tlv_bytes) = BASE64.decode(&event.content) {
             if let Ok(update) = SignedLedgerUpdate::decode_authentic(&tlv_bytes) {
-                if update.operator_id == our_pubkey {
+                if deposits_core::acceptance::same_party(&update.operator_id, &our_pubkey) {
                     if let Ok(op) = LedgerOperation::tlv_decode(&update.message) {
                         match op {
                             LedgerOperation::DisputeEnter { .. } => has_dispute = true,
@@ -2335,7 +2340,7 @@ pub async fn recovery_arm(args: &[String]) -> Result<(), Box<dyn std::error::Err
     for event in events.iter() {
         if let Ok(tlv_bytes) = BASE64.decode(&event.content) {
             if let Ok(update) = SignedLedgerUpdate::decode_authentic(&tlv_bytes) {
-                if update.operator_id == our_pubkey {
+                if deposits_core::acceptance::same_party(&update.operator_id, &our_pubkey) {
                     our_updates.push(update);
                 }
             }
@@ -2645,9 +2650,19 @@ pub async fn recovery_claim_new(args: &[String]) -> Result<(), Box<dyn std::erro
     // The ledger's ruleset as its latest QuorumBegin / QuorumUpgrade names it (by sequence).
     let mut ruleset_named: Option<(u64, String)> = None;
 
-    for event in events.iter() {
-        if let Ok(tlv_bytes) = BASE64.decode(&event.content) {
-            if let Ok(update) = SignedLedgerUpdate::decode_authentic(&tlv_bytes) {
+    // One update per update, under the key the ledger's records name: a candidate's score hashes
+    // its 33-byte key, so a stranger's parity copy of an arm was one more candidate, and when it
+    // scored lowest the winner was a key nobody signs as.
+    let read: Vec<SignedLedgerUpdate> = deposits_core::acceptance::one_per_update(
+        events
+            .iter()
+            .filter_map(|e| BASE64.decode(&e.content).ok())
+            .filter_map(|b| SignedLedgerUpdate::decode_authentic(&b).ok())
+            .collect(),
+    );
+    for update in read {
+        {
+            {
                 if let Ok(op) = LedgerOperation::tlv_decode(&update.message) {
                     let named = match &op {
                         LedgerOperation::QuorumBegin {
@@ -2669,13 +2684,13 @@ pub async fn recovery_claim_new(args: &[String]) -> Result<(), Box<dyn std::erro
                     }
                     if let LedgerOperation::DisputeArmed { armed_block, .. } = op {
                         candidates.push((update.operator_id, armed_block, update.clone()));
-                        if update.operator_id == our_pubkey {
+                        if deposits_core::acceptance::same_party(&update.operator_id, &our_pubkey) {
                             our_armed_block = Some(armed_block);
                         }
                     }
                 }
 
-                if update.operator_id == our_pubkey
+                if deposits_core::acceptance::same_party(&update.operator_id, &our_pubkey)
                     && (our_latest.is_none()
                         || update.sequence_number > our_latest.as_ref().unwrap().sequence_number)
                 {
@@ -2696,7 +2711,7 @@ pub async fn recovery_claim_new(args: &[String]) -> Result<(), Box<dyn std::erro
 
     println!("  Found {} armed candidates", candidates.len());
     for (pk, block, _) in &candidates {
-        let marker = if *pk == our_pubkey { " (you)" } else { "" };
+        let marker = if deposits_core::acceptance::same_party(pk, &our_pubkey) { " (you)" } else { "" };
         println!(
             "    - {}... armed at block {}{}",
             &pk.to_string()[..16],
@@ -2756,7 +2771,7 @@ pub async fn recovery_claim_new(args: &[String]) -> Result<(), Box<dyn std::erro
     let winner = select_entropy_winner(&entropy_block_hash, &eligible_candidates)
         .ok_or("Failed to select winner")?;
 
-    let we_won = winner == our_pubkey;
+    let we_won = deposits_core::acceptance::same_party(&winner, &our_pubkey);
 
     println!();
     println!("Entropy selection result:");
@@ -2984,7 +2999,7 @@ pub async fn recovery_continue(args: &[String]) -> Result<(), Box<dyn std::error
                     }
                 }
 
-                if update.operator_id == our_pubkey {
+                if deposits_core::acceptance::same_party(&update.operator_id, &our_pubkey) {
                     if let Ok(op) = LedgerOperation::tlv_decode(&update.message) {
                         if matches!(op, LedgerOperation::DisputeAcquire { .. }) {
                             has_custody_acquire = true;
@@ -3122,770 +3137,16 @@ pub async fn recovery_continue(args: &[String]) -> Result<(), Box<dyn std::error
 // LOTTERY PROTOCOL COMMANDS
 // =============================================================================
 
-/// Build and broadcast the confiscation transaction (reserves -> lottery output).
-pub async fn recovery_confiscate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
-    use crate::nostr::{NostrTransportBuilder, KIND_LEDGER_UPDATE};
-    use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
-    use bitcoin::secp256k1::{Keypair, PublicKey, Secp256k1, XOnlyPublicKey};
-    use deposits_core::messages::LedgerOperation;
-    use deposits_core::tapscript_reserves::{
-        check_economic_precondition, check_recovery_quorum_precondition, LotteryParticipant,
-        LotteryScriptBuilder,
-    };
-    use deposits_core::{SignedLedgerUpdate, TlvDecode};
-    use nostr_sdk::prelude::*;
-
-    let mut ledger_id: Option<String> = None;
-    let mut respectful = false;
-    let mut obligations_sats: Option<u64> = None;
-    let mut config_args = Vec::new();
-
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--respectful" => {
-                // Marks this confiscation as a respectful dispute
-                // (currently only QuorumExpired). Bifurcates the
-                // confiscation tx: `obligations_sats` of reserves go
-                // to the lottery winner; the change (excess reserves +
-                // full collateral) returns to the operator's pubkey.
-                // Without this flag, the punitive single-output
-                // behavior is used (full UTXO to lottery; the corrected
-                // Q-split punitive shape lands in a follow-up commit).
-                respectful = true;
-            }
-            "--obligations-sats" if i + 1 < args.len() => {
-                obligations_sats = Some(
-                    args[i + 1]
-                        .parse()
-                        .map_err(|_| format!("Invalid --obligations-sats: {}", args[i + 1]))?,
-                );
-                i += 1;
-            }
-            s if s.starts_with("--") => {
-                config_args.push(args[i].clone());
-                if i + 1 < args.len() && !args[i + 1].starts_with("--") {
-                    config_args.push(args[i + 1].clone());
-                    i += 1;
-                }
-            }
-            _ => {
-                if ledger_id.is_none() {
-                    ledger_id = Some(args[i].clone());
-                }
-            }
-        }
-        i += 1;
-    }
-
-    if obligations_sats.is_none() {
-        return Err("--obligations-sats <N> is required. The lottery output \
-             carries `obligations` worth of reserves (the new operator \
-             inherits those obligations against that backing); the \
-             remainder is split per the dispute classification — \
-             back to operator (respectful) or among Q cosigners \
-             (punitive). The auto-arm path computes obligations from \
-             the fork-ledger's deposit balances; manual operators \
-             pass it explicitly."
-            .into());
-    }
-
-    let ledger_id = ledger_id.ok_or("Missing ledger_id")?.trim().to_string();
-    let config = parse_config(&config_args)?;
-    let relay_url = config
-        .relays
-        .first()
-        .ok_or("No relay configured. Use --relay <url>")?
-        .clone();
-
-    let secp = Secp256k1::new();
-    let secret_key = derive_operator_secret(&config.seed, config.network)?;
-    let keypair = Keypair::from_secret_key(&secp, &secret_key);
-    let our_pubkey = keypair.public_key();
-
-    println!(
-        "Building confiscation transaction for ledger: {}...",
-        &ledger_id[..16.min(ledger_id.len())]
-    );
-
-    // Fetch all updates from Nostr
-    println!("Fetching ledger from Nostr...");
-    let client = get_or_create_client(&relay_url).await?;
-
-    let events = ledger_events(&client, ledger_id.as_str()).await?;
-
-    let dispute =
-        crate::node::armers::cli_dispute_events(&config.electrum_url, events.iter(), None);
-
-    // Extract DisputeArmed data and quorum info
-    let mut participants: Vec<LotteryParticipant> = Vec::new();
-    let mut quorum_members: Vec<PublicKey> = Vec::new();
-    let mut reserves_address: Option<String> = None;
-    let mut ledger_hash: Option<[u8; 32]> = None;
-    let mut original_operator: Option<PublicKey> = None;
-    let mut quorum_expiry_at_qb: u32 = 0;
-    let mut ruleset_at_qb: Option<String> = None;
-
-    for update in &dispute.updates {
-        if let Ok(op) = LedgerOperation::tlv_decode(&update.message) {
-            match op {
-                LedgerOperation::LedgerOpen { operator_id, .. } => {
-                    original_operator = Some(operator_id);
-                }
-                LedgerOperation::QuorumAddMember { quorum_member, .. } => {
-                    if !quorum_members.contains(&quorum_member) {
-                        quorum_members.push(quorum_member);
-                    }
-                }
-                LedgerOperation::QuorumBegin {
-                    reserves_id,
-                    ledger_hash: lh,
-                    quorum_expiry,
-                    protocol_version,
-                    ..
-                } => {
-                    reserves_address = Some(reserves_id);
-                    ledger_hash = Some(lh);
-                    quorum_expiry_at_qb = quorum_expiry;
-                    ruleset_at_qb = protocol_version;
-                }
-                LedgerOperation::DisputeArmed {
-                    commitment_hash,
-                    target_reserves,
-                    ..
-                } => {
-                    let x_only = update.operator_id.x_only_public_key().0;
-                    participants.push(LotteryParticipant::new(
-                        x_only,
-                        commitment_hash,
-                        target_reserves,
-                    ));
-                }
-                _ => {}
-            }
-        }
-    }
-
-    // DEP-03 eligibility cut: the participant set every party agrees on.
-    participants = crate::node::armers::cli_armer_set_updates(&config.electrum_url, &dispute.updates)?
-        .lottery_participants();
-    if participants.is_empty() {
-        return Err(format!(
-            "Need at least 1 lottery participant, found {}",
-            participants.len()
-        )
-        .into());
-    }
-
-    // The lottery's subset tree has 2^k - 1 claim leaves (DEP-06), which
-    // caps participants; the builder enforces it too.
-    if participants.len() > deposits_core::tapscript_reserves::MAX_LOTTERY_PARTICIPANTS {
-        return Err(format!(
-            "Too many disputants: {} found, MAX_LOTTERY_PARTICIPANTS = {}",
-            participants.len(),
-            deposits_core::tapscript_reserves::MAX_LOTTERY_PARTICIPANTS
-        )
-        .into());
-    }
-
-    // Pre-release policy cap. Disputants equal Q exactly — every
-    // cosigner can dispute, the operator is barred by
-    // `validate_update_signer` from arming on their own ledger and
-    // already isn't counted in Q. QuorumBegin validation catches the
-    // policy violation earlier; we re-check here as defence-in-depth in
-    // case a pre-policy ledger reaches confiscate time.
-    if participants.len() > deposits_core::MAX_QUORUM_SIZE_POLICY {
-        return Err(format!(
-            "Disputants {} exceeds the pre-release policy cap of {} \
-             (= MAX_QUORUM_SIZE_POLICY).",
-            participants.len(),
-            deposits_core::MAX_QUORUM_SIZE_POLICY,
-        )
-        .into());
-    }
-
-    // Sort participants by pubkey for deterministic order
-    participants.sort_by_key(|a| a.pubkey.serialize());
-
-    // Debug: print participant order
-    println!("  Participant order (confiscate):");
-    for (i, p) in participants.iter().enumerate() {
-        println!("    {}: {}...", i, hex::encode(&p.pubkey.serialize()[..8]));
-    }
-
-    // A ledger that has changed hands: the custodian's vault, as its QuorumBegin made it.
-    if let Some((custodian, governing)) = &dispute.custodian {
-        let Some(LedgerOperation::QuorumBegin {
-            reserves_id,
-            ledger_hash: lh,
-            quorum_members: members,
-            quorum_expiry,
-            protocol_version,
-            ..
-        }) = governing
-        else {
-            return Err("the custodian has seated no quorum: there is no vault to confiscate".into());
-        };
-        original_operator = Some(*custodian);
-        quorum_members = members.iter().map(|m| m.pubkey).collect();
-        reserves_address = Some(reserves_id.clone());
-        ledger_hash = Some(*lh);
-        quorum_expiry_at_qb = *quorum_expiry;
-        ruleset_at_qb = protocol_version.clone();
-    }
-
-    let original_operator = original_operator.ok_or("Could not find original operator")?;
-    let reserves_address_str = reserves_address.ok_or("No reserves address found")?;
-    let _ledger_hash = ledger_hash.ok_or("Could not find ledger_hash")?;
-
-    println!("  Found {} lottery participants", participants.len());
-    println!(
-        "  Reserves address: {}...",
-        &reserves_address_str[..20.min(reserves_address_str.len())]
-    );
-
-    // Build recovery voters (quorum minus original operator)
-    // DEP-06: the recovery voters of the vault's governing QuorumBegin (≤ the fork point).
-    let (recovery_voters, recovery_threshold) =
-        deposits_core::rotation_order::lottery_recovery_voters(&dispute.updates).ok_or_else(|| {
-            "no QuorumBegin by the original operator at or before the fork point".to_string()
-        })?;
-
-    // Phase 2 precondition: recovery-quorum reachability.
-    //
-    // The lottery output's long-tail leaves degrade `T → T-1 → T-2` with
-    // CSV 144/1008/4032. If the non-disputing remainder of the quorum is
-    // smaller than the lowest tail threshold (`T-2`, floored at 1), no
-    // recovery leaf is ever satisfiable and the output is permanently
-    // unspendable when participants vanish.
-    let t_emergency = recovery_threshold.saturating_sub(2).max(1);
-    check_recovery_quorum_precondition(quorum_members.len(), participants.len(), t_emergency)
-        .map_err(|e| format!("{}", e))?;
-
-    // Build the lottery output
-    let lottery_builder = LotteryScriptBuilder::new(
-        participants.clone(),
-        recovery_voters,
-        recovery_threshold,
-        config.network,
-    );
-
-    let lottery_output = lottery_builder
-        .build()
-        .map_err(|e| format!("Failed to build lottery output: {:?}", e))?;
-
-    println!("  Lottery address: {}", lottery_output.address);
-
-    // Look up reserves UTXO
-    let reserves_addr: bitcoin::Address<bitcoin::address::NetworkUnchecked> = reserves_address_str
-        .parse()
-        .map_err(|e| format!("Invalid reserves address: {}", e))?;
-    let reserves_addr = reserves_addr
-        .require_network(config.network)
-        .map_err(|e| format!("Address network mismatch: {}", e))?;
-    let script_pubkey = reserves_addr.script_pubkey();
-    let utxo = crate::chain_backend::from_env(&config.electrum_url)
-        .find_unspent_output_at(script_pubkey.as_script())
-        .map_err(|e| format!("Failed to query chain backend: {}", e))?;
-    let (reserves_outpoint, reserves_amount) = utxo
-        .map(|u| (u.outpoint, u.value_sats))
-        .ok_or("No unspent reserves found")?;
-
-    println!(
-        "  Found reserves: {} sats at {}",
-        reserves_amount, reserves_outpoint
-    );
-
-    // Build confiscation transaction
-    use bitcoin::{Amount, Sequence, Transaction, TxIn, TxOut, Witness};
-
-    let fee_rate = 2u64;
-    let estimated_vsize = 200u64;
-    let fee = fee_rate * estimated_vsize;
-
-    // Phase 2 precondition: economic rationality. If reserves can't cover
-    // 5x the on-chain claim fee, no winner has reason to spend the lottery
-    // output and it stays stuck.
-    check_economic_precondition(reserves_amount, fee).map_err(|e| format!("{}", e))?;
-
-    let spendable = reserves_amount.saturating_sub(fee);
-
-    // Build outputs based on dispute classification.
-    //
-    // Respectful (QuorumExpired): bifurcated. The lottery output carries
-    // exactly `obligations` worth of reserves — the new operator inherits
-    // those obligations against that backing. The change (excess reserves
-    // + full collateral) returns to the original operator's pubkey via
-    // P2TR. The operator keeps their bond; the deposits get a new
-    // custodian. Respectful proofs do NOT propagate cross-ledger.
-    //
-    // Punitive (everything else): obligations to lottery, the remainder
-    // (excess reserves + full collateral) split equally among the Q
-    // cosigners. The lottery winner does NOT retain the confiscated
-    // collateral as a windfall — they receive their per-cosigner share
-    // alongside everyone else, evenly aligning incentives across the
-    // quorum. The winner provides replacement collateral when claiming
-    // the lottery output (separate concern, not modeled here).
-    //
-    // Dust handling: integer division of the remainder by Q drops a
-    // residue (≤ Q-1 sats). It silently increases the actual fee paid
-    // to miners — small enough to ignore.
-    let obligations = obligations_sats.expect("checked above");
-    if obligations > spendable {
-        return Err(format!(
-            "Confiscation: obligations {} sats exceed spendable {} sats \
-             (reserves {} - fee {}). The dispute can't proceed — the \
-             operator's reserves can't cover declared obligations.",
-            obligations, spendable, reserves_amount, fee
-        )
-        .into());
-    }
-    let remainder = spendable - obligations;
-    let secp_local = Secp256k1::new();
-
-    let outputs: Vec<TxOut> = if respectful {
-        let operator_xonly = original_operator.x_only_public_key().0;
-        let operator_addr =
-            bitcoin::Address::p2tr(&secp_local, operator_xonly, None, config.network);
-        println!(
-            "  Respectful split: lottery={} sats (obligations), \
-             change={} sats → operator's pubkey ({})",
-            obligations, remainder, operator_addr
-        );
-        vec![
-            TxOut {
-                value: Amount::from_sat(obligations),
-                script_pubkey: lottery_output.script_pubkey(),
-            },
-            TxOut {
-                value: Amount::from_sat(remainder),
-                script_pubkey: operator_addr.script_pubkey(),
-            },
-        ]
-    } else {
-        // Punitive: obligations → lottery output, remainder split into
-        // per-armer slashing-share outputs. Each armer's share is a
-        // Taproot output with two leaves:
-        //   - reveal-claim: armer spends by revealing the same preimage
-        //     they committed to in DisputeArmed + signing
-        //   - sweep: after ARMER_SHARE_SWEEP_CSV_BLOCKS, recovery quorum
-        //     sweeps the slice as forfeited
-        // See `tapscript_reserves::build_armer_share_output` and DEP-06
-        // §"Arm-and-reveal forfeiture" for the design rationale.
-        //
-        // Recipient set is the *armers* (DisputeArmed participants), NOT
-        // the full quorum: non-armers get no slice because arming is the
-        // gate to participation. Non-revealers (those who armed but
-        // failed to reveal their preimage on time) lose their slice to
-        // the sweep leaf, making the "abort option" carry a real cost.
-        //
-        // Armer order is by xonly pubkey — matches the participant order
-        // the lottery script and recovery_voters already use, so the TX
-        // is deterministic and reproducible by every honest signer.
-        let mut armers_sorted: Vec<LotteryParticipant> = participants.clone();
-        armers_sorted.sort_by_key(|p| p.pubkey.serialize());
-        let q = armers_sorted.len() as u64;
-        if q == 0 {
-            return Err("Punitive confiscation: zero armers — \
-                       nowhere to send the slashed value."
-                .into());
-        }
-        let per_armer = remainder / q;
-        let dust = remainder - (per_armer * q);
-        println!(
-            "  Punitive split: lottery={} sats (obligations), \
-             {} sats × {} armer-share outputs ({} sats dust → fee)",
-            obligations, per_armer, q, dust
-        );
-        let mut outs = vec![TxOut {
-            value: Amount::from_sat(obligations),
-            script_pubkey: lottery_output.script_pubkey(),
-        }];
-        // Recovery voters for the per-armer sweep leaf: same set used by
-        // the main lottery's recovery long-tail (quorum minus original
-        // operator). Pulled off the LotteryOutput so the two outputs'
-        // sweep semantics are in lockstep.
-        let recovery_voters = lottery_output.recovery_voters.clone();
-        let recovery_threshold = lottery_output.recovery_threshold;
-        for armer in &armers_sorted {
-            let share = deposits_core::tapscript_reserves::build_armer_share_output(
-                &armer.pubkey,
-                &armer.commitment_hash,
-                &recovery_voters,
-                recovery_threshold,
-                config.network,
-            )
-            .map_err(|e| format!("Failed to build armer-share output: {:?}", e))?;
-            outs.push(TxOut {
-                value: Amount::from_sat(per_armer),
-                script_pubkey: share.script_pubkey(),
-            });
-        }
-        outs
-    };
-
-    // Provisional shape; lock_time patched below once we know which
-    // lifecycle tier we're spending under.
-    let mut confiscation_tx = Transaction {
-        version: bitcoin::transaction::Version::TWO,
-        lock_time: bitcoin::absolute::LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: reserves_outpoint,
-            script_sig: bitcoin::ScriptBuf::new(),
-            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-            witness: Witness::default(),
-        }],
-        output: outputs,
-    };
-
-    // Build the Taproot reserves structure for signing
-    use bitcoin::sighash::{SighashCache, TapSighashType};
-    use deposits_core::{TapscriptReservesBuilder, ThresholdConfig, VoterSet};
-
-    let ledger_hash_val = ledger_hash.ok_or("Could not find ledger_hash")?;
-    let voter_set = VoterSet::new(original_operator, quorum_members.clone());
-    let voter_count = voter_set.all_voters().len();
-    // Reconstruct under the same ruleset the disputed UTXO was built
-    // with — read from the latest QuorumBegin's protocol_version.
-    let ruleset = deposits_core::ruleset::resolve_or_current(ruleset_at_qb.as_deref());
-    let threshold_config = (ruleset.tier_config_factory)(voter_count, quorum_expiry_at_qb);
-
-    let taproot_builder = TapscriptReservesBuilder::new(
-        voter_set.clone(),
-        threshold_config.clone(),
-        config.network,
-        ledger_hash_val,
-    );
-
-    let taproot_output = taproot_builder
-        .build()
-        .map_err(|e| format!("Failed to build Taproot output: {:?}", e))?;
-
-    // DEP-06 §Phase 2: recovery-quorum cosign threshold cascades
-    // through DEP-05 §Lifecycle. Pick the highest-numbered non-tie-
-    // breaker tier whose CLTV is satisfied at the current chain tip.
-    // Read tip via esplora blocking client (same source the recovery
-    // flow uses for UTXO checks above).
-    let esplora_url = config.electrum_url.trim_end_matches('/').to_string();
-    let current_height: u32 = {
-        let url = format!("{}/blocks/tip/height", esplora_url);
-        let resp = reqwest::blocking::Client::builder()
-            .timeout(std::time::Duration::from_secs(10))
-            .build()
-            .ok()
-            .and_then(|c| c.get(&url).send().ok())
-            .and_then(|r| r.text().ok())
-            .and_then(|s| s.trim().parse::<u32>().ok());
-        match resp {
-            Some(h) => h,
-            None => {
-                eprintln!(
-                    "  warning: failed to fetch chain tip from {}; defaulting to 0 \
-                     (will resolve to Tier 0)",
-                    esplora_url
-                );
-                0
-            }
-        }
-    };
-    let (tier_index, tier) = {
-        let mut chosen: Option<(usize, &deposits_core::ThresholdTier)> = None;
-        for (idx, t) in threshold_config.tiers.iter().enumerate() {
-            if t.requires_tie_breaker {
-                continue;
-            }
-            if current_height < t.timelock_blocks {
-                continue;
-            }
-            chosen = Some((idx, t));
-        }
-        chosen.ok_or_else(|| {
-            format!(
-                "No usable confiscation tier at chain tip {} for ledger \
-                 (quorum_expiry={}, ruleset={})",
-                current_height, quorum_expiry_at_qb, ruleset.name
-            )
-        })?
-    };
-
-    println!(
-        "  Using Tier {} for confiscation (threshold={}/{}, lock_time={})",
-        tier_index, tier.threshold, voter_count, tier.timelock_blocks
-    );
-
-    // Patch nLockTime so the tier's OP_CLTV is satisfied (Tier 0 → 0,
-    // unchanged).
-    confiscation_tx.lock_time = bitcoin::absolute::LockTime::from_consensus(tier.timelock_blocks);
-
-    // Build leaf script and compute sighash
-    let leaf_script = taproot_builder
-        .build_threshold_leaf(tier)
-        .map_err(|e| format!("Failed to build leaf script: {:?}", e))?;
-
-    let leaf_hash = bitcoin::taproot::TapLeafHash::from_script(
-        &leaf_script,
-        bitcoin::taproot::LeafVersion::TapScript,
-    );
-
-    let prevouts = vec![TxOut {
-        value: Amount::from_sat(reserves_amount),
-        script_pubkey: reserves_addr.script_pubkey(),
-    }];
-
-    let mut sighash_cache = SighashCache::new(&confiscation_tx);
-    let sighash = sighash_cache
-        .taproot_script_spend_signature_hash(
-            0,
-            &bitcoin::sighash::Prevouts::All(&prevouts),
-            leaf_hash,
-            TapSighashType::Default,
-        )
-        .map_err(|e| format!("Failed to compute sighash: {}", e))?;
-
-    let sighash_bytes: [u8; 32] = *sighash.as_ref();
-
-    // Sign with our key
-    let msg = bitcoin::secp256k1::Message::from_digest(sighash_bytes);
-    let our_signature = secp.sign_schnorr(&msg, &keypair);
-
-    let mut signatures = std::collections::HashMap::new();
-    signatures.insert(our_pubkey, our_signature.serialize());
-
-    println!("  Signed with our key");
-
-    // Request signatures from other quorum members
-    let required_sigs = tier.threshold;
-    println!("  Need {}/{} signatures", required_sigs, voter_count);
-
-    let publish_transport = NostrTransportBuilder::new(secret_key)
-        .relay(&relay_url)
-        .build()
-        .await?;
-
-    if signatures.len() < required_sigs {
-        println!();
-        println!("  Requesting signatures from quorum members via Nostr...");
-
-        use crate::nostr::KIND_LEDGER_RESPONSE;
-
-        let unsigned_tx_bytes = bitcoin::consensus::encode::serialize(&confiscation_tx);
-        let unsigned_tx_hex = hex::encode(&unsigned_tx_bytes);
-
-        let request_params = serde_json::json!({
-            "ledger_id": ledger_id,
-            "sighash": hex::encode(sighash_bytes),
-            "unsigned_tx": unsigned_tx_hex,
-            "lottery_address": lottery_output.address.to_string(),
-            "violation_details": "Confiscation to lottery for dispute resolution",
-            "last_valid_sequence": 0,
-            // DEP-06 §Phase 2: cosigner-side rebuilds the matching
-            // leaf for sighash verification.
-            "tier_index": tier_index,
-        });
-
-        let request_id = publish_transport
-            .send_ledger_request(&ledger_id, "confiscation_sign", request_params)
-            .await
-            .map_err(|e| format!("Failed to send sign request: {:?}", e))?;
-
-        println!("  Request ID: {}...", &request_id[..16]);
-
-        let max_attempts = 20;
-        let poll_interval = std::time::Duration::from_secs(3);
-
-        for attempt in 1..=max_attempts {
-            tokio::time::sleep(poll_interval).await;
-
-            let since = nostr_sdk::Timestamp::now() - 120;
-            let filter = Filter::new()
-                .kind(Kind::Custom(KIND_LEDGER_RESPONSE))
-                .since(since);
-
-            let response_events = publish_transport
-                .client()
-                .fetch_events(vec![filter], Some(std::time::Duration::from_secs(5)))
-                .await
-                .map_err(|e| format!("Failed to fetch responses: {:?}", e))?;
-
-            for event in response_events.iter() {
-                let mut is_our_request = false;
-                for tag in event.tags.iter() {
-                    if tag.kind() == TagKind::SingleLetter(crate::nostr::TAG_EVENT_REF) {
-                        if let Some(val) = tag.content() {
-                            if val == request_id {
-                                is_our_request = true;
-                                break;
-                            }
-                        }
-                    }
-                }
-
-                if !is_our_request {
-                    continue;
-                }
-
-                if let Ok(response) =
-                    serde_json::from_str::<crate::nostr::LedgerResponse>(&event.content)
-                {
-                    if response.success {
-                        if let Some(result) = &response.result {
-                            if let (Some(signer_hex), Some(sig_hex)) = (
-                                result.get("signer").and_then(|v| v.as_str()),
-                                result.get("signature").and_then(|v| v.as_str()),
-                            ) {
-                                if let (Ok(signer), Ok(sig_bytes)) =
-                                    (signer_hex.parse::<PublicKey>(), hex::decode(sig_hex))
-                                {
-                                    // Anyone can answer in a member's name: one that does not
-                                    // verify keeps the member's own from nobody.
-                                    let verifies = voter_set
-                                        .all_voters()
-                                        .contains(&signer)
-                                        && bitcoin::secp256k1::schnorr::Signature::from_slice(
-                                            &sig_bytes,
-                                        )
-                                        .is_ok_and(|s| {
-                                            let key = signer.x_only_public_key().0;
-                                            secp.verify_schnorr(&s, &msg, &key).is_ok()
-                                        });
-                                    if verifies && !signatures.contains_key(&signer) {
-                                        let mut sig_arr = [0u8; 64];
-                                        sig_arr.copy_from_slice(&sig_bytes);
-                                        signatures.insert(signer, sig_arr);
-                                        println!(
-                                            "    Received signature from {}...",
-                                            &signer.to_string()[..16]
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            println!(
-                "    Poll {}/{}: {}/{} signatures",
-                attempt,
-                max_attempts,
-                signatures.len(),
-                required_sigs
-            );
-
-            if signatures.len() >= required_sigs {
-                break;
-            }
-        }
-    }
-
-    if signatures.len() < required_sigs {
-        return Err(format!(
-            "Could not collect enough signatures ({}/{}). Confiscation failed.",
-            signatures.len(),
-            required_sigs
-        )
-        .into());
-    }
-
-    // Build witness
-    println!();
-    println!("  Building witness with {} signatures...", signatures.len());
-
-    let control_block = taproot_output
-        .control_block_for_tier(tier_index)
-        .ok_or("Failed to get control block for tier")?;
-
-    let mut witness = Witness::new();
-    let sorted_keys = voter_set.sorted_x_only_pubkeys();
-
-    for x_only in sorted_keys.iter().rev() {
-        for voter in voter_set.all_voters() {
-            if voter.x_only_public_key().0 == *x_only {
-                if let Some(sig) = signatures.get(&voter) {
-                    witness.push(sig);
-                } else {
-                    witness.push(&[] as &[u8]);
-                }
-                break;
-            }
-        }
-    }
-
-    witness.push(leaf_script.as_bytes());
-    witness.push(control_block.serialize());
-
-    confiscation_tx.input[0].witness = witness;
-
-    // Broadcast
-    println!("  Broadcasting confiscation transaction...");
-
-    let data_dir = config.data_dir.clone();
-    // CLI builds a transient watch-only wallet for the broadcast.
-    // The seed travels through a per-call LocalSigner — same key
-    // material, same on-chain addresses as the legacy seed-embedded
-    // descriptor, just routed via the Signer trait.
-    let xpriv_for_wallet = bitcoin::bip32::Xpriv::new_master(config.network, &config.seed)
-        .map_err(|e| {
-            crate::Error::Wallet(format!("xpriv from seed for transient wallet: {}", e))
-        })?;
-    let signer_for_wallet = deposits_signer_api::LocalSigner::from_xpriv(xpriv_for_wallet)
-        .map_err(|e| {
-            crate::Error::Wallet(format!(
-                "LocalSigner::from_xpriv for transient wallet: {}",
-                e
-            ))
-        })?;
-    let wallet = crate::wallet::Wallet::new(
-        &signer_for_wallet,
-        config.network,
-        data_dir,
-        config.electrum_url.clone(),
-    )?;
-    wallet.broadcast(&confiscation_tx)?;
-
-    let confiscation_txid = confiscation_tx.compute_txid();
-
-    // Persist the confiscation txid so `recovery forfeit-sweep` can later
-    // locate the armer-share outputs (vouts 1..=N of this TX) without the
-    // operator hand-carrying the txid. Sibling file to the
-    // `lottery_preimage_<prefix>.hex` convention; JSON so future fields
-    // (serde-defaulted) keep old files loadable.
-    let confiscation_state_path = format!(
-        "{}/confiscation_state_{}.json",
-        config.data_dir.display(),
-        &ledger_id[..16.min(ledger_id.len())]
-    );
-    let confiscation_state = serde_json::json!({
-        "ledger_id": ledger_id,
-        "confiscation_txid": confiscation_txid.to_string(),
-    });
-    if let Err(e) = std::fs::write(&confiscation_state_path, confiscation_state.to_string()) {
-        eprintln!(
-            "  warning: failed to persist confiscation txid to {}: {} \
-             (forfeit-sweep will need --confiscation-txid {})",
-            confiscation_state_path, e, confiscation_txid
-        );
-    } else {
-        println!("  Saved confiscation state: {}", confiscation_state_path);
-    }
-
-    println!();
-    println!("Confiscation transaction broadcast!");
-    println!("  Txid: {}", confiscation_txid);
-    println!("  Lottery address: {}", lottery_output.address);
-    println!();
-    println!("Next steps:");
-    println!("  1. Wait for confirmation");
-    println!(
-        "  2. All participants run: recovery reveal {}...",
-        &ledger_id[..16.min(ledger_id.len())]
-    );
-    println!(
-        "  3. Winner runs: recovery lottery-claim {}...",
-        &ledger_id[..16.min(ledger_id.len())]
-    );
-
-    Ok(())
+/// Refuses, in both forms. The confiscation this built had no anchor and its own fee and amounts, and the
+/// punitive form paid armer shares: no node builds that one and no judge reads it, so whoever signed it was
+/// convicted of an unauthorised spend, with no challenge first. At the tier where one signature is enough
+/// it needed nobody else (docs/ADVERSARIAL.md in cl-deposits, 2026-12-17).
+pub async fn recovery_confiscate(_: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    Err("`recovery confiscate` is withdrawn, and nothing was signed. The confiscation it built is not \
+         the one the rules allow: whoever signs it is convicted of an unauthorised spend, and can lose \
+         the vaults of the ledgers they operate. Use `deposits-node run` instead: a running node enters the dispute, arms, \
+         and proposes or signs the right confiscation by itself when it is due."
+        .into())
 }
 
 /// Sweep forfeited armer-share outputs after a punitive confiscation.
@@ -4899,7 +4160,7 @@ pub async fn recovery_lottery_claim(args: &[String]) -> Result<(), Box<dyn std::
         &winner_participant.target_reserves[..20.min(winner_participant.target_reserves.len())]
     );
 
-    if *winner_pubkey != our_pubkey {
+    if !deposits_core::acceptance::same_party(winner_pubkey, &our_pubkey) {
         println!();
         println!("You did not win. Run 'recovery release' to publish DisputeYield.");
         return Ok(());
@@ -5195,7 +4456,7 @@ pub async fn recovery_lottery_claim(args: &[String]) -> Result<(), Box<dyn std::
     for event in update_events.iter() {
         if let Ok(tlv_bytes) = BASE64.decode(&event.content) {
             if let Ok(update) = SignedLedgerUpdate::decode_authentic(&tlv_bytes) {
-                if update.operator_id == our_pubkey {
+                if deposits_core::acceptance::same_party(&update.operator_id, &our_pubkey) {
                     if let Ok(op) = LedgerOperation::tlv_decode(&update.message) {
                         if matches!(op, LedgerOperation::DisputeArmed { .. }) {
                             our_armed = Some(update);
@@ -5387,7 +4648,7 @@ pub async fn recovery_rotate_to_quorum(args: &[String]) -> Result<(), Box<dyn st
     // Find our updates (we're the new operator after DisputeAcquire)
     let our_updates: Vec<&SignedLedgerUpdate> = updates
         .iter()
-        .filter(|u| u.operator_id == our_pubkey)
+        .filter(|u| deposits_core::acceptance::same_party(&u.operator_id, &our_pubkey))
         .collect();
 
     if our_updates.is_empty() {
@@ -5853,7 +5114,7 @@ pub async fn recovery_publish_fraud_broadcast(
     let keys = Keys::new(nostr_sk);
 
     let client = Client::new(keys.clone());
-    client.add_relay(relay_url).await?;
+    client.pool().add_relay(relay_url, deposits_nostr::relay_options()).await?;
     client.connect().await;
 
     // Re-serialize through our own serializer (no extra fields, etc.).
@@ -6000,7 +5261,13 @@ pub async fn recovery_confiscate_plan(args: &[String]) -> Result<(), Box<dyn std
 
     // ── 1. Discover the fraud proof ──
     println!("\n── 1. Fraud proof ──");
-    let on_relay = node.fetch_fraud_proof_type_for_ledger(&ledger_id).await;
+    let on_relay = match node.fetch_fraud_proof_type_for_ledger(&ledger_id).await {
+        Ok(t) => t,
+        Err(e) => {
+            println!("  on-relay type:    {e}");
+            None
+        }
+    };
     let proof_type: Option<deposits_core::fraud::FraudProofType> =
         match (proof_type_override, on_relay) {
             (Some(ovr), Some(rly)) => {
@@ -6110,7 +5377,7 @@ pub async fn recovery_confiscate_plan(args: &[String]) -> Result<(), Box<dyn std
 
     let we_already_disputed = existing_enters
         .iter()
-        .any(|(pk, _, _, _)| hex::encode(pk.serialize()) == our_pubkey);
+        .any(|(pk, _, _, _)| hex::encode(pk.serialize())[2..] == our_pubkey[2..]);
 
     let last_valid_sequence = if let Some(n) = override_last_valid_sequence {
         println!("  --last-valid-sequence override = {}", n);
@@ -6164,7 +5431,7 @@ pub async fn recovery_confiscate_plan(args: &[String]) -> Result<(), Box<dyn std
         let resolved = existing_enters[0].3;
         println!("  existing fork-branch DisputeEnter(s):");
         for (pk, seq, reason, lvs) in &existing_enters {
-            let marker = if hex::encode(pk.serialize()) == our_pubkey {
+            let marker = if hex::encode(pk.serialize())[2..] == our_pubkey[2..] {
                 " (us)"
             } else {
                 ""
@@ -6516,7 +5783,7 @@ pub async fn recovery_confiscate_plan(args: &[String]) -> Result<(), Box<dyn std
         }
     }
 
-    println!("\n=== plan OK — would broadcast on real `recovery confiscate` ===");
+    println!("\n=== plan OK — a running node builds its own ===");
     Ok(())
 }
 
@@ -6674,8 +5941,8 @@ pub async fn recovery_refund(args: &[String]) -> Result<(), Box<dyn std::error::
         let unspent = funded.saturating_sub(spent);
         if unspent > 0 {
             return Err(format!(
-                "reserves UTXO has unspent funds ({} txos) — use standard \
-                 `recovery confiscate`, not refund",
+                "reserves UTXO has unspent funds ({} txos): the members' running \
+                 nodes confiscate it, no refund is due",
                 unspent
             )
             .into());
@@ -6688,11 +5955,10 @@ pub async fn recovery_refund(args: &[String]) -> Result<(), Box<dyn std::error::
 
     // The lottery's participants and what each pledged, by the DEP-03 cut: as the signers read them.
     let set = crate::node::armers::cli_armer_set_updates(&config.electrum_url, &updates)?;
-    let rc_decls: std::collections::HashMap<PublicKey, ReplacementCollateral> = set
-        .participants
-        .iter()
-        .filter_map(|a| Some((a.key, a.collateral.clone()?)))
-        .collect();
+    let input_specs = crate::node::request_handlers::cooperative_refund::refund_inputs(
+        &*crate::chain_backend::from_env(&config.electrum_url),
+        &set,
+    )?;
     let participants: Vec<(PublicKey, LotteryParticipant)> = set
         .participants
         .into_iter()
@@ -6706,55 +5972,7 @@ pub async fn recovery_refund(args: &[String]) -> Result<(), Box<dyn std::error::
         .into());
     }
     println!("  {} lottery participants", participants.len());
-    println!("  {} replacement-collateral declarations", rc_decls.len());
-
-    // All participants MUST have declared RCs — otherwise we have no
-    // input to spend for them.
-    let mut missing_rc: Vec<PublicKey> = Vec::new();
-    for (pk, _) in &participants {
-        if !rc_decls.contains_key(pk) {
-            missing_rc.push(*pk);
-        }
-    }
-    if !missing_rc.is_empty() {
-        return Err(format!(
-            "{} participant(s) lack replacement_collateral declarations — \
-             cannot fund cooperative refund without their pledged UTXO",
-            missing_rc.len()
-        )
-        .into());
-    }
-
-    // Build deterministic input set: each disputant's RC outpoint,
-    // sorted by (txid_bytes, vout). Track each input's owner pubkey
-    // and amount for sighashing.
-    #[derive(Clone)]
-    struct InputSpec {
-        outpoint: OutPoint,
-        amount: u64,
-        owner: PublicKey,
-        script: ScriptBuf,
-    }
-    let mut input_specs: Vec<InputSpec> = Vec::new();
-    for (pk, _) in &participants {
-        let rc = rc_decls[pk];
-        let txid = bitcoin::Txid::from_raw_hash(bitcoin::hashes::Hash::from_byte_array(rc.txid));
-        let outpoint = OutPoint::new(txid, rc.vout);
-        let compressed = bitcoin::CompressedPublicKey::from_slice(&pk.serialize())
-            .map_err(|e| format!("compressed pubkey for {}: {}", &pk.to_string()[..16], e))?;
-        let script = bitcoin::Address::p2wpkh(&compressed, config.network).script_pubkey();
-        input_specs.push(InputSpec {
-            outpoint,
-            amount: rc.amount,
-            owner: *pk,
-            script,
-        });
-    }
-    input_specs.sort_by(|a, b| {
-        let at: [u8; 32] = *a.outpoint.txid.as_ref();
-        let bt: [u8; 32] = *b.outpoint.txid.as_ref();
-        at.cmp(&bt).then(a.outpoint.vout.cmp(&b.outpoint.vout))
-    });
+    println!("  {} replacement-collateral declarations", input_specs.len());
 
     // DEP-06: the recovery voters of the vault's governing QuorumBegin (≤ the fork point).
     let (recovery_voters, recovery_threshold) =
@@ -6842,7 +6060,7 @@ pub async fn recovery_refund(args: &[String]) -> Result<(), Box<dyn std::error::
                 .p2wpkh_signature_hash(
                     i,
                     &spec.script,
-                    Amount::from_sat(spec.amount),
+                    Amount::from_sat(spec.value),
                     EcdsaSighashType::All,
                 )
                 .map_err(|e| format!("sighash for input {}: {}", i, e))?;
@@ -6860,19 +6078,17 @@ pub async fn recovery_refund(args: &[String]) -> Result<(), Box<dyn std::error::
         .await?;
 
     for (i, spec) in input_specs.iter().enumerate() {
-        if spec.owner == our_pubkey {
-            // Sign locally.
-            let sig = signer
-                .ecdsa_sign_sighash(
-                    &SignContext::no_ledger(SigPurpose::OnchainSighash),
-                    &sighashes[i],
-                )
+        if deposits_core::acceptance::same_party(&spec.owner, &our_pubkey) {
+            // Sign locally, under the form of our key our pledged coin commits to.
+            let coin_key = crate::node::self_key::p2wpkh_form(&our_pubkey, &spec.script)
+                .ok_or_else(|| format!("input {} is not a P2WPKH output of our key", i))?;
+            let sig = crate::node::self_key::sign_p2wpkh_digest(&*signer, &our_pubkey, &coin_key, sighashes[i])
                 .map_err(|e| format!("local sign for input {}: {}", i, e))?;
             let mut sig_bytes = sig.serialize_der().to_vec();
             sig_bytes.push(EcdsaSighashType::All as u8);
             let mut w = Witness::new();
             w.push(&sig_bytes);
-            w.push(our_pubkey.serialize());
+            w.push(coin_key.serialize());
             witnesses[i] = Some(w);
             println!("    Input {} signed locally (us)", i);
         } else {

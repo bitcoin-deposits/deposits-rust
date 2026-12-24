@@ -97,6 +97,11 @@ pub struct NodeConfig {
     /// watch-only descriptor split is its own follow-up.
     pub signer: Option<RemoteSignerConfig>,
 
+    /// Where a daemon that holds its own key keeps its signed marks
+    /// (`crate::signed_marks`); `None`: `anti_equivocation.json` in the data dir. Kept where the
+    /// data dir's backups are not, it is what says a restored data dir is behind.
+    pub signed_marks: Option<PathBuf>,
+
     /// How many days before `quorum_expiry` the daemon should auto-rotate
     /// the quorum. The auto-refresh task triggers when
     /// `current_block + rotate_before_expiry_days × 144 ≥ quorum_expiry`,
@@ -767,6 +772,10 @@ pub struct Node {
     chain_health: chain_health::ChainHealth,
     /// Last block the vault-spend watch has scanned (`node::vault_watch`).
     pub(crate) vault_scanned: Mutex<Option<u32>>,
+    /// How long one pass reads blocks, for the live watch and for the read-back each.
+    pub(crate) vault_scan_budget: Mutex<std::time::Duration>,
+    /// The block it scanned last, and the vault spends it has read (`node::vault_watch`).
+    pub(crate) vault_scan_marks: Mutex<crate::node::vault_watch::ScanMarks>,
     /// Migration proofs whose accused may still answer ([`accusations`]).
     pub(crate) accusations: Mutex<accusations::Accusations>,
     /// Until when the signers of a challenged spend may answer ([`accusations`]).
@@ -846,6 +855,9 @@ pub struct Node {
     /// Esplora endpoint for chain sync, retained so per-ledger wallets
     /// can build their own clients. Comes from `NodeConfig::electrum_url`.
     pub(crate) electrum_url: String,
+
+    /// DEP-08: the receive_witness nonces spent, kept until their expiry, on disk.
+    pub(crate) receive_nonces: receive_nonces::ReceiveNonces,
 }
 
 impl Node {
@@ -901,15 +913,24 @@ pub(crate) mod second_dispute_tests;
 #[cfg(test)]
 mod acquisition_tests;
 #[cfg(test)]
+mod lapse_tests;
+#[cfg(test)]
 mod expiry_wait_tests;
 #[cfg(test)]
 mod huge_sequence_tests;
+#[cfg(test)]
+mod flood_stall_tests;
 #[cfg(test)]
 mod named_dispute_tests;
 #[cfg(test)]
 mod outcome_queue_tests;
 #[cfg(test)]
 mod pending_ids_tests;
+#[cfg(test)]
+mod receive_witness_tests;
+pub(crate) mod receive_nonces;
+#[cfg(test)]
+mod count_bounds_tests;
 #[cfg(test)]
 mod recovery_command_tests;
 #[cfg(test)]
@@ -938,6 +959,8 @@ mod wallet_verify_tests;
 mod rule_break_tests;
 #[cfg(test)]
 mod fork_point_read_tests;
+#[cfg(test)]
+mod cut_read_tests;
 #[cfg(test)]
 mod whole_read_tests;
 #[cfg(test)]
@@ -1007,10 +1030,18 @@ pub mod write_ahead;
 mod hidden_challenge_tests;
 pub(crate) mod lapse_excuse;
 mod lasting_events;
+pub mod advert_store;
 mod manifests;
 mod relays_gone;
 #[cfg(test)]
+mod advert_retract_tests;
+#[cfg(test)]
 mod manifests_tests;
+pub mod self_key;
+#[cfg(test)]
+mod self_by_x_tests;
+#[cfg(test)]
+mod operator_restore_tests;
 mod missed;
 #[cfg(test)]
 mod missed_tests;

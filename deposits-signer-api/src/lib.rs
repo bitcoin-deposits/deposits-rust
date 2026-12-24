@@ -300,6 +300,36 @@ pub trait Signer: Send + Sync {
         ))
     }
 
+    /// The digest signed at [`Self::operator_mark`], from a signer whose record keeps it: the one
+    /// update that may be signed again at the mark.
+    fn operator_mark_digest(&self, ledger_id: &[u8; 32]) -> Result<Option<[u8; 32]>, SignerError> {
+        let _ = ledger_id;
+        Ok(None)
+    }
+
+    /// [`Self::bip340_sign`] for an update of a dispute fork: the daemon signs it in the operator
+    /// role of another's ledger, at sequences of its own fork, and a record of the ledgers it
+    /// operates kept in the daemon does not count it. A signer that makes no such difference
+    /// (deposits-signer) signs it as any other.
+    fn bip340_sign_on_fork(
+        &self,
+        ctx: &SignContext,
+        digest: &[u8; 32],
+    ) -> Result<[u8; 64], SignerError> {
+        self.bip340_sign(ctx, digest)
+    }
+
+    /// The highest sequence this signer has signed as the operator of `ledger_id`, from a record
+    /// that outlives the daemon's data dir (deposits-signer's `SeqPolicy`); `Ok(None)`: it keeps
+    /// such a record and has none for this ledger. `Unsupported`: it keeps no record (a key held
+    /// in the daemon's own process).
+    fn operator_mark(&self, ledger_id: &[u8; 32]) -> Result<Option<u64>, SignerError> {
+        let _ = ledger_id;
+        Err(SignerError::Unsupported(
+            "this signer keeps no record of what it signed".to_string(),
+        ))
+    }
+
     /// Issue a sibling-derived **Nostr identity** secret that the daemon
     /// holds locally for Nostr-layer ops (event signing, NIP-04 ECDH,
     /// gift-wrap seals).

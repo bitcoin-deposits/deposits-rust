@@ -557,7 +557,7 @@ impl Node {
         (ledgers.iter().filter(|(id, _)| id.len() == 64))
             .filter_map(|(id, l)| {
                 let l = l.read().unwrap();
-                let ours = l.state.operator_key == self.node_id
+                let ours = self.is_me(&l.state.operator_key)
                     && l.state.dispute_state == deposits_core::types::DisputeState::Normal;
                 let join = (l.state.joined_quorums.iter())
                     .find(|j| j.operator_id == operator && j.ledger_id == theirs)

@@ -53,7 +53,7 @@ pub(crate) fn backfill_decision(
     let mut ours: Vec<&SignedLedgerUpdate> = Vec::new();
     for u in relay.iter().filter(|u| {
         u.sequence_number == seq
-            && u.operator_id == *me
+            && deposits_core::acceptance::same_party(&u.operator_id, me)
             && u.content_hash == u.compute_hash()
             && u.verify_operator_signature().is_ok()
     }) {
@@ -88,7 +88,7 @@ pub(crate) fn armed_round1_tip<'a>(
     me: &bitcoin::secp256k1::PublicKey,
 ) -> Option<&'a SignedLedgerUpdate> {
     let tip = history.last()?;
-    (tip.operator_id == *me
+    (deposits_core::acceptance::same_party(&tip.operator_id, me)
         && matches!(
             LedgerOperation::tlv_decode(&tip.message),
             Ok(LedgerOperation::DisputeArmed { rearm_round, .. }) if rearm_round.unwrap_or(1) <= 1
@@ -142,7 +142,7 @@ impl super::Node {
                 .filter(|(k, _)| k.len() > 64)
                 .filter_map(|(k, arc)| {
                     let l = arc.read().unwrap();
-                    if l.state.parent_pubkey != self.node_id
+                    if !self.is_me(&l.state.parent_pubkey)
                         || l.state.dispute_state != deposits_core::types::DisputeState::Armed
                     {
                         return None;

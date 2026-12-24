@@ -30,9 +30,9 @@ use std::time::{Duration, Instant};
 const WINDOW: u64 = 100;
 /// And when some seem missing.
 const CLOSER: usize = 20;
-/// No relay gives fewer events than this of what it has (DEP-04's readers count on it too): an
-/// answer of as many may not be all.
-const RELAY_CAP: usize = 100;
+/// A relay a node reads gives at least this many events at once (DEP-04; decision 72; cl
+/// `*gap-relay-cap*`): an answer of as many may not be all.
+const RELAY_CAP: usize = crate::nostr::RELAY_GIVES_AT_LEAST;
 /// How long a pass goes on reading from one relay about one ledger.
 const READS_FOR: Duration = Duration::from_secs(60);
 /// The most sent to one relay for one ledger in a pass.
@@ -352,7 +352,7 @@ impl Node {
         let owned: Vec<String> = {
             let ledgers = self.handler.ledgers.lock().unwrap();
             let ours = ledgers.iter().filter(|(id, l)| {
-                id.len() == 64 && l.read().unwrap().operator_key() == self.node_id
+                id.len() == 64 && self.is_me(&l.read().unwrap().operator_key())
             });
             ours.map(|(id, _)| id.clone()).collect()
         };

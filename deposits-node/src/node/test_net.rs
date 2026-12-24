@@ -68,6 +68,14 @@ pub(crate) struct FakeChain {
     pub handed: Mutex<Vec<Txid>>,
     /// Whoever broadcasts next dies there: 1 before it is handed over, 2 right after.
     pub dies: std::sync::atomic::AtomicU8,
+    /// Heights whose spends the next scan of them leaves out, and says nothing: a wrong answer, once.
+    pub lies: Mutex<std::collections::HashSet<u32>>,
+    /// Whether it gives no block above its tip (after [`Self::shorten`]).
+    pub short: std::sync::atomic::AtomicBool,
+    /// Whether it scans no block for spends, as esplora and electrum do not.
+    pub no_scans: std::sync::atomic::AtomicBool,
+    /// What it names, once, as the spender of an output once that is spent: a wrong answer.
+    pub wrong_spender: Mutex<Option<(OutPoint, Transaction)>>,
 }
 
 impl FakeChain {
@@ -111,6 +119,13 @@ impl FakeChain {
     pub fn evict(&self, txid: Txid) {
         let gone = self.state.lock().unwrap().txs.remove(&txid);
         assert!(gone.is_some_and(|(_, at)| at.is_none()));
+    }
+    /// A reorganisation to a chain shorter than this one: the blocks from `fork` up are other blocks,
+    /// and the tip is `tip`; no block above it is given.
+    pub fn shorten(&self, fork: u32, tip: u32) {
+        self.reorg(fork, None);
+        self.state.lock().unwrap().tip = tip;
+        self.short.store(true, std::sync::atomic::Ordering::Relaxed);
     }
     /// Advance without confirming what is waiting.
     pub fn skip(&self, n: u32) {
@@ -185,6 +200,12 @@ impl FakeChain {
             .find(|(t, _)| t.input.iter().any(|i| i.previous_output == o))
             .map(|(t, _)| t.clone())
     }
+    /// The coin at `o` as holding `sats`, under the id it has: a stand-in for a pledge declared at
+    /// less than its coin holds (a node declares its coin's whole value; a hand-made arm need not).
+    pub fn holds(&self, o: OutPoint, sats: u64) {
+        let mut s = self.state.lock().unwrap();
+        s.txs.get_mut(&o.txid).unwrap().0.output[o.vout as usize].value = bitcoin::Amount::from_sat(sats);
+    }
     /// The chain as it would be had `new` confirmed where `old` did.
     pub fn swap(&self, old: &Transaction, new: &Transaction) {
         let mut s = self.state.lock().unwrap();
@@ -242,6 +263,9 @@ impl ChainBackend for FakeChain {
     }
     fn get_block_hash(&self, height: u32) -> Result<BlockHash, Error> {
         self.answers()?;
+        if self.short.load(std::sync::atomic::Ordering::Relaxed) && height > self.tip() {
+            return Err(Error::Wallet(format!("no block at {height}")));
+        }
         Ok(BlockHash::from_byte_array(self.hash_now(height)))
     }
     fn block_time(&self, height: u32) -> Result<Option<u64>, Error> {
@@ -251,6 +275,9 @@ impl ChainBackend for FakeChain {
         self.answers()?;
         let h: [u8; 32] = hash.to_byte_array();
         Ok((0..=self.tip()).rev().find(|n| self.hash_now(*n) == h))
+    }
+    fn scans_blocks(&self) -> bool {
+        !self.no_scans.load(std::sync::atomic::Ordering::Relaxed)
     }
     fn reads_blocks(&self) -> bool {
         true
@@ -369,14 +396,23 @@ impl ChainBackend for FakeChain {
         watched: &std::collections::HashSet<OutPoint>,
     ) -> Result<Vec<crate::chain_backend::ScannedSpend>, Error> {
         self.answers()?;
+        if self.no_scans.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(Error::Wallet("this chain backend cannot scan blocks for outpoint spends".into()));
+        }
         let missing = self.missing.load(std::sync::atomic::Ordering::Relaxed);
         if missing != 0 && (from..=to).contains(&missing) {
             return Err(Error::Wallet(format!("block {missing} was not given")));
         }
         let s = self.state.lock().unwrap();
+        let lied: std::collections::HashSet<u32> = {
+            let mut lies = self.lies.lock().unwrap();
+            let now: std::collections::HashSet<u32> = lies.iter().copied().filter(|h| (from..=to).contains(h)).collect();
+            lies.retain(|h| !now.contains(h));
+            now
+        };
         let mut found = Vec::new();
         for (tx, h) in s.txs.values() {
-            let Some(height) = h.filter(|h| (from..=to).contains(h)) else {
+            let Some(height) = h.filter(|h| (from..=to).contains(h) && !lied.contains(h)) else {
                 continue;
             };
             for i in &tx.input {
@@ -404,6 +440,11 @@ impl ChainBackend for FakeChain {
         _script: &bitcoin::Script,
         _from: u32,
     ) -> Result<Option<Transaction>, Error> {
+        let mut wrong = self.wrong_spender.lock().unwrap();
+        if wrong.as_ref().is_some_and(|(o, _)| o == outpoint) && self.spender(*outpoint).is_some() {
+            return Ok(wrong.take().map(|(_, tx)| tx));
+        }
+        drop(wrong);
         Ok(self.spender(*outpoint))
     }
     /// As a mempool: every input exists and is unspent, or spent only by unconfirmed
@@ -525,7 +566,72 @@ pub(crate) fn lose(url: &str, gone: impl Fn(&nostr_sdk::Event) -> bool) {
 /// Have the relay at `url` hold `events` too, as if published while nobody listened.
 pub(crate) fn give(url: &str, events: Vec<nostr_sdk::Event>) {
     let store = stores().lock().unwrap().get(url).unwrap().clone();
+    let events = events.into_iter().map(|e| bus_twin(&e).unwrap_or(e));
     store.lock().unwrap().extend(events);
+}
+
+/// `DEPOSITS_TEST_TWIN_BUS=all|odd|even`: every relay of every test holds, in the place of each
+/// update it is sent or given (all of them, or those whose sha256(chain hash) starts with an odd or
+/// an even byte), the update's operator-flipped parity copy under a stranger's name, with the
+/// event's tags and time. A copy is the update it copies (DEP-02), so no test may tell: whatever
+/// fails under the switch reads raw events by 33 bytes, decides by 33 bytes, or does not form a
+/// world. (cl-deposits' `CLD_TEST_TWIN_BUS`.)
+fn twin_bus() -> Option<&'static str> {
+    static MODE: OnceLock<Option<String>> = OnceLock::new();
+    MODE.get_or_init(|| std::env::var("DEPOSITS_TEST_TWIN_BUS").ok().filter(|m| !m.is_empty()))
+        .as_deref()
+}
+
+/// What a relay under [`twin_bus`] holds in the place of `e`, if anything else.
+pub(crate) fn bus_twin(e: &nostr_sdk::Event) -> Option<nostr_sdk::Event> {
+    use base64::Engine as _;
+    use bitcoin::hashes::{sha256, Hash};
+    use deposits_core::tlv::{TlvDecode, TlvEncode};
+    let mode = twin_bus()?;
+    if e.kind.as_u16() != 9100 {
+        return None;
+    }
+    let bytes = base64::engine::general_purpose::STANDARD.decode(&e.content).ok()?;
+    let u = deposits_core::SignedLedgerUpdate::tlv_decode(&bytes).ok()?;
+    let odd = sha256::Hash::hash(&u.chain_hash()).to_byte_array()[0] & 1 == 1;
+    match mode {
+        "all" => {}
+        "odd" if odd => {}
+        "even" if !odd => {}
+        "odd" | "even" => return None,
+        other => panic!("DEPOSITS_TEST_TWIN_BUS={other}: all, odd or even"),
+    }
+    let mut k = u.operator_id.serialize();
+    k[0] ^= 1;
+    let mut c = u.clone();
+    c.operator_id = bitcoin::secp256k1::PublicKey::from_slice(&k).ok()?;
+    let c = deposits_core::SignedLedgerUpdate::tlv_decode(&c.tlv_encode()).ok()?;
+    if c.verify_authentic().is_err() || c == u {
+        return None;
+    }
+    let stranger = nostr_sdk::Keys::parse(&hex::encode([0x5e; 32])).unwrap();
+    nostr_sdk::EventBuilder::new(e.kind, base64::engine::general_purpose::STANDARD.encode(c.tlv_encode()))
+        .tags(e.tags.clone())
+        .custom_created_at(e.created_at)
+        .sign_with_keys(&stranger)
+        .ok()
+}
+
+type Swap = Arc<dyn Fn(&nostr_sdk::Event) -> Option<nostr_sdk::Event> + Send + Sync>;
+/// Relays, by url, that put another event in the place of some they are sent ([`swap`]).
+fn swapping() -> &'static Mutex<HashMap<String, Swap>> {
+    static M: OnceLock<Mutex<HashMap<String, Swap>>> = OnceLock::new();
+    M.get_or_init(Default::default)
+}
+
+/// Have the relay at `url` take, for each event `with` gives another for, that other in its place:
+/// stored and delivered instead, the sender told its own was taken. A relay that holds only a copy
+/// of an update, the update lost there or never delivered.
+pub(crate) fn swap(
+    url: &str,
+    with: impl Fn(&nostr_sdk::Event) -> Option<nostr_sdk::Event> + Send + Sync + 'static,
+) {
+    swapping().lock().unwrap().insert(url.into(), Arc::new(with));
 }
 
 /// Relays, by url, that give no more than so many events to a filter ([`cap`]).
@@ -537,6 +643,18 @@ fn capped() -> &'static Mutex<HashMap<String, usize>> {
 /// Have the relay at `url` answer each filter with its newest `n` at most, whatever it asks for.
 pub(crate) fn cap(url: &str, n: usize) {
     capped().lock().unwrap().insert(url.into(), n);
+}
+
+type FilterCap = fn(&nostr_sdk::Filter) -> Option<usize>;
+/// Relays, by url, whose cap depends on the filter ([`cap_by`]).
+fn capped_by() -> &'static Mutex<HashMap<String, FilterCap>> {
+    static M: OnceLock<Mutex<HashMap<String, FilterCap>>> = OnceLock::new();
+    M.get_or_init(Default::default)
+}
+
+/// Have the relay at `url` answer a filter with its newest `by(filter)` at most, where that says.
+pub(crate) fn cap_by(url: &str, by: FilterCap) {
+    capped_by().lock().unwrap().insert(url.into(), by);
 }
 
 /// Have the relay at `url` give whatever it is asked for at once, as no real one does: for a test that
@@ -637,6 +755,13 @@ async fn spawn_relay_full(
     let rule = Arc::new(rule);
     let (live, _) = tokio::sync::broadcast::channel::<Event>(65536);
     let name = url.clone();
+    if twin_bus().is_some() {
+        for e in stored.lock().unwrap().iter_mut() {
+            if let Some(t) = bus_twin(e) {
+                *e = t;
+            }
+        }
+    }
     stores().lock().unwrap().insert(url.clone(), stored.clone());
     let (answers, asked) = (
         Arc::new(answers),
@@ -668,21 +793,37 @@ async fn spawn_relay_full(
                                         Rule::Lose => continue,
                                         Rule::Refuse => true,
                                     };
+                                    // the sender hears of its own event, whatever is kept in its place ([`swap`])
+                                    let sent = e.id;
+                                    let other = swapping().lock().unwrap().get(&name).cloned();
+                                    let e = match other.and_then(|s| s(&e)).or_else(|| bus_twin(&e)) {
+                                        Some(o) if !refused => Box::new(o),
+                                        _ => e,
+                                    };
                                     let known = stored.lock().unwrap().iter().any(|s| s.id == e.id);
                                     if refused || known {
                                         let why = if refused { "blocked: for now" } else { "duplicate:" };
-                                        let ok = RelayMessage::ok(e.id, !refused, why);
+                                        let ok = RelayMessage::ok(sent, !refused, why);
                                         if out.send(Ws::Text(ok.as_json().into())).await.is_err() { return }
                                         continue;
                                     }
                                     // Requests are ephemeral; answers are kept, for an asker
                                     // that subscribes after they were sent (as the CLI polls).
+                                    if e.kind.as_u16() == 5 {
+                                        // NIP-09: its author's events it names by "e" are gone
+                                        let named: Vec<String> = (e.tags.iter())
+                                            .filter(|t| t.as_slice().first().map(String::as_str) == Some("e"))
+                                            .filter_map(|t| t.as_slice().get(1).cloned())
+                                            .collect();
+                                        (stored.lock().unwrap())
+                                            .retain(|s| s.pubkey != e.pubkey || !named.contains(&s.id.to_hex()));
+                                    }
                                     if e.kind.as_u16() != 20101 {
                                         stored.lock().unwrap().push((*e).clone());
                                     } else if let Some(s) = stalled().lock().unwrap().get_mut(&name) {
                                         s.1 = false;
                                     }
-                                    let ok = RelayMessage::ok(e.id, true, "");
+                                    let ok = RelayMessage::ok(sent, true, "");
                                     let _ = live.send(*e);
                                     if out.send(Ws::Text(ok.as_json().into())).await.is_err() { return }
                                 }
@@ -699,7 +840,9 @@ async fn spawn_relay_full(
                                         for f in &filters {
                                             let mut hits: Vec<&Event> = stored.iter()
                                                 .filter(|e| f.match_event(e)).collect();
-                                            let most = capped().lock().unwrap().get(&name).copied();
+                                            let by = capped_by().lock().unwrap().get(&name).copied();
+                                            let most = by.and_then(|by| by(f))
+                                                .or_else(|| capped().lock().unwrap().get(&name).copied());
                                             if let Some(n) = f.limit.into_iter().chain(most).min() {
                                                 hits.sort_by_key(|e| (std::cmp::Reverse(e.created_at), e.id));
                                                 // and none gives more, but one that gives whatever it is asked for ([`uncap`])
@@ -804,6 +947,10 @@ impl TestNet {
             age: Default::default(),
             missing: Default::default(),
             blind: Default::default(),
+            lies: Default::default(),
+            short: Default::default(),
+            no_scans: Default::default(),
+            wrong_spender: Default::default(),
         });
         let chain_url = format!(
             "http://127.0.0.1:9/fake{}",
@@ -835,6 +982,7 @@ impl TestNet {
             fast_poll: true,
             skip_nostr_verify: false,
             signer: None,
+            signed_marks: None,
             rotate_before_expiry_days: 3,
             hub: None,
         }
@@ -974,8 +1122,18 @@ impl TestNode {
         l.clone()
     }
 
-    /// Start answering: what `Node::run` does with messages, without its periodic work.
+    /// Start answering: what `Node::run` does with messages, without its periodic work; and its
+    /// read of our own ledgers back from the relays, in the background as there.
     pub async fn start(&mut self) {
+        self.start_unread().await;
+        let node = self.node.clone();
+        self.pumps.push(tokio::spawn(async move {
+            node.catch_up_owned_ledgers_at_startup().await;
+        }));
+    }
+
+    /// [`Self::start`] without the read of our own ledgers: the time before it has finished.
+    pub async fn start_unread(&mut self) {
         self.node.start().await.unwrap();
         self.node.dispute_faults();
         let mut rx = self.node.actor_outbox_rx.lock().unwrap().take().unwrap();

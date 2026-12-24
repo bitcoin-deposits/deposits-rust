@@ -21,8 +21,8 @@
 
 use bitcoin::PublicKey;
 use deposits_protocol::messages::LedgerOperation;
-use deposits_protocol::types::Authority;
 use deposits_protocol::types::DescriptorWitness;
+use deposits_protocol::types::{Authority, Readings};
 use deposits_protocol::Authorizer;
 
 use super::{
@@ -58,7 +58,16 @@ impl Authorizer for Dep16Authorizer {
     }
 
     fn judge(&self, descriptor: &str, operation: &LedgerOperation) -> Authority {
-        contained(|| authorize_inner(&self.verifier, descriptor, operation))
+        self.judge_reading(descriptor, operation, &Readings::Unknown)
+    }
+
+    fn judge_reading(
+        &self,
+        descriptor: &str,
+        operation: &LedgerOperation,
+        readings: &Readings,
+    ) -> Authority {
+        contained(|| authorize_inner(&self.verifier, descriptor, operation, readings))
     }
 
     fn validate_descriptor(&self, descriptor: &str) -> Option<String> {
@@ -75,8 +84,8 @@ impl Authorizer for Dep16Authorizer {
 /// descriptors (`pk_threshold`, `pk_any`) collect one entry per signer.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct ReceiveWitness {
-    /// Per-deposit monotonic nonce. Bound into the operation preimage; future per-deposit
-    /// replay protection (phase 3) will reject `nonce <= last_seen`.
+    /// Bound into the operation preimage. An operator takes a nonce once per deposit and
+    /// ledger, and remembers it until `expiry` (DEP-08 §Receive Authorization).
     pub nonce: u64,
     /// Absolute block height after which this signature is no longer accepted.
     pub expiry: u32,
@@ -99,18 +108,110 @@ impl Dep16Authorizer {
         &self,
         descriptor: &str,
         deposit_id: &deposits_protocol::types::DepositId,
-        transfer_id: Option<&[u8]>,
+        scope: &super::operations::ReceiveScope,
         receive_witness: &ReceiveWitness,
+    ) -> bool {
+        self.authorize_receive_reading(
+            descriptor,
+            deposit_id,
+            scope,
+            receive_witness,
+            &Readings::Unknown,
+        )
+    }
+
+    /// [`Self::authorize_receive`] with what the descriptor may read of the deposit.
+    pub fn authorize_receive_reading(
+        &self,
+        descriptor: &str,
+        deposit_id: &deposits_protocol::types::DepositId,
+        scope: &super::operations::ReceiveScope,
+        receive_witness: &ReceiveWitness,
+        readings: &Readings,
     ) -> bool {
         contained(|| {
             authorize_receive_inner(
                 &self.verifier,
                 descriptor,
                 deposit_id,
-                transfer_id,
+                scope,
                 receive_witness,
+                readings,
             )
         }) == Authority::Granted
+    }
+}
+
+/// DEP-08: a receive witness needs this many blocks to go before its expiry, and an operator keeps
+/// its spent nonce this many blocks past it, so a reorganisation of up to twice this depth (DEP-02's
+/// 6) takes no witness twice.
+pub const RECEIVE_REORG_MARGIN: u32 = 6;
+
+/// DEP-08 §Receive authorization: why the `receive_witness` a request carries (`None`: it carries none)
+/// does not let the deposit of `descriptor` and `deposit_id` receive what `scope` names at `tip`, or
+/// `None` when it does. Refused when it is missing, has not the shape of a [`ReceiveWitness`], has
+/// expires too soon (`expiry < tip + RECEIVE_REORG_MARGIN`), expires past `tip + window` (the quorum's `max_op_expiry_blocks`: an
+/// operator keeps a spent nonce until its expiry, and none for ever), or does not satisfy the
+/// descriptor reading `readings`. Whether its nonce was spent already is the operator's to say. The
+/// one judgement every request handler makes, pinned by the shared vector `receive_witness.json`
+/// (cl-deposits `cf:receive-refusal` passes the same file).
+pub fn receive_refusal(
+    descriptor: &str,
+    deposit_id: &deposits_protocol::types::DepositId,
+    scope: &super::operations::ReceiveScope,
+    receive_witness: Option<&serde_json::Value>,
+    tip: u32,
+    window: u32,
+    readings: &Readings,
+) -> Option<String> {
+    let Some(value) = receive_witness else {
+        return Some("the deposit requires a receive_witness".to_string());
+    };
+    let witness: ReceiveWitness = match serde_json::from_value(value.clone()) {
+        Ok(w) => w,
+        Err(e) => {
+            return Some(format!(
+                "the receive_witness has not the shape {{nonce, expiry, signatures}}: {e}"
+            ))
+        }
+    };
+    if u64::from(witness.expiry) < u64::from(tip) + u64::from(RECEIVE_REORG_MARGIN) {
+        return Some(format!(
+            "the receive_witness expires too soon (expiry {} < tip {} + {})",
+            witness.expiry, tip, RECEIVE_REORG_MARGIN
+        ));
+    }
+    if u64::from(witness.expiry) > u64::from(tip) + u64::from(window) {
+        return Some(format!(
+            "the receive_witness expiry {} is past tip {} + max_op_expiry_blocks {}",
+            witness.expiry, tip, window
+        ));
+    }
+    // Each key 33 bytes of hex that is a point, each signature 64 bytes of hex, either case: else
+    // refused in so many words, as cl-deposits `cf:receive-refusal` refuses it.
+    let hex_of = |t: &str, n: usize| {
+        (t.len() == 2 * n && t.bytes().all(|b| b.is_ascii_hexdigit()))
+            .then(|| hex::decode(t).ok())
+            .flatten()
+    };
+    if witness.signatures.iter().any(|(k, sig)| {
+        hex_of(k, 33)
+            .and_then(|b| bitcoin::secp256k1::PublicKey::from_slice(&b).ok())
+            .is_none()
+            || hex_of(sig, 64).is_none()
+    }) {
+        return Some("the receive_witness names no key, or no signature, it could".to_string());
+    }
+    if Dep16Authorizer::new().authorize_receive_reading(
+        descriptor,
+        deposit_id,
+        scope,
+        &witness,
+        readings,
+    ) {
+        None
+    } else {
+        Some("the receive_witness does not satisfy the deposit's descriptor".to_string())
     }
 }
 
@@ -130,12 +231,16 @@ fn verdict(
     op: &OperationData<PublicKey>,
     witness: &Dep16Witness<PublicKey>,
     verifier: &EcdsaVerifier,
+    readings: &Readings,
 ) -> Option<Authority> {
-    let state = super::ProtocolLedgerState::empty();
+    let state = super::ProtocolLedgerState::of(readings);
     let result = super::arity::evaluate(d, op, &state, witness, verifier);
+    if state.refused() {
+        return Some(Authority::Denied);
+    }
     if let Some(what) = state.unread() {
         return Some(Authority::Unjudged(format!(
-            "the descriptor reads {what}, which this node does not record"
+            "the descriptor reads {what}, which no ledger records"
         )));
     }
     Some(if result.ok()? {
@@ -149,15 +254,16 @@ fn authorize_receive_inner(
     verifier: &EcdsaVerifier,
     descriptor: &str,
     deposit_id: &deposits_protocol::types::DepositId,
-    transfer_id: Option<&[u8]>,
+    scope: &super::operations::ReceiveScope,
     receive_witness: &ReceiveWitness,
+    readings: &Readings,
 ) -> Option<Authority> {
     let d = miniscript::calculus::parse::<PublicKey>(descriptor).ok()?;
     let op = super::operations::receive_op(
         deposit_id,
         receive_witness.nonce,
         receive_witness.expiry,
-        transfer_id,
+        scope,
     );
     let mut witness = Dep16Witness::<PublicKey>::empty();
     for (key_hex, sig_hex) in &receive_witness.signatures {
@@ -172,7 +278,7 @@ fn authorize_receive_inner(
         }
         witness = witness.with_signature(key, Dep16Signature(sig_bytes));
     }
-    verdict(&d, &op, &witness, verifier)
+    verdict(&d, &op, &witness, verifier, readings)
 }
 
 /// The actual authorization logic, factored out so the trait method can `unwrap_or(false)`
@@ -183,6 +289,7 @@ fn authorize_inner(
     verifier: &EcdsaVerifier,
     descriptor: &str,
     operation: &LedgerOperation,
+    readings: &Readings,
 ) -> Option<Authority> {
     // 1. Parse descriptor as dep-16 source.
     let d = miniscript::calculus::parse::<PublicKey>(descriptor).ok()?;
@@ -201,7 +308,7 @@ fn authorize_inner(
     let dep16_witness = stack_to_keyed(verifier, &d, &byte_witness.stack, &preimage)?;
 
     // 5. Evaluate.
-    verdict(&d, &dep16_op, &dep16_witness, verifier)
+    verdict(&d, &dep16_op, &dep16_witness, verifier, readings)
 }
 
 /// Pull the `witness` (or `script_witness`) field out of a `LedgerOperation` variant.
@@ -363,6 +470,35 @@ impl Targets {
             _ => {}
         }
     }
+}
+
+/// Whether `d` has a `pk_h` no witness can satisfy: its hash, a literal or a name bound to one, is
+/// not the hash160 of a key that a `pk`, `pk_any` or `multi` of `d` names, nor of `tr`'s internal
+/// key (DEP-16 §The stack: a `pk_h` is satisfied only by the signature of a key another obligation
+/// names). One whose hash is computed is not judged here.
+pub(crate) fn keyless_pk_h(d: &Descriptor<PublicKey>) -> bool {
+    use bitcoin::hashes::Hash;
+    let keys = Targets::of(d).keys;
+    let mut keyless = false;
+    if let Some(body) = d.body() {
+        walk_obligations(body, &mut |o| {
+            if let Obligation::PkH(v) = o {
+                let value = match v {
+                    VTerm::Lit(v) => Some(v),
+                    VTerm::Var(name) => d.constants.get(name),
+                    VTerm::Op(..) => None,
+                };
+                let named =
+                    |h: &[u8; 20]| keys.iter().any(|k| k.pubkey_hash().to_byte_array() == *h);
+                match value {
+                    None => {}
+                    Some(Value::Hash(HashValue::Hash160(h))) if named(h) => {}
+                    Some(_) => keyless = true,
+                }
+            }
+        });
+    }
+    keyless
 }
 
 /// Visit every `Prove(obligation)` leaf in a body term.
@@ -839,7 +975,7 @@ mod unjudged_tests {
                 parsed += usize::from(super::super::parse::<PublicKey>(&d).is_ok());
                 match auth.judge(&d, &op) {
                     Authority::Unjudged(why) => {
-                        assert!(why.contains("does not record"), "{d}: {why}");
+                        assert!(why.contains("no ledger records"), "{d}: {why}");
                         unjudged += 1;
                     }
                     Authority::Granted => assert!(!d.contains("pk("), "{d}"),

@@ -94,6 +94,79 @@ pub async fn send_admin_request(
     resp.result.ok_or(AdminError::EmptyResult)
 }
 
+/// What an `advertise_retract` reply says, a line for each relay, and whether the advertisement is
+/// shown gone: every relay took the deletion and was read to its end without it. Anything else,
+/// also a reply that does not say, is not "retracted": a relay that refused, did not answer or
+/// could not be read still serves the advertisement for all we know.
+pub fn retraction_report(result: &serde_json::Value) -> (Vec<String>, bool) {
+    let parsed;
+    let result = match result.as_str().map(serde_json::from_str::<serde_json::Value>) {
+        Some(Ok(v)) => {
+            parsed = v;
+            &parsed
+        }
+        _ => result,
+    };
+    let empty = Vec::new();
+    let relays = result.get("relays").and_then(|v| v.as_array()).unwrap_or(&empty);
+    let mut lines = Vec::new();
+    for r in relays {
+        let url = r.get("relay").and_then(|v| v.as_str()).unwrap_or("?");
+        let taken = r.get("taken").and_then(|v| v.as_bool()).unwrap_or(false);
+        let why = r.get("why").and_then(|v| v.as_str()).unwrap_or("no reason given");
+        let did = match (taken, r.get("still_served").and_then(|v| v.as_bool())) {
+            (true, Some(false)) => "took the deletion; the advertisement is gone".to_string(),
+            (true, Some(true)) => "took the deletion and STILL SERVES the advertisement".to_string(),
+            (true, None) => "took the deletion; could not be read afterwards: not shown gone".to_string(),
+            (false, Some(true)) => format!("REFUSED the deletion ({why}); still serves the advertisement"),
+            (false, Some(false)) => format!("did not take the deletion ({why}); serves no advertisement"),
+            (false, None) => format!("did not take the deletion ({why}); could not be read"),
+        };
+        lines.push(format!("  {url}: {did}"));
+    }
+    if relays.is_empty() {
+        lines.push("  no relay answered for".to_string());
+    }
+    // `advertised` absent (an older node): not shown gone
+    let gone = !relays.is_empty() && result.get("advertised").and_then(|v| v.as_bool()) == Some(false);
+    (lines, gone)
+}
+
+#[cfg(test)]
+mod retraction_report_tests {
+    use super::retraction_report;
+    use serde_json::json;
+
+    #[test]
+    fn only_a_retraction_every_relay_shows_gone_is_retracted() {
+        let took = json!({"relay": "ws://a", "taken": true, "still_served": false});
+        let refused = json!({"relay": "ws://b", "taken": false, "why": "blocked", "still_served": true});
+        let unread = json!({"relay": "ws://c", "taken": true, "still_served": null});
+        let dead = json!({"relay": "ws://d", "taken": false, "why": "no answer", "still_served": null});
+        let all = json!({"advertised": false, "relays": [took.clone()]});
+        assert!(retraction_report(&all).1);
+        // as the node sends it: a string of JSON
+        assert!(retraction_report(&json!(all.to_string())).1);
+        for (relays, advertised) in [
+            (vec![took.clone(), refused.clone(), refused.clone()], true),
+            (vec![refused.clone()], true),
+            (vec![dead.clone(), dead.clone()], true),
+            (vec![unread.clone()], true),
+            (vec![], true),
+            // a reply that contradicts itself or says nothing is not taken for "gone"
+            (vec![], false),
+        ] {
+            let reply = json!({"advertised": advertised, "relays": relays});
+            let (lines, gone) = retraction_report(&reply);
+            println!("{reply}\n{}", lines.join("\n"));
+            assert!(!gone, "{reply}");
+        }
+        assert!(!retraction_report(&json!({"relays": [took]})).1, "an older node's reply does not say");
+        let (lines, _) = retraction_report(&json!({"advertised": true, "relays": [refused]}));
+        assert!(lines[0].contains("REFUSED") && lines[0].contains("blocked"), "{lines:?}");
+    }
+}
+
 // Re-export so callers don't have to depend on deposits-nostr directly
 // just to reach the wire-kind constant in tests / diagnostics.
 pub use deposits_nostr::KIND_LEDGER_REQUEST;

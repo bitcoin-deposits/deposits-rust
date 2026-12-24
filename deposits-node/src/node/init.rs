@@ -16,6 +16,7 @@ impl Node {
         //     verify the pinned signer pubkey. Operator-protocol signs
         //     (the slashable ones) flow over the wire; anti-equivocation
         //     policy is active on the signer side.
+        let mut marks: Option<std::sync::Arc<crate::signed_marks::MarkedSigner>> = None;
         let signer: std::sync::Arc<dyn deposits_signer_api::Signer> = match &config.signer {
             None => {
                 let xpriv = bitcoin::bip32::Xpriv::new_master(config.network, &config.seed)
@@ -24,7 +25,19 @@ impl Node {
                     .map_err(|e| {
                         Error::Wallet(format!("LocalSigner::from_xpriv_with_nostr: {}", e))
                     })?;
-                std::sync::Arc::new(local)
+                let at = config
+                    .signed_marks
+                    .clone()
+                    .unwrap_or_else(|| config.data_dir.join(crate::signed_marks::FILE));
+                if at.starts_with(&config.data_dir) {
+                    tracing::warn!("{}", crate::signed_marks::inside_the_data_dir(&at));
+                }
+                let marked = std::sync::Arc::new(crate::signed_marks::MarkedSigner::open(
+                    std::sync::Arc::new(local),
+                    at,
+                ));
+                marks = Some(marked.clone());
+                marked
             }
             Some(sig_cfg) => {
                 let transport_secret = Self::load_or_init_transport_secret(&config.data_dir)?;
@@ -173,6 +186,28 @@ impl Node {
             enable_metrics_emitter,
         );
 
+        // The signed marks of a key held here, against the ledgers we operate as the disk has them.
+        if let Some(marks) = &marks {
+            let operated: Vec<([u8; 32], u64)> = handler
+                .ledgers
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(id, l)| {
+                    id.len() == 64
+                        && deposits_core::acceptance::same_party(
+                            &l.read().unwrap().operator_key(),
+                            &node_id,
+                        )
+                })
+                .map(|(_, l)| {
+                    let l = l.read().unwrap();
+                    (l.ledger_id(), l.state.sequence)
+                })
+                .collect();
+            marks.begin(&operated);
+        }
+
         // Start periodic deposit metrics emitter if enabled
         let handler_arc = Arc::new(handler);
         handler_arc.start_metrics_emitter();
@@ -203,7 +238,7 @@ impl Node {
             let ledgers = handler_arc.ledgers.lock().unwrap();
             let owned_ids: Vec<String> = ledgers
                 .iter()
-                .filter(|(_, larc)| larc.read().unwrap().operator_key() == node_id)
+                .filter(|(_, larc)| deposits_core::acceptance::same_party(&larc.read().unwrap().operator_key(), &node_id))
                 .map(|(_, larc)| larc.read().unwrap().ledger_id_hex())
                 .collect();
             if !owned_ids.is_empty() {
@@ -271,6 +306,8 @@ impl Node {
 
         let node_id_hex = hex::encode(node_id.serialize());
         let admin_pubkey = Self::load_admin_pubkey(&config.data_dir);
+        let receive_nonces = receive_nonces::ReceiveNonces::open(Some(&config.data_dir))
+            .map_err(|e| Error::InvalidState(format!("receive nonces: {e}")))?;
 
         Ok(Self {
             node_id,
@@ -373,6 +410,8 @@ impl Node {
             reported_derelictions: Mutex::new(std::collections::HashSet::new()),
             chain_health: Default::default(),
             vault_scanned: Mutex::new(None),
+            vault_scan_budget: Mutex::new(crate::node::vault_watch::VAULT_SCAN_BUDGET),
+            vault_scan_marks: Mutex::new(Default::default()),
             accusations: Mutex::new(None),
             answer_by: Mutex::new(None),
             reported_vault_spends: Mutex::new(std::collections::HashSet::new()),
@@ -395,6 +434,7 @@ impl Node {
             ledger_wallets: Arc::new(RwLock::new(ledger_wallets)),
             next_ledger_account: Mutex::new(next_ledger_account),
             electrum_url: config.electrum_url,
+            receive_nonces,
         })
     }
 
@@ -564,6 +604,11 @@ impl Node {
 
         let ledger_id_bytes = ledger.ledger_id();
         let our_key = self.node_id;
+        let ours = ledger_id.len() == 64
+            && deposits_core::acceptance::same_party(&ledger.operator_key(), &our_key);
+        if let Some(why) = self.handler.own_ledger_refusal(ledger_id) {
+            return Err(Error::Protocol(why));
+        }
 
         if let Some(update) = ledger.history.last_mut() {
             if (update.sequence_number, update.content_hash) != appended {
@@ -572,7 +617,7 @@ impl Node {
                     update.sequence_number, appended.0
                 )));
             }
-            if update.operator_id != our_key {
+            if !deposits_core::acceptance::same_party(&update.operator_id, &our_key) {
                 return Err(Error::Protocol(format!(
                     "sign-once: seq {} names another operator_id",
                     update.sequence_number
@@ -588,11 +633,19 @@ impl Node {
             // See `SignedLedgerUpdate::operator_digest`.
             let digest = update.operator_digest();
             let ctx = SignContext::operator_update(ledger_id_bytes, update.sequence_number);
-            update.operator_signature = self
-                .handler
-                .signer
-                .bip340_sign(&ctx, &digest)
-                .map_err(|e| Error::Protocol(format!("operator sign failed: {}", e)))?;
+            // a dispute fork is another's ledger at our fork's sequences (signed_marks)
+            if ours {
+                // before the signer's mark can move (write_ahead::write_draft)
+                crate::node::write_ahead::write_draft_once(&self.handler.data_dir, ledger_id, update, &*self.handler.signer).map_err(|e| {
+                    Error::Protocol(format!("operator sign failed: the draft could not be kept ({e}); nothing was signed"))
+                })?;
+            }
+            let sig = match ours {
+                true => self.handler.signer.bip340_sign(&ctx, &digest),
+                false => self.handler.signer.bip340_sign_on_fork(&ctx, &digest),
+            };
+            update.operator_signature =
+                sig.map_err(|e| Error::Protocol(format!("operator sign failed: {}", e)))?;
             tracing::debug!(
                 "Signed update seq={} for ledger {}",
                 update.sequence_number,

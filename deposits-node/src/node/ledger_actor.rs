@@ -512,6 +512,12 @@ impl LedgerActor {
     ) -> Result<CommitResult, String> {
         use bitcoin::hashes::{sha256, Hash};
 
+        // 0. Our own ledger, as the disk gave it: nothing drafted, asked for or signed until it
+        //    has been read back from the relays in this process.
+        if let Some(why) = self.handler.own_ledger_refusal(&self.ledger_id) {
+            return Err(why);
+        }
+
         // 1+2. Stage, then cosign. A draft that falls behind the cosigners' window before its
         //      cosignatures are in comes back `CosignFailure::Stale` and is RE-STAGED at our
         //      tip, whole (balance commitments, conformance, tier), and asked for again, at most
@@ -660,10 +666,23 @@ impl LedgerActor {
             let digest = staged.update.operator_digest();
             let ledger_id_bytes = self.ledger.read().unwrap().ledger_id();
             let ctx = SignContext::operator_update(ledger_id_bytes, staged.update.sequence_number);
-            staged.update.operator_signature = self
-                .signer
-                .bip340_sign(&ctx, &digest)
-                .map_err(|e| format!("operator sign failed: {}", e))?;
+            // a dispute fork is another's ledger at our fork's sequences (signed_marks)
+            let ours = self.ledger_id.len() == 64
+                && deposits_core::acceptance::same_party(
+                    &self.ledger.read().unwrap().operator_key(),
+                    &self.signer.pubkey(),
+                );
+            if ours {
+                // before the signer's mark can move: what is signed, where a restart finds it
+                super::write_ahead::write_draft_once(&self.handler.data_dir, &self.ledger_id, &staged.update, &*self.signer)
+                    .map_err(|e| format!("operator sign failed: the draft could not be kept ({e}); nothing was signed"))?;
+            }
+            let sig = match ours {
+                true => self.signer.bip340_sign(&ctx, &digest),
+                false => self.signer.bip340_sign_on_fork(&ctx, &digest),
+            };
+            staged.update.operator_signature =
+                sig.map_err(|e| format!("operator sign failed: {}", e))?;
         }
 
         // 4. Apply on the shared ledger. `self.ledger` is the same

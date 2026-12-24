@@ -495,7 +495,7 @@ impl Node {
                 let ledgers = self.handler.ledgers.lock().unwrap();
                 ledgers
                     .iter()
-                    .filter(|(_, a)| a.read().unwrap().operator_key() == self.node_id)
+                    .filter(|(_, a)| self.is_me(&a.read().unwrap().operator_key()))
                     .map(|(k, _)| k.clone())
                     .collect()
             }
@@ -691,12 +691,18 @@ impl Node {
                 })
                 .collect()
         };
+        let held = match self.held_adverts() {
+            Ok(h) => h,
+            Err(e) => return (false, None, Some(format!("adverts.json: {e}"))),
+        };
         let mut ads = Vec::new();
         for lid in ledger_ids {
+            let retracted = held.get(&lid).is_some_and(|h| h.retracted);
             match self.nostr.fetch_own_ledger_advertisement(&lid).await {
                 Ok(Some(ad)) => ads.push(serde_json::json!({
                     "ledger_id": lid,
                     "advertised": true,
+                    "retracted_by_operator": retracted,
                     "operator_name": ad.operator_name,
                     "description": ad.description,
                     "annual_fee_bps": ad.annual_fee_bps,
@@ -706,7 +712,7 @@ impl Node {
                     "max_deposit_msats": ad.max_deposit_msats,
                     "min_deposit_msats": ad.min_deposit_msats,
                 })),
-                _ => ads.push(serde_json::json!({ "ledger_id": lid, "advertised": false })),
+                _ => ads.push(serde_json::json!({ "ledger_id": lid, "advertised": false, "retracted_by_operator": retracted })),
             }
         }
         (
@@ -835,6 +841,9 @@ impl Node {
         }
 
         match self.nostr.publish_ledger_advertisement(&ad).await {
+            Ok(_) if self.note_advertised(&ad).is_err() => {
+                refuse("advertised, but the terms could not be kept (adverts.json): a restart may not republish them".to_string())
+            }
             Ok(_) => (
                 true,
                 Some(serde_json::json!({ "ledger_id": ledger_id, "advertised": true }).to_string()),
@@ -885,19 +894,20 @@ impl Node {
                 }
             }
         }
+        // Kept first: from here on nothing of ours publishes this advert again, whatever the relays
+        // do with the deletion, until the operator advertises or refreshes it.
+        if let Err(e) = self.note_retracted(&ledger_id) {
+            return refuse(format!("the retraction could not be kept (adverts.json): {e}; nothing was sent"));
+        }
         match self.nostr.delete_ledger_advertisement(&ledger_id).await {
-            Ok(event_id) => (
-                true,
-                Some(
-                    serde_json::json!({
-                        "ledger_id": ledger_id,
-                        "advertised": false,
-                        "deletion_event": event_id,
-                    })
-                    .to_string(),
-                ),
-                None,
-            ),
+            // "advertised" is false only when every relay took the deletion and none serves the
+            // advert: a relay that refused it is named, with its reason
+            Ok(retraction) => {
+                let mut reply = retraction.reply(&ledger_id);
+                reply["retracted_by_operator"] = true.into();
+                reply["republish"] = "off until `advertise set` or `advertise refresh`".into();
+                (true, Some(reply.to_string()), None)
+            }
             Err(e) => refuse(format!("retract advertisement: {}", e)),
         }
     }
@@ -997,6 +1007,9 @@ impl Node {
         }
 
         match self.nostr.publish_ledger_advertisement(&ad).await {
+            Ok(_) if self.note_advertised(&ad).is_err() => {
+                refuse("advertised, but the terms could not be kept (adverts.json): a restart may not republish them".to_string())
+            }
             Ok(_) => (
                 true,
                 Some(

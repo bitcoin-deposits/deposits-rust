@@ -39,10 +39,17 @@ pub(crate) fn fill_gap(
         if seq > gap.last {
             return link == gap.before;
         }
+        // The operator is a party, not 33 bytes: a relay that holds an update only as its parity
+        // copy holds the update, and it goes into the log under the key the log has for its
+        // signer. Compared by bytes, such a relay had "none of its missing updates".
         for u in candidates.iter().filter(|u| {
-            u.sequence_number == seq && u.previous_hash == link && u.operator_id == gap.operator
+            u.sequence_number == seq
+                && u.previous_hash == link
+                && deposits_core::acceptance::same_party(&u.operator_id, &gap.operator)
         }) {
-            run.push(u.clone());
+            let mut filled = u.clone();
+            filled.operator_id = gap.operator;
+            run.push(filled);
             if extend(gap, candidates, seq + 1, u.chain_hash(), run) {
                 return true;
             }
@@ -267,5 +274,17 @@ mod tests {
             u.operator_id = pk(3);
         }
         assert!(fill_gap(gap, &other[9..12]).is_none());
+        // Held by the relay only as their parity copies: the updates, under the operator's key.
+        let copies: Vec<SignedLedgerUpdate> = (full[9..12].iter())
+            .map(|u| {
+                let mut c = u.clone();
+                let mut k = c.operator_id.serialize();
+                k[0] ^= 1;
+                c.operator_id = PublicKey::from_slice(&k).unwrap();
+                c
+            })
+            .collect();
+        assert_ne!(copies, full[9..12].to_vec());
+        assert_eq!(fill_gap(gap, &copies), Some(full[9..12].to_vec()));
     }
 }
