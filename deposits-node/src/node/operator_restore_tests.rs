@@ -724,7 +724,7 @@ async fn a_mark_that_cannot_be_written_poisons_the_process() {
     assert_eq!(judge.node.fetch_all_ledger_updates_paginated(&id).await.len(), on_relay, "not published");
     let again = remove(&net, &op, &id, 3, 10).await;
     eprintln!("MARKS WRITABLE AGAIN, the same process: {again:?}");
-    assert!(!again.0 && again.1.contains("until this process is restarted"), "{again:?}");
+    assert!(!again.0 && again.1.contains("until the node is restarted"), "{again:?}");
     assert_eq!(op.ledger(&id).history, before);
 }
 
@@ -975,6 +975,33 @@ async fn the_update_signed_and_never_kept_is_completed_after_a_restart_a_block_l
             }
         }
     }
+}
+
+/// The signer recorded sequence 3 and its answer never came (it died in between): the draft kept is
+/// all that completes it. Asked for something else before a restart, the node made a draft of that at
+/// 3 too, over it, and could then sign nothing on the ledger for good (review 2026-12-24).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_draft_the_signers_mark_names_is_not_written_over() {
+    use super::write_ahead::{read_draft, write_draft, write_draft_once};
+    let (_net, op, id, full) = alone(false).await;
+    let (dir, signer) = (&op.node.handler.data_dir, &*op.node.handler.signer);
+    let signed = read_draft(dir, &id).unwrap();
+    assert_eq!((signed.sequence_number, signed.content_hash), (3, full[3].content_hash));
+    let another = |n: u32, seq: u64| {
+        let mut u = signed.clone();
+        (u.block_height, u.sequence_number) = (u.block_height + n, seq);
+        u
+    };
+    let kept = || read_draft(dir, &id).unwrap().operator_digest();
+    let no = write_draft_once(dir, &id, &another(1, 3), signer).unwrap_err();
+    assert!(no.contains("seq 3 was signed already") && no.contains("restarted"), "{no}");
+    assert_eq!(kept(), signed.operator_digest(), "what was signed is still there");
+    write_draft_once(dir, &id, &signed, signer).expect("the very update again");
+    write_draft_once(dir, &id, &another(1, 4), signer).expect("the next sequence");
+    // one the signer never signed is replaced
+    write_draft(dir, &id, &another(2, 3)).unwrap();
+    write_draft_once(dir, &id, &another(1, 3), signer).unwrap();
+    assert_eq!(kept(), another(1, 3).operator_digest());
 }
 
 /// What the signing draft costs: 500 updates an operator signs alone (no quorum), end to end

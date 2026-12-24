@@ -76,6 +76,31 @@ pub(crate) fn write_draft(data_dir: &Path, ledger_id: &str, draft: &SignedLedger
     write_durable(&drafts_dir(data_dir), &format!("{ledger_id}.json"), draft, true)
 }
 
+/// [`write_draft`], unless the draft kept is the update the signer's mark names at this very
+/// sequence: that one was signed and its signature never came back (the signer died between its
+/// record and its answer). It is all that can complete the sequence, and the new one would be
+/// refused by the signer anyway (review 2026-12-24). The signer is asked only when a draft of
+/// this sequence is already there.
+pub(crate) fn write_draft_once(
+    data_dir: &Path,
+    ledger_id: &str,
+    draft: &SignedLedgerUpdate,
+    signer: &dyn deposits_signer_api::Signer,
+) -> Result<PathBuf, String> {
+    if let Some(kept) = read_draft(data_dir, ledger_id) {
+        if kept.sequence_number == draft.sequence_number && kept.operator_digest() != draft.operator_digest() {
+            let marked = signer.operator_mark_digest(&draft.ledger_id).ok().flatten();
+            if marked == Some(kept.operator_digest()) {
+                return Err(format!(
+                    "seq {} was signed already and its signature did not come back: nothing more is signed on this ledger until the node is restarted, which completes that update",
+                    draft.sequence_number
+                ));
+            }
+        }
+    }
+    write_draft(data_dir, ledger_id, draft)
+}
+
 pub(crate) fn read_draft(data_dir: &Path, ledger_id: &str) -> Option<SignedLedgerUpdate> {
     read_update(&draft_path(data_dir, ledger_id))
 }

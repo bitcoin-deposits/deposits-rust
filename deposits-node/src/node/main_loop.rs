@@ -2114,6 +2114,15 @@ impl Node {
             let node = Arc::clone(self);
             tokio::spawn(async move {
                 node.catch_up_owned_ledgers_at_startup().await;
+                // for good: a ledger opened later, while its relays could not be read, is unread too
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                    let unread: Vec<String> =
+                        node.handler.own_unread.lock().unwrap().keys().cloned().collect();
+                    for lid in unread {
+                        let _ = node.catch_up_owned_ledger(&lid).await;
+                    }
+                }
             });
         }
 

@@ -674,7 +674,7 @@ impl LedgerActor {
                 );
             if ours {
                 // before the signer's mark can move: what is signed, where a restart finds it
-                super::write_ahead::write_draft(&self.handler.data_dir, &self.ledger_id, &staged.update)
+                super::write_ahead::write_draft_once(&self.handler.data_dir, &self.ledger_id, &staged.update, &*self.signer)
                     .map_err(|e| format!("operator sign failed: the draft could not be kept ({e}); nothing was signed"))?;
             }
             let sig = match ours {

@@ -600,6 +600,32 @@ thread_local! {
     static TEST_RETAIN: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
+/// Of `ours`, one key's updates of one ledger, those it signed as the ledger's operator: not what it
+/// signed on a dispute fork of its own (from a `DisputeEnter` up to its `DisputeAcquire`), where a
+/// second entry off the same base is lawful, and a losing or replaced fork stays on the relays for
+/// good (review 2026-12-24: a custodian that had replaced its expiry dispute by a punitive one read
+/// that entry back as another update of its own and signed nothing more). As cl-deposits'
+/// `signed-as-operator`.
+pub(crate) fn as_operator(mut ours: Vec<&SignedLedgerUpdate>) -> Vec<&SignedLedgerUpdate> {
+    use deposits_core::messages::LedgerOperation as Op;
+    use deposits_core::TlvDecode;
+    ours.sort_by_key(|u| u.sequence_number);
+    let mut aside: std::collections::HashSet<[u8; 32]> = Default::default();
+    ours.retain(|u| {
+        let on_fork = match Op::tlv_decode(&u.message) {
+            Ok(Op::DisputeAcquire { .. }) => false,
+            // (by type too: the fork's entry may lie below what was read)
+            Ok(Op::DisputeEnter { .. } | Op::DisputeArmed { .. } | Op::DisputeYield { .. }) => true,
+            _ => aside.contains(&u.previous_hash),
+        };
+        if on_fork {
+            aside.insert(u.chain_hash());
+        }
+        !on_fork
+    });
+    ours
+}
+
 impl DepositsHandler {
 
     /// DEP-06 §Spend challenge: the answers published to challenges of `ledger_id`'s spends.
@@ -4710,12 +4736,16 @@ impl DepositsHandler {
                     )),
                 };
             }
-            let ours = || {
-                fetched.iter().filter(|u| {
-                    deposits_core::acceptance::same_party(&u.operator_id, &self.our_node_id)
-                        && u.verify_authentic().is_ok()
-                })
-            };
+            let signed_as_operator = as_operator(
+                fetched
+                    .iter()
+                    .filter(|u| {
+                        deposits_core::acceptance::same_party(&u.operator_id, &self.our_node_id)
+                            && u.verify_authentic().is_ok()
+                    })
+                    .collect(),
+            );
+            let ours = || signed_as_operator.iter().copied();
             if let Some(u) = ours().filter(|u| u.sequence_number > tip).max_by_key(|u| u.sequence_number) {
                 return Some(format!(
                     "its relays hold our update {} and we could follow them only to {tip}",
