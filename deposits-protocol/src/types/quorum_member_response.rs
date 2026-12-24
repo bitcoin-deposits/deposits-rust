@@ -243,6 +243,28 @@ pub fn quorum_member_response_digest(encoded: &[u8]) -> [u8; 32] {
     *sha256::Hash::hash(&buf).as_byte_array()
 }
 
+/// DEP-18: the rulesets a member declared in its signed response, read from the response's
+/// `supported_rulesets` field alone (TLV 7: `u8 len ‖ name`, back to back). Empty when the blob
+/// is not a TLV stream or carries no such field: a member that declared nothing supports
+/// nothing.
+pub fn declared_rulesets(response: &[u8]) -> Vec<String> {
+    let Ok(stream) = crate::tlv::TlvStream::decode(response) else {
+        return Vec::new();
+    };
+    let Some(v) = stream.get(7) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < v.len() {
+        let n = v[i] as usize;
+        let end = (i + 1 + n).min(v.len());
+        out.push(String::from_utf8_lossy(&v[i + 1..end]).into_owned());
+        i += 1 + n;
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

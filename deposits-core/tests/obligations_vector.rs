@@ -22,6 +22,7 @@ fn at(h: u32) -> ApplyCtx {
         height: h,
         seq: 1,
         hash: [0; 32],
+        operator: None,
     }
 }
 fn txid(hex_display: &str) -> bitcoin::OutPoint {

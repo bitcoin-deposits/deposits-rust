@@ -1659,6 +1659,7 @@ impl DepositsHandler {
                 height: *height,
                 seq: *seq,
                 hash: [0; 32],
+                operator: None,
             };
             if let Err(e) =
                 deposits_core::types::with_apply_ctx(ctx, || ledger.apply_state_changes(operation))

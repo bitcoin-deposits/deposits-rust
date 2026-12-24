@@ -1785,6 +1785,7 @@ mod tests {
                     height: 10,
                     seq: s.sequence + 1,
                     hash: [0; 32],
+                    operator: None,
                 };
                 deposits_core::types::with_apply_ctx(ctx, || s.apply_in_place(&op))
                     .unwrap_or_else(|e| panic!("{name}: {e}"));

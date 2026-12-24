@@ -29,6 +29,9 @@ fn member(until: Option<u32>) -> QuorumMember {
         dormancy_blocks: None,
         dormancy_notice_blocks: None,
         supported_rulesets: Vec::new(),
+        added_height: None,
+        role: None,
+        succession_max_msats: None,
     }
 }
 

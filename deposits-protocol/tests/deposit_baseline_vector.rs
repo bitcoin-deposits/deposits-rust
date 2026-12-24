@@ -28,6 +28,7 @@ fn deposit_baselines_match_the_shared_vector() {
             height: v[1],
             seq: 1,
             hash: [0u8; 32],
+            operator: None,
         };
         with_apply_ctx(ctx, || {
             state.apply_in_place(&LedgerOperation::DepositOpen {

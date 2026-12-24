@@ -34,6 +34,9 @@ fn collateral_floor_matches_the_shared_vector() {
                 dormancy_blocks: None,
                 dormancy_notice_blocks: None,
                 supported_rulesets: Vec::new(),
+                added_height: None,
+                role: None,
+                succession_max_msats: None,
             })
             .collect();
         let floor = collateral_floor_bps(members.iter());

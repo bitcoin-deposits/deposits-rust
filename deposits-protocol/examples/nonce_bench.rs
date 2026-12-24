@@ -75,6 +75,7 @@ fn bench(label: &str, state: &LedgerState, height: u32, iters: u64, ids: [[u8; 1
         height,
         seq: state.sequence + 1,
         hash: [0; 32],
+        operator: None,
     };
     // warm up
     for k in 0..3 {
@@ -156,6 +157,7 @@ fn main() {
                 height: h,
                 seq: st.sequence + 1,
                 hash: [0; 32],
+                operator: None,
             };
             let (next, _) =
                 with_apply_ctx(ctx, || st.apply_with_verifier(&op, &AllowAll, h)).expect("apply");

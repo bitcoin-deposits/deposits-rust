@@ -513,6 +513,7 @@ fn fold(
         height: u.block_height,
         seq: u.sequence_number,
         hash: u.chain_hash(),
+        operator: Some(u.operator_id),
     };
     if rules {
         let authorizer = crate::dep16::Dep16Authorizer::new();
@@ -685,6 +686,7 @@ fn conforming_until(
             height: update.block_height,
             seq,
             hash: update.chain_hash(),
+            operator: Some(update.operator_id),
         };
         let (next, violations) = deposits_protocol::types::with_apply_ctx(ctx, || {
             ledger

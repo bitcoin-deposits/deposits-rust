@@ -61,6 +61,7 @@ fn nonce_window_matches_the_shared_vector() {
                 height,
                 seq: i as u64 + 1,
                 hash: [0; 32],
+                operator: None,
             };
             let (next, violations) =
                 with_apply_ctx(ctx, || st.apply_with_verifier(&op, &AllowAll, height)).unwrap();

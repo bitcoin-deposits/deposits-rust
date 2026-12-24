@@ -307,6 +307,9 @@ fn strictest_limits_single_member() {
         compensation_deposit_id: None,
         compensation_frequency_blocks: None,
         supported_rulesets: vec!["cltv-offset-v2".to_string()],
+        added_height: None,
+        role: None,
+        succession_max_msats: None,
     }];
 
     let (bps, fixed, period) = strictest_quorum_limits(&members);
@@ -337,6 +340,9 @@ fn strictest_limits_multiple_members_takes_most_restrictive() {
             compensation_deposit_id: None,
             compensation_frequency_blocks: None,
             supported_rulesets: vec!["cltv-offset-v2".to_string()],
+            added_height: None,
+            role: None,
+            succession_max_msats: None,
         },
         QuorumMember {
             min_collateral_bps: None,
@@ -357,6 +363,9 @@ fn strictest_limits_multiple_members_takes_most_restrictive() {
             compensation_deposit_id: None,
             compensation_frequency_blocks: None,
             supported_rulesets: vec!["cltv-offset-v2".to_string()],
+            added_height: None,
+            role: None,
+            succession_max_msats: None,
         },
     ];
 
@@ -389,6 +398,9 @@ fn strictest_limits_with_none_values() {
             compensation_deposit_id: None,
             compensation_frequency_blocks: None,
             supported_rulesets: vec!["cltv-offset-v2".to_string()],
+            added_height: None,
+            role: None,
+            succession_max_msats: None,
         },
         QuorumMember {
             min_collateral_bps: None,
@@ -409,6 +421,9 @@ fn strictest_limits_with_none_values() {
             compensation_deposit_id: None,
             compensation_frequency_blocks: None,
             supported_rulesets: vec!["cltv-offset-v2".to_string()],
+            added_height: None,
+            role: None,
+            succession_max_msats: None,
         },
     ];
 
@@ -440,6 +455,9 @@ fn strictest_limits_all_none() {
         compensation_deposit_id: None,
         compensation_frequency_blocks: None,
         supported_rulesets: vec!["cltv-offset-v2".to_string()],
+        added_height: None,
+        role: None,
+        succession_max_msats: None,
     }];
 
     let (bps, fixed, period) = strictest_quorum_limits(&members);
@@ -473,6 +491,9 @@ fn fees_meeting_all_limits_pass() {
         compensation_deposit_id: None,
         compensation_frequency_blocks: None,
         supported_rulesets: vec!["cltv-offset-v2".to_string()],
+        added_height: None,
+        role: None,
+        succession_max_msats: None,
     }];
 
     let fees = FeeStructure {
@@ -505,6 +526,9 @@ fn fees_below_min_bps_rejected() {
         compensation_deposit_id: None,
         compensation_frequency_blocks: None,
         supported_rulesets: vec!["cltv-offset-v2".to_string()],
+        added_height: None,
+        role: None,
+        succession_max_msats: None,
     }];
 
     let fees = FeeStructure {
@@ -538,6 +562,9 @@ fn fees_below_min_fixed_rejected() {
         compensation_deposit_id: None,
         compensation_frequency_blocks: None,
         supported_rulesets: vec!["cltv-offset-v2".to_string()],
+        added_height: None,
+        role: None,
+        succession_max_msats: None,
     }];
 
     let fees = FeeStructure {
@@ -575,6 +602,9 @@ fn fees_exceeding_max_period_rejected() {
         compensation_deposit_id: None,
         compensation_frequency_blocks: None,
         supported_rulesets: vec!["cltv-offset-v2".to_string()],
+        added_height: None,
+        role: None,
+        succession_max_msats: None,
     }];
 
     let fees = FeeStructure {
@@ -612,6 +642,9 @@ fn fees_with_no_quorum_limits_always_pass() {
         compensation_deposit_id: None,
         compensation_frequency_blocks: None,
         supported_rulesets: vec!["cltv-offset-v2".to_string()],
+        added_height: None,
+        role: None,
+        succession_max_msats: None,
     }];
 
     // Even zero fees pass when member has no limits
@@ -646,6 +679,9 @@ fn fees_must_satisfy_strictest_member() {
             compensation_deposit_id: None,
             compensation_frequency_blocks: None,
             supported_rulesets: vec!["cltv-offset-v2".to_string()],
+            added_height: None,
+            role: None,
+            succession_max_msats: None,
         },
         QuorumMember {
             min_collateral_bps: None,
@@ -666,6 +702,9 @@ fn fees_must_satisfy_strictest_member() {
             compensation_deposit_id: None,
             compensation_frequency_blocks: None,
             supported_rulesets: vec!["cltv-offset-v2".to_string()],
+            added_height: None,
+            role: None,
+            succession_max_msats: None,
         },
     ];
 
@@ -782,6 +821,9 @@ fn quorum_member_struct_fee_limits_survive_json_roundtrip() {
         compensation_deposit_id: None,
         compensation_frequency_blocks: None,
         supported_rulesets: vec!["cltv-offset-v2".to_string()],
+        added_height: None,
+        role: None,
+        succession_max_msats: None,
     };
 
     let json = serde_json::to_string(&member).unwrap();
@@ -814,6 +856,9 @@ fn quorum_member_struct_no_limits_json_roundtrip() {
         compensation_deposit_id: None,
         compensation_frequency_blocks: None,
         supported_rulesets: vec!["cltv-offset-v2".to_string()],
+        added_height: None,
+        role: None,
+        succession_max_msats: None,
     };
 
     let json = serde_json::to_string(&member).unwrap();
@@ -892,6 +937,9 @@ fn membership_duration_limited_by_shortest_commitment() {
             compensation_deposit_id: None,
             compensation_frequency_blocks: None,
             supported_rulesets: vec!["cltv-offset-v2".to_string()],
+            added_height: None,
+            role: None,
+            succession_max_msats: None,
         },
         QuorumMember {
             min_collateral_bps: None,
@@ -912,6 +960,9 @@ fn membership_duration_limited_by_shortest_commitment() {
             compensation_deposit_id: None,
             compensation_frequency_blocks: None,
             supported_rulesets: vec!["cltv-offset-v2".to_string()],
+            added_height: None,
+            role: None,
+            succession_max_msats: None,
         },
     ];
 
@@ -939,6 +990,9 @@ fn membership_duration_no_commitments_no_limit() {
         compensation_deposit_id: None,
         compensation_frequency_blocks: None,
         supported_rulesets: vec!["cltv-offset-v2".to_string()],
+        added_height: None,
+        role: None,
+        succession_max_msats: None,
     }];
     assert_eq!(max_membership_block(&members), None);
 }

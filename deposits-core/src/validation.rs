@@ -946,6 +946,7 @@ impl LedgerConformanceValidator {
                 height: update.block_height,
                 seq: update.sequence_number,
                 hash: update.chain_hash(),
+                operator: Some(update.operator_id),
             };
             deposits_protocol::types::with_apply_ctx(ctx, || {
                 ledger.apply_state_changes(&operation)

@@ -171,6 +171,7 @@ fn exit_fold_semantics() {
         height,
         seq,
         hash: [b; 32],
+        operator: None,
     };
     let apply = |st: &mut LedgerState, c: ApplyCtx, op: LedgerOperation| {
         with_apply_ctx(c, || st.apply_in_place(&op))
@@ -394,6 +395,7 @@ fn judge_height_matches_cl() {
             height,
             seq: 1,
             hash: [7; 32],
+            operator: None,
         };
         with_apply_ctx(ctx, || st.clone().apply_in_place(&qb)).map_err(|e| format!("{e:?}"))
     };

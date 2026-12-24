@@ -45,6 +45,9 @@ fn state_with_staged_member(
         compensation_deposit_id: None,
         compensation_frequency_blocks: None,
         supported_rulesets: member_supports,
+        added_height: None,
+        role: None,
+        succession_max_msats: None,
     });
     s
 }
@@ -211,6 +214,9 @@ fn nonlegacy_quorum_begin_rejects_when_any_member_unattested() {
             compensation_deposit_id: None,
             compensation_frequency_blocks: None,
             supported_rulesets: support,
+            added_height: None,
+            role: None,
+            succession_max_msats: None,
         });
     }
     let op = LedgerOperation::QuorumBegin {

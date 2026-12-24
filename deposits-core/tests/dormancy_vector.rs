@@ -217,6 +217,7 @@ fn dormancy_fold() {
         height: h,
         seq: 1,
         hash: [0; 32],
+        operator: None,
     };
     let notice = |r| LedgerOperation::DormancyNotice {
         rotation_height: r,
@@ -304,6 +305,7 @@ fn migration_receiver_fold() {
         height: h,
         seq: 1,
         hash: [0; 32],
+        operator: None,
     };
     let accept = |total| LedgerOperation::DormancyAccept {
         premium_deposit: None,
@@ -414,6 +416,7 @@ fn migration_accept_vector_matches_cl() {
             height: 100,
             seq: 1,
             hash: [0; 32],
+            operator: None,
         };
         let got = match with_apply_ctx(at, || st.apply(&op)) {
             Ok(_) => "ok",
@@ -436,6 +439,7 @@ fn migration_credit_vector_matches_cl() {
         height: h,
         seq: 1,
         hash: [0; 32],
+        operator: None,
     };
     let mut kv = std::collections::HashMap::new();
     let mut n = 0;
@@ -490,6 +494,7 @@ fn a_migration_keeps_the_flag_of_a_deposit_opened_first() {
         height: h,
         seq: 1,
         hash: [0; 32],
+        operator: None,
     };
     let text = include_str!("vectors/migration_credit.txt");
     let kv: std::collections::HashMap<&str, &str> = text
@@ -541,6 +546,7 @@ fn migration_custody_vector_matches_cl() {
                 height: s["height"].as_u64().unwrap() as u32,
                 seq: 1,
                 hash: [0; 32],
+                operator: None,
             };
             let op = LedgerOperation::tlv_decode(&bytes(&s["op"])).unwrap();
             let r = with_apply_ctx(at, || st.apply(&op));

@@ -153,6 +153,20 @@ pub fn cosign_requirement(
     // `QuorumBegin`'s self-attestation). Pre-quorum + non-QuorumBegin
     // resolves to "no cosigs required" (the LedgerOpen + opening
     // updates flow).
+    // DEP-23 §4: under a one-vault ruleset there is no schedule after expiry. A record, and
+    // the update completing a drawn operator's staging, are signed by the vault's keys
+    // (`LedgerState::cosign_requirement` names them); anything else by the members.
+    if state.is_one_vault() {
+        let need = state.cosign_requirement(op, chain_tip);
+        return if need.allowed {
+            CosignRequirement::allowed(need.required, LifecycleTier::Tier0, false)
+        } else {
+            CosignRequirement::refused(
+                LifecycleTier::Tier0PostExpiry,
+                "past quorum_expiry only an establishment is cosigned",
+            )
+        };
+    }
     let active = !state.quorum_members.is_empty();
     let staged = !state.next_quorum_members.is_empty();
     let signer_count = if active {
@@ -271,6 +285,9 @@ mod tests {
             compensation_deposit_id: None,
             compensation_frequency_blocks: None,
             supported_rulesets: vec!["cltv-offset-v2".to_string()],
+            added_height: None,
+            role: None,
+            succession_max_msats: None,
         }
     }
 

@@ -816,6 +816,15 @@ pub struct QuorumMember {
     /// support.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub supported_rulesets: Vec<String>,
+    /// DEP-23 §2: 0 member, 1 standby. Absent: member.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<u8>,
+    /// DEP-23 §8.2: the most collateral this key will bring as successor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub succession_max_msats: Option<u64>,
+    /// The `block_height` of the `QuorumAddMember` that staged this key (DEP-23 §4, notice).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub added_height: Option<u32>,
 }
 
 /// Default compensation rate for a quorum member: 3% (300 bips) of collected

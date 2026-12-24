@@ -1041,6 +1041,9 @@ impl Ledger {
                 compensation_deposit_id: None,
                 compensation_frequency_blocks: None,
                 supported_rulesets: Vec::new(),
+                added_height: None,
+                role: None,
+                succession_max_msats: None,
             });
         Ok(())
     }
@@ -1423,6 +1426,7 @@ impl Ledger {
             height: block_height,
             seq: sequence,
             hash: new_hash,
+            operator: Some(signed_update.operator_id),
         };
         deposits_protocol::types::with_apply_ctx(ctx, || self.apply_state_changes(&operation))?;
 
@@ -1982,6 +1986,7 @@ impl Ledger {
             height: update_height,
             seq: update_seq,
             hash: [0; 32],
+            operator: None,
         };
         let (new_state, violations) = deposits_protocol::types::with_apply_ctx(ctx, || {
             self.state
@@ -3938,6 +3943,9 @@ mod tests {
             compensation_deposit_id: None,
             compensation_frequency_blocks: None,
             supported_rulesets: vec!["cltv-offset-v2".to_string()],
+            added_height: None,
+            role: None,
+            succession_max_msats: None,
         }];
 
         // Before expiry → accept.
@@ -4018,6 +4026,9 @@ mod tests {
             compensation_deposit_id: None,
             compensation_frequency_blocks: None,
             supported_rulesets: vec!["cltv-offset-v2".to_string()],
+            added_height: None,
+            role: None,
+            succession_max_msats: None,
         }];
 
         let current = 100_000u32;

@@ -90,6 +90,9 @@ fn member(pk: PublicKey) -> QuorumMember {
         compensation_deposit_id: None,
         compensation_frequency_blocks: None,
         supported_rulesets: vec![],
+        added_height: None,
+        role: None,
+        succession_max_msats: None,
     }
 }
 
