@@ -56,7 +56,6 @@ const ALLOWED: &[(&str, &str, &str)] = &[
     ("deposits-node/src/node_cli/nostr_commands.rs", "nostr_list", "CLI listing"),
     ("deposits-node/src/node_cli/nostr_commands.rs", "nostr_events", "CLI listing"),
     ("deposits-node/src/node_cli/nostr_commands.rs", "nostr_updates", "CLI listing"),
-    ("deposits-node/src/node_cli/recovery.rs", "recovery_confiscate", "signatures toward a threshold: a miss waits"),
     ("deposits-node/src/node_cli/recovery.rs", "recovery_forfeit_sweep", "signatures toward a threshold: a miss waits"),
     ("deposits-node/src/node/ledger_repair.rs", "fetch_updates_by_seq", "finding a missing update is enough; a gap is asked again"),
     ("deposits-node/src/node/lottery_recovery.rs", "fetch_sign_responses", "signatures toward a threshold"),

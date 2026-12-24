@@ -370,6 +370,10 @@ impl ChainBackend for ElectrumBackend {
             Some(o) => o,
             None => return Ok(None),
         };
+        // by the outpoint where the server can: dust paid to the address fails its list, as its history
+        if let Some(spender) = self.spender_by_outpoint(&bitcoin::OutPoint::new(*txid, vout))? {
+            return Ok(Some(spender.is_none()));
+        }
         let sh = scripthash_hex(&output.script_pubkey);
         let unspents: Vec<ScripthashUnspent> =
             self.call("blockchain.scripthash.listunspent", serde_json::json!([sh]))?;
@@ -622,6 +626,19 @@ mod tests {
         let (h, port) = fake_server(move |m, p| g(m, p, true, false));
         let found = ElectrumBackend::new(h, port).find_spending_tx(&vault, &script, 0).unwrap();
         assert_eq!(found.map(|t| t.compute_txid()), Some(theft.compute_txid()), "by outpoint");
+        // and whether it is spent at all, which is asked first (`spends_by_outpoint`), the list capped
+        let made = bitcoin::Transaction { output: vec![bitcoin::TxOut { value: bitcoin::Amount::from_sat(1), script_pubkey: script.clone() }; 2], ..theft.clone() };
+        let (mt, raw) = (made.compute_txid(), hex::encode(bitcoin::consensus::serialize(&made)));
+        for spender in [Some(theft.compute_txid().to_string()), None] {
+            let (raw, spent) = (raw.clone(), spender.is_some());
+            let (h, port) = fake_server(move |m, p| match m {
+                "blockchain.transaction.get" if p[0] == serde_json::json!(mt.to_string()) => Ok(serde_json::json!(raw)),
+                "blockchain.outpoint.subscribe" => Ok(match &spender { Some(t) => serde_json::json!({"height": 5, "spender_txhash": t}), None => serde_json::json!({"height": 5}) }),
+                "blockchain.outpoint.unsubscribe" => Ok(serde_json::json!(true)),
+                _ => Err("history too large".to_string()),
+            });
+            assert_eq!(ElectrumBackend::new(h, port).is_output_unspent(&mt, 1).unwrap(), Some(!spent));
+        }
         // electrs: no such method, the history whole
         let g = get.clone();
         let (h, port) = fake_server(move |m, p| g(m, p, false, true));

@@ -229,11 +229,15 @@ mod tests {
         for i in 0..12 {
             let c = Chain::open(&kp(60), &format!("bcrt1qsame{i}"), 0, 0);
             ask(&m, &own, &kp(60), &c, &kp(60)).await;
+            // one write slower than the 2 s a join has in tests, and the ledger is passed over for five minutes
+            m.node.stalled_joins.lock().unwrap().clear();
         }
         assert_eq!(joins(), PER_ASKER);
         for i in 100..140 {
             let c = Chain::open(&kp(i), "bcrt1qmany", 0, 0);
             ask(&m, &own, &kp(i), &c, &kp(i)).await;
+            // one write slower than the 2 s a join has in tests, and the ledger is passed over for five minutes
+            m.node.stalled_joins.lock().unwrap().clear();
         }
         assert_eq!(joins(), TOTAL_NO_VAULT);
         // and of those refused we hold nothing

@@ -853,6 +853,51 @@ async fn a_member_that_waits_is_not_derelict() {
     assert!(e.contains("the original proof does not verify"), "{e}");
 }
 
+/// A judge whose own quorum is past its expiry: it cosigns nothing any more, so no challenge is recorded
+/// there; the judge publishes the proof's and counts from then, as one with no such ledger (review
+/// 2026-12-24: it waited for good, and with every judge so, a thief was never convicted).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_judge_whose_quorum_expired_publishes_the_challenge_and_has_a_verdict() {
+    let w = Hidden::new().await;
+    w.mine(80);
+    let p = w.proof(w.at);
+    let expiry = w.signer.ledger(&hex::encode(w.own.id)).state.quorum_expiry.unwrap();
+    w.mine(expiry.saturating_sub(w.net.chain.tip()));
+    let (before, tip) = (w.vault_challenges().await, w.net.chain.tip());
+    assert_eq!(w.signer.node.may_still_answer(&p.broadcast.proof, 72).await, Some(tip + 72));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(w.vault_challenges().await, before + 1, "the challenge is published");
+    w.mine(40);
+    assert_eq!(w.signer.node.may_still_answer(&p.broadcast.proof, 72).await, Some(tip + 72), "one window");
+    w.mine(32);
+    assert_eq!(w.signer.node.may_still_answer(&p.broadcast.proof, 72).await, None, "and then a verdict");
+}
+
+/// An answerer that cannot record its answer on its own ledger (here, its quorum has expired)
+/// publishes it once, and only the record is tried again each pass (review 2026-12-24: every pass
+/// published another, and they crowd out its older answers).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_answer_that_cannot_be_recorded_is_published_once() {
+    use nostr_sdk::prelude::*;
+    let w = Hidden::new().await;
+    w.mine(80);
+    let p = w.proof(w.at);
+    let own = w.signer.node.handler.ledgers.lock().unwrap()[&hex::encode(w.own.id)].clone();
+    own.write().unwrap().state.quorum_state = deposits_core::QuorumState::Expired;
+    w.judges[0].node.may_still_answer(&p.broadcast.proof, 72).await.expect("the judge shows the challenge");
+    let client = Client::default();
+    client.add_relay(&w.net.relay).await.unwrap();
+    client.connect().await;
+    let author = PublicKey::from_slice(&w.signer.pk().x_only_public_key().0.serialize()).unwrap();
+    let mut answers = Vec::new();
+    for _ in 0..4 {
+        w.signer_looks().await;
+        let f = Filter::new().kind(Kind::Custom(deposits_nostr::KIND_CHALLENGE_ANSWER)).author(author);
+        answers.push(client.fetch_events(vec![f], Some(Duration::from_secs(5))).await.unwrap().len());
+    }
+    assert_eq!(answers, vec![1; 4], "answers published after each pass");
+}
+
 /// Decision 45 as ruled: a judge with a ledger of its own whose quorum is active records the challenge
 /// there, cosigned, and counts the window from that update; each cosigner publishes the challenge as it
 /// signs (decision 48).

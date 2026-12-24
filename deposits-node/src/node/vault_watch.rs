@@ -881,6 +881,9 @@ impl crate::Node {
             return;
         }
         let mut hold: Option<u32> = None;
+        // the same for a spend found reading back: with one for both, the lower took the live one's
+        // place, and the scan moved past a block it had not read (review 2026-12-24)
+        let mut back_hold: Option<u32> = None;
         let watched = watched_vaults(&begins);
         // Behind by more than a chunk (after an outage, or blocks mined at once): if no vault we
         // watch can have been spent since `from`, there is nothing in those blocks for us.
@@ -1049,9 +1052,9 @@ impl crate::Node {
                             &theft.ledger_id[..8.min(theft.ledger_id.len())],
                             &theft.spend.tx.compute_txid().to_string()[..16],
                         );
-                        hold = Some(
-                            hold.map_or(theft.spend.height, |h: u32| h.min(theft.spend.height)),
-                        );
+                        let at = theft.spend.height;
+                        let held = if at < from { &mut back_hold } else { &mut hold };
+                        *held = Some(held.map_or(at, |h: u32| h.min(at)));
                         unjudged.insert(theft.spend.outpoint);
                         continue;
                     }
@@ -1090,10 +1093,9 @@ impl crate::Node {
             // judged, each: settled now, and not asked for again
             settle(&mut settled, &mut spent_by, &spends, &unjudged);
         }
-        if let Some(h) = hold.filter(|h| *h < from) {
+        if let Some(h) = back_hold {
             // a spend found reading back, held to judge again: read back from its block again
             readback = Some(readback.map_or((h, from.saturating_sub(1)), |(n, l)| (n.min(h), l)));
-            hold = None;
         }
         let scanned = hold.map_or(to, |h| to.min(h.saturating_sub(1)));
         *self.vault_scanned.lock().unwrap() = Some(scanned);
@@ -1731,19 +1733,7 @@ impl crate::Node {
     async fn open_spend_challenge(&self, theft: &VaultTheft, anchor: &[u8; 32]) -> Option<String> {
         use base64::Engine;
         use deposits_core::TlvEncode;
-        let own: Option<String> = {
-            let ledgers = self.handler.ledgers.lock().unwrap();
-            ledgers
-                .iter()
-                .filter(|(k, _)| k.len() == 64)
-                .find(|(_, arc)| {
-                    let l = arc.read().unwrap();
-                    self.is_me(&l.state.operator_key)
-                        && l.state.quorum_state == deposits_core::QuorumState::Active
-                })
-                .map(|(k, _)| k.clone())
-        };
-        let own = own?;
+        let own = self.own_challenge_ledger()?;
         let txid = theft.spend.tx.compute_txid().to_byte_array();
         let op = LedgerOperation::QuorumChallenge {
             challenged_ledger_id: hex::decode(&theft.ledger_id).ok()?.try_into().ok()?,
@@ -1883,18 +1873,23 @@ impl crate::Node {
                     answer.sequence_number
                 );
                 let b64 = base64::engine::general_purpose::STANDARD.encode(answer.tlv_encode());
-                if self
-                    .nostr
-                    .publish_spend_challenge_event(
-                        deposits_nostr::KIND_CHALLENGE_ANSWER,
-                        &id,
-                        &hex::encode(&txid),
-                        &hex::encode(&anchor),
-                        &[b64],
-                    )
-                    .await
-                    .is_ok()
+                // published once, however often recording it fails: one a pass crowded out our own
+                // older answers (review 2026-12-24)
+                let published = self.handler.published_answers.lock().unwrap().contains(&key);
+                if published
+                    || self
+                        .nostr
+                        .publish_spend_challenge_event(
+                            deposits_nostr::KIND_CHALLENGE_ANSWER,
+                            &id,
+                            &hex::encode(&txid),
+                            &hex::encode(&anchor),
+                            &[b64],
+                        )
+                        .await
+                        .is_ok()
                 {
+                    self.handler.published_answers.lock().unwrap().insert(key.clone());
                     // decision 48 (c′): an answer to a challenge of a spend we signed is recorded
                     // on our own ledger too, dated
                     let me = self.node_id.x_only_public_key().0;

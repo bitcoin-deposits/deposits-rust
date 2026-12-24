@@ -448,6 +448,8 @@ pub struct DepositsHandler {
         Mutex<HashMap<String, Vec<([u8; 32], deposits_core::types::SignedLedgerUpdate)>>>,
     /// Challenges we answered (ledger id : txid), and when the answer pass last ran.
     pub answered_challenges: Mutex<std::collections::HashSet<String>>,
+    /// Those whose answer is published, recorded on our own ledger or not yet.
+    pub published_answers: Mutex<std::collections::HashSet<String>>,
     pub challenge_answer_pass: Mutex<Option<std::time::Instant>>,
     /// Per ledger whose quorum lapsed at our tip: a whole read of the relay's updates just past it
     /// (`(tip, read)`: does it hold the operator's next?), still running when a pass gave it up.
@@ -773,6 +775,7 @@ impl DepositsHandler {
             republished_for_refusal: Mutex::new(HashMap::new()),
             spend_answers: Mutex::new(HashMap::new()),
             answered_challenges: Mutex::new(std::collections::HashSet::new()),
+            published_answers: Mutex::new(std::collections::HashSet::new()),
             challenge_answer_pass: Mutex::new(None),
             challenges_read: Mutex::new(HashMap::new()),
             lapse_reads: Mutex::new(HashMap::new()),

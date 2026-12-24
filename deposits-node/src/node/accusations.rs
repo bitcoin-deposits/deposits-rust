@@ -231,18 +231,24 @@ impl crate::node::Node {
         }
     }
 
-    /// The ledger we operate whose quorum is active, on which a challenge we record is cosigned.
+    /// The ledger we operate whose quorum is active and not past its expiry, on which a challenge we
+    /// record is cosigned (the first by id). Past its expiry a quorum cosigns nothing: a judge that
+    /// went on asking it began no window and had no verdict, ever (review 2026-12-24); it is a judge
+    /// without such a ledger.
     pub(crate) fn own_challenge_ledger(&self) -> Option<String> {
+        let tip = self.wallet.get_block_height().unwrap_or(0);
         let ledgers = self.handler.ledgers.lock().unwrap();
         ledgers
             .iter()
             .filter(|(k, _)| k.len() == 64)
-            .find(|(_, arc)| {
+            .filter(|(_, arc)| {
                 let l = arc.read().unwrap();
                 l.state.operator_key.x_only_public_key().0 == self.node_id.x_only_public_key().0
                     && l.state.quorum_state == deposits_core::QuorumState::Active
+                    && l.state.quorum_expiry.is_none_or(|e| tip < e)
             })
             .map(|(k, _)| k.clone())
+            .min()
     }
 
     /// Record a `QuorumChallenge` of `txid` (anchored at `anchor`), a spend of `spent`'s vault, on
