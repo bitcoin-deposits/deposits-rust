@@ -20,7 +20,7 @@ struct Outcome {
     twice: Vec<(u64, Result<(), String>)>,
 }
 
-/// `members`: 3, a begun ledger whose quorum cosigns credits; 4, the same and what is asked is a
+/// `members`: 3, a begun ledger whose quorum cosigns credits; 5, the same and what is asked is a
 /// `quorum_remove`; 0, a ledger not yet begun, whose updates the operator signs alone.
 /// `backup`: the restored dir holds the ledger less its last `n` updates; `None`, nothing.
 /// `relay_behind`: the relay has lost the ledger's last update, which the members hold.
@@ -54,7 +54,7 @@ async fn restore(
         op.node.nostr.broadcast_ledger_update_at(u, None).await.unwrap();
     }
     let act = |n: u8| match members {
-        0 | 4 => ("quorum_remove", serde_json::json!({"member_pubkey": kp(60 + n).public_key().to_string()})),
+        0 | 5 => ("quorum_remove", serde_json::json!({"member_pubkey": kp(60 + n).public_key().to_string()})),
         _ => (
             "deposit_credit",
             serde_json::json!({"deposit_id": deposit, "amount_msats": 1000, "invoice_id": format!("credit {n}")}),
@@ -188,7 +188,7 @@ async fn restored_empty_an_operator_holds_no_ledger_and_signs_nothing() {
 /// startup catch-up finished or the request arriving first, and signs the next sequence.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn restored_from_an_older_backup_an_operator_takes_its_tail_from_the_relay() {
-    for (members, caught_up) in [(3, true), (3, false), (4, false), (0, true), (0, false)] {
+    for (members, caught_up) in [(3, true), (3, false), (5, false), (0, true), (0, false)] {
         let o = restore(members, false, Some(1), false, caught_up).await;
         assert_eq!(o.answer.as_ref().map(|a| a.0), Some(true), "{:?}", o.answer);
         assert!(o.twice.is_empty(), "{:?}", o.twice);
@@ -201,7 +201,7 @@ async fn restored_from_an_older_backup_an_operator_takes_its_tail_from_the_relay
 /// cosignatures). Nothing signed twice; nothing recorded until its tail is put back.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn behind_its_members_an_operator_gets_no_cosignature_and_signs_nothing() {
-    for members in [3, 4] {
+    for members in [3, 5] {
         let o = restore(members, false, Some(1), true, true).await;
         assert_eq!(o.held.map(|h| h + 1), Some(o.members_at), "one behind its members");
         assert!(o.answer.as_ref().is_none_or(|a| !a.0), "{:?}", o.answer);

@@ -3,7 +3,7 @@
 //! that member's node does not use. The vault's scripts are x-only, so the member's key IS in the
 //! vault, and its node must act as the member it is: by whole nodes (test_net.rs).
 
-use super::acquisition_tests::{add, begin, kp, VaultSpec};
+use super::acquisition_tests::{add, begin, kp, stage_standbys, VaultSpec};
 use super::test_net::{ask, Chain, FakeChain, TestNet, TestNode};
 use bitcoin::secp256k1::{Keypair, Message, PublicKey, Secp256k1};
 use bitcoin::OutPoint;
@@ -113,6 +113,8 @@ impl Seated {
             }
             c.push(&op.kp, o, 20, &[]);
         }
+        // DEP-23 §2: a quorum is one of its shapes, standbys staged with the members
+        stage_standbys(&mut c, &op.kp, named.len(), 20, &[]);
         let spec = VaultSpec {
             members: named.iter().map(|(_, k, _)| k.to_string()).collect(),
             quorum_expiry: EXPIRY,
