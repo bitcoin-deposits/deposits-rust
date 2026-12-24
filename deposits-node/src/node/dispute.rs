@@ -2755,7 +2755,8 @@ impl Node {
             return false;
         };
         let this_dispute = (start > 0).then_some(());
-        let me = self.node_id;
+        // as the ledger names us: a reveal carries the form its arm does
+        let me = self.key_on(ledger_id);
         let mut names: Vec<nostr_sdk::PublicKey> = Vec::new();
         names.extend(nostr_sdk::PublicKey::from_slice(&me.x_only_public_key().0.serialize()).ok());
         if let Some(d) = self.nostr.delegate_pubkey() {

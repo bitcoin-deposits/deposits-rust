@@ -6130,7 +6130,7 @@ pub async fn recovery_confiscate_plan(args: &[String]) -> Result<(), Box<dyn std
 
     let we_already_disputed = existing_enters
         .iter()
-        .any(|(pk, _, _, _)| hex::encode(pk.serialize()) == our_pubkey);
+        .any(|(pk, _, _, _)| hex::encode(pk.serialize())[2..] == our_pubkey[2..]);
 
     let last_valid_sequence = if let Some(n) = override_last_valid_sequence {
         println!("  --last-valid-sequence override = {}", n);
@@ -6184,7 +6184,7 @@ pub async fn recovery_confiscate_plan(args: &[String]) -> Result<(), Box<dyn std
         let resolved = existing_enters[0].3;
         println!("  existing fork-branch DisputeEnter(s):");
         for (pk, seq, reason, lvs) in &existing_enters {
-            let marker = if hex::encode(pk.serialize()) == our_pubkey {
+            let marker = if hex::encode(pk.serialize())[2..] == our_pubkey[2..] {
                 " (us)"
             } else {
                 ""
