@@ -231,7 +231,7 @@ impl LedgerActor {
                             e
                         );
                     }
-                    crate::node::one_vault::clear_removal_grounds(&self.ledger_id);
+                    crate::node::one_vault::clear_removal_grounds(&self.handler.data_dir, &self.ledger_id);
                     tracing::info!(
                         "LedgerActor[{}…] took the vault's record at seq {}: the replica follows it",
                         &self.ledger_id[..16.min(self.ledger_id.len())],

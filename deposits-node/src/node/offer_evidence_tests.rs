@@ -205,9 +205,9 @@ impl World {
     }
 
     pub(crate) fn disputing(&self) -> bool {
+        // under DEP-23: it holds grounds for a removal (§5), and forks nothing
         let id = hex::encode(self.chain.id);
-        let ledgers = self.m.node.handler.ledgers.lock().unwrap();
-        ledgers.keys().any(|k| k.starts_with(&id) && *k != id)
+        crate::node::one_vault::removal_grounds(&self.m.node.data_dir, &id).is_some()
     }
 
     pub(crate) fn parked(&self) -> usize {

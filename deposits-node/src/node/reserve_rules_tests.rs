@@ -41,6 +41,7 @@ fn rotated(net: &TestNet, c: &Chain, ms: &[Keypair; 3], amount: u64) -> Chain {
         let op = add(&c, &kp(OP), m, &lid(m), None);
         c.push(&kp(OP), op, H, &quorum);
     }
+    super::acquisition_tests::stage_standbys(&mut c, &kp(OP), sorted.len(), H, &quorum);
     let spec = VaultSpec {
         members: sorted.iter().map(|m| m.public_key().to_string()).collect(),
         quorum_expiry: 2000,

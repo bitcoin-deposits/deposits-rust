@@ -211,7 +211,7 @@ async fn a_restarted_member_still_cosigns_nothing_built_on_a_rule_break() {
 }
 
 /// The same update arriving as updates do, off the relay, at an honest member with a coin to
-/// pledge: it enters a dispute that forks BEFORE the update, arms it, and publishes the
+/// pledge: it holds grounds for a removal (DEP-23 §5) from BEFORE the update, and publishes the
 /// NonConformingUpdate proof. (The proof was not published before: only the dispute went out,
 /// and each reader was left to find the fault in the history.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -235,44 +235,13 @@ async fn a_member_disputes_arms_and_proves_a_rule_break_off_the_relay() {
     let p = publisher(&net).await;
     p.broadcast_ledger_update(&fault).await.unwrap();
 
-    let fork_ops = || -> Option<Vec<LedgerOperation>> {
-        let ledgers = m.node.handler.ledgers.lock().unwrap();
-        // forked at the last valid sequence, not at the tip that holds the fault
-        let prefix = format!("{lid}_{:06}_", before);
-        let l = ledgers
-            .iter()
-            .find(|(k, _)| k.starts_with(&prefix))?
-            .1
-            .read()
-            .unwrap();
-        Some(
-            l.history
-                .iter()
-                .filter(|u| u.sequence_number > before)
-                .filter_map(|u| LedgerOperation::tlv_decode(&u.message).ok())
-                .collect(),
-        )
+    // grounds for a removal, from the last conforming sequence and not from the tip that holds
+    // the fault: under DEP-23 nothing forks and nothing is armed
+    let held = || {
+        crate::node::one_vault::removal_grounds(&m.node.data_dir, &lid)
+            .is_some_and(|g| g.last_valid_seq <= before)
     };
-    let has =
-        |want: fn(&LedgerOperation) -> bool| fork_ops().is_some_and(|ops| ops.iter().any(want));
-    assert!(
-        until(60, || has(|o| matches!(
-            o,
-            LedgerOperation::DisputeEnter { .. }
-        )))
-        .await,
-        "no dispute forked before the rule break"
-    );
-    assert!(
-        until(60, || has(|o| matches!(
-            o,
-            LedgerOperation::DisputeArmed { .. }
-        )))
-        .await,
-        "the dispute was not armed"
-    );
-    // nothing of the fault is on the fork
-    assert!(!has(|o| matches!(o, LedgerOperation::DepositOpen { .. })));
+    assert!(until(60, held).await, "no grounds held from before the rule break");
 
     let mut proved = false;
     for _ in 0..30 {

@@ -206,7 +206,14 @@ async fn a_completion_nobody_can_judge_takes_no_member_down() {
     let net = TestNet::new(100).await;
     let m = net.node(10).await;
     let (op, payer) = (kp(OP), kp(60));
-    let quorum = vec![(m.kp, hex::encode(Chain::open(&m.kp, "bcrt1qown", 0, 0).id))];
+    // DEP-23's smallest shape: the member and two keys nobody runs a node for
+    let (k1, k2) = (kp(11), kp(12));
+    let quorum = vec![
+        (m.kp, hex::encode(Chain::open(&m.kp, "bcrt1qown", 0, 0).id)),
+        (k1, "cd".repeat(32)),
+        (k2, "cd".repeat(32)),
+    ];
+    let all = [&m.kp, &k1, &k2];
     let mut c = with_vault(
         &net,
         &op,
@@ -219,13 +226,13 @@ async fn a_completion_nobody_can_judge_takes_no_member_down() {
     let from = opened(
         &mut c,
         &op,
-        &[&m.kp],
+        &all,
         &format!("pk({})", payer.public_key()),
     );
     let to = opened(
         &mut c,
         &op,
-        &[&m.kp],
+        &all,
         &format!("pk({})", kp(61).public_key()),
     );
     let transfer_nonce = [3; 32];
@@ -249,7 +256,7 @@ async fn a_completion_nobody_can_judge_takes_no_member_down() {
         witness.stack = vec![sig.serialize_compact().to_vec()];
     }
     let lock = state(&c).fill_balance_commitments_at(lock, 100);
-    c.push(&op, lock, 100, &[&m.kp]);
+    c.push(&op, lock, 100, &all);
     join(&m, &c);
     let complete = LedgerOperation::TransferComplete {
         transfer_id: [4; 32],
@@ -258,7 +265,7 @@ async fn a_completion_nobody_can_judge_takes_no_member_down() {
         dest_commitment: None,
     };
     let complete = state(&c).fill_balance_commitments_at(complete, 100);
-    c.push(&op, complete, 100, &[&m.kp]);
+    c.push(&op, complete, 100, &all);
     let (node, u) = (m.node.clone(), c.updates.last().unwrap().clone());
     assert!(
         lives(async move { node.handle_ledger_update(arrived(&u)).await }).await,

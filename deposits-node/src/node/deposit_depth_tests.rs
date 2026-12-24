@@ -232,11 +232,18 @@ async fn what_may_not_be_signed_at_our_tip_is_not_signed() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn members_cosign_a_credit_once_it_is_deep() {
     let net = TestNet::new(200).await;
-    let (mut a, mut b) = (net.node(10).await, net.node(11).await);
+    // a quorum of DEP-23's smallest shape: two members that run nodes and a third that does not
+    let (mut a, mut b, mut c) = (net.node(10).await, net.node(11).await, net.node(12).await);
     depth(&a, 1);
     depth(&b, 6);
+    depth(&c, 6);
     let mut own = Chain::open(&b.kp, "bcrt1qown", 0, 0);
-    let seats = [(b.kp, hex::encode(own.id))];
+    let mut own_c = Chain::open(&c.kp, "bcrt1qown", 0, 0);
+    let seats = [
+        (b.kp, hex::encode(own.id)),
+        (c.kp, hex::encode(own_c.id)),
+        (kp(13), "cd".repeat(32)),
+    ];
     let chain = with_vault(
         &net,
         &a.kp,
@@ -251,12 +258,16 @@ async fn members_cosign_a_credit_once_it_is_deep() {
         ledger_id: hex::encode(chain.id),
         membership_expires: 5000,
     };
-    own.push(&b.kp, join, 22, &[]);
+    own.push(&b.kp, join.clone(), 22, &[]);
+    own_c.push(&c.kp, join, 22, &[]);
     b.hold(&own);
+    c.hold(&own_c);
     a.hold(&chain);
     b.hold(&chain);
+    c.hold(&chain);
     a.start().await;
     b.start().await;
+    c.start().await;
     let id = hex::encode(chain.id);
     let descriptor = format!("pk({})", kp(99).public_key());
     a.node
@@ -274,7 +285,7 @@ async fn members_cosign_a_credit_once_it_is_deep() {
                 .map_err(|e| e.to_string())
         }
     };
-    net.mine(4, &[&a, &b]);
+    net.mine(4, &[&a, &b, &c]);
     credit(9_000_000, address.to_string()).await.unwrap_err();
     assert!(credits(&a, &id).is_empty());
     // what a member says to it
@@ -292,7 +303,7 @@ async fn members_cosign_a_credit_once_it_is_deep() {
     };
     let why = asked(9_000_000, &address).unwrap_err();
     assert!(why.contains("5 of 6"), "{why}");
-    net.mine(1, &[&a, &b]);
+    net.mine(1, &[&a, &b, &c]);
     assert_eq!(asked(9_000_000, &address), Ok(()));
     let why = asked(9_000_001, &address).unwrap_err();
     assert!(why.contains("less than"), "{why}");

@@ -369,7 +369,7 @@ impl Node {
                     );
                 }
                 // DEP-23 §5: no signature for an operator we hold grounds to remove.
-                if crate::node::one_vault::removal_grounds(&request.ledger_id).is_some()
+                if crate::node::one_vault::removal_grounds(&self.data_dir, &request.ledger_id).is_some()
                     && vault_record_request(&request.params).is_none()
                 {
                     return (
@@ -948,7 +948,7 @@ impl Node {
                             tracing::info!("Cosign declined: {}", msg);
                             return (false, None, Some(msg));
                         }
-                        if !need.signers.contains(&self.node_id) {
+                        if !crate::node::one_vault::of_party(&need.signers, &self.node_id) {
                             let msg = format!(
                                 "we are not among the {} keys that sign this update (DEP-23 §4)",
                                 need.signers.len()
@@ -1458,7 +1458,7 @@ impl Node {
             let ledgers = self.handler.ledgers.lock().unwrap();
             if let Some(ledger_arc) = ledgers.get(&request.ledger_id) {
                 let ledger = ledger_arc.read().unwrap();
-                if let Some(why) = crate::node::one_vault::removal_grounds(&request.ledger_id)
+                if let Some(why) = crate::node::one_vault::removal_grounds(&self.data_dir, &request.ledger_id)
                     .map(|_| "we hold grounds for a removal of its operator")
                 {
                     tracing::warn!(

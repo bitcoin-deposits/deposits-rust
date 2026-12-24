@@ -47,7 +47,6 @@ const ALLOWED: &[(&str, &str, &str)] = &[
     ("deposits-node/src/bin/transfer-simulator.rs", "fetch_advertisements", "a test tool"),
     ("deposits-node/src/bin/htlc-agent.rs", "publish_agent_advertisement", "our own previous date"),
     ("deposits-node/src/bin/bridge.rs", "publish_bridge_advertisement", "our own previous date"),
-    ("deposits-node/src/node_cli/disputes.rs", "fetch_ledger_updates_from_relay", "CLI backfill over the local history"),
     ("deposits-node/src/node_cli/archive.rs", "fetch_updates_paginated", "the archivist: a copy, asked again next run"),
     ("deposits-node/src/node_cli/archive.rs", "fetch_fraud_broadcasts", "the archivist"),
     ("deposits-node/src/node_cli/bootstrap.rs", "validate_admin_profile", "finding the profile is enough"),
@@ -55,11 +54,7 @@ const ALLOWED: &[(&str, &str, &str)] = &[
     ("deposits-node/src/node_cli/nostr_commands.rs", "nostr_list", "CLI listing"),
     ("deposits-node/src/node_cli/nostr_commands.rs", "nostr_events", "CLI listing"),
     ("deposits-node/src/node_cli/nostr_commands.rs", "nostr_updates", "CLI listing"),
-    ("deposits-node/src/node_cli/recovery.rs", "recovery_forfeit_sweep", "signatures toward a threshold: a miss waits"),
     ("deposits-node/src/node/ledger_repair.rs", "fetch_updates_by_seq", "finding a missing update is enough; a gap is asked again"),
-    ("deposits-node/src/node/lottery_recovery.rs", "fetch_sign_responses", "signatures toward a threshold"),
-    ("deposits-node/src/node/dispute.rs", "have_revealed_lottery", "a miss only reveals again"),
-    ("deposits-node/src/node/dispute.rs", "collect_confiscation_signatures", "signatures toward a threshold"),
     ("deposits-node/src/node/ledger_queries.rs", "check_attestation", "finding one is enough; a miss refuses"),
 ];
 
@@ -194,15 +189,6 @@ const MOVED: &[(&str, &str, &str, &str)] = &[
      "catch-up resumes next pass, as merge9"),
     ("deposits-node/src/node/main_loop.rs", "catch_up_owned_ledger", "tag-wide, by time (author-scoped-reads)",
      "catch-up resumes next pass, as merge9"),
-    ("deposits-node/src/node/dispute.rs", "fetch_uncredited_payment_proofs", "best effort (decision 69)",
-     "read whole within 15 s, then taken as it came and logged: a flood can hide a depositor's proof from the arm"),
-    ("deposits-node/src/node/dispute.rs", "fetch_fraud_proof_type_for_ledger", "best effort (decision 69)",
-     "asked again, then taken as it came: the shape then rests on the evidence the dispute carries, \
-      read by its members' keys; that read unfinished is no fault (the builder waits)"),
-    ("deposits-node/src/node/lottery_recovery.rs", "revealed_lottery_preimages", "as read_custody_lottery_reveals",
-     "an armer unrevealed and a source unheard: no answer"),
-    ("deposits-node/src/node/acquire_binding.rs", "fetch_evidence_updates", "as fetch_ledger_updates_window",
-     "goes on with what it read, logged, as merge9"),
 ];
 
 #[test]

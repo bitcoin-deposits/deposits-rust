@@ -550,6 +550,7 @@ fn whose_word_a_request_is() {
 }
 
 /// A Kind 9103 notice from anyone: it used to fork the ledger where the notice said.
+/// (merge9 5ddf8fd6; under DEP-23 the same of the grounds for a removal.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_dispute_notice_is_no_ground() {
     let q = Quorum::new().await;
@@ -574,48 +575,18 @@ async fn a_dispute_notice_is_no_ground() {
             .to_string();
         d
     };
-    let forks = || {
-        let l = judge.node.handler.ledgers.lock().unwrap();
-        l.keys().filter(|k| k.len() > 64).count()
-    };
+    // Under DEP-23 nothing forks: what a notice could give is grounds for a removal, which stop
+    // our cosigning for the operator. Nobody's word does that.
+    let grounds =
+        || crate::node::one_vault::removal_grounds(&judge.node.data_dir, &q.id).is_some();
     judge.node.handle_dispute(notice(&member, &member)).await;
-    assert_eq!(forks(), 0, "a member's, with no proof to cite");
-    // Under a ruleset that does not ask for grounds a member's word still counts, a stranger's not.
-    judge.node.handler.ledgers.lock().unwrap()[&q.id]
-        .write()
-        .unwrap()
-        .state
-        .active_ruleset_name = "balance-anchor-v6".into();
+    assert!(!grounds(), "a member's, with no proof");
     judge
         .node
         .handle_dispute(notice(&stranger, &stranger))
         .await;
     judge.node.handle_dispute(notice(&member, &stranger)).await;
-    assert_eq!(forks(), 0, "a stranger's");
-    judge.node.handle_dispute(notice(&member, &member)).await;
-    assert_eq!(forks(), 1, "a member's");
-    // And having disputed its operator, the member signs no invoice of its, as no offer.
-    let (ok, _, why) = judge
-        .node
-        .process_cosign_invoice_request(&LedgerRequest {
-            action: "cosign_invoice".into(),
-            ledger_id: q.id.clone(),
-            params: serde_json::json!({
-                "payment_hash": "33".repeat(32), "deposit_id": q.deposit, "amount_msat": 5000,
-            }),
-            event_id: "ab".repeat(32),
-            sender: hex::encode(q.op.pk().x_only_public_key().0.serialize()),
-            timestamp: now(),
-            gift_wrap_sender: None,
-            subkey_account: None,
-            subkey_attestation: None,
-            addressee: None,
-        })
-        .await;
-    assert!(
-        !ok && why.as_deref().unwrap_or("").contains("deposed"),
-        "{why:?}"
-    );
+    assert!(!grounds(), "a stranger's");
 }
 
 /// Anyone may ask for a resync; not for an unbounded number of them.

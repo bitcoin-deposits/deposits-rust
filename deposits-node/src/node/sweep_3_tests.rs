@@ -52,6 +52,7 @@ fn stage(c: &mut Chain, by: &Keypair, height: u32, signers: &[&Keypair]) {
         }
         c.push(by, op, height, signers);
     }
+    super::acquisition_tests::stage_standbys(c, by, seats().len(), height, signers);
 }
 
 /// What a `QuorumBegin` of `c`'s declares under `by`: its spec, its vault's output, its members.
@@ -315,7 +316,11 @@ impl Receiver {
     }
 
     fn migrates(&mut self) -> OutPoint {
-        let (accept, rqb) = (self.accept(), self.chain.updates[4].clone());
+        let begins = |u: &&SignedLedgerUpdate| {
+            matches!(LedgerOperation::tlv_decode(&u.message), Ok(LedgerOperation::QuorumBegin { .. }))
+        };
+        let rqb = self.chain.updates.iter().find(begins).unwrap().clone();
+        let accept = self.accept();
         let e = self.e.clone();
         migrates(&self.net, &mut self.src, &kp(40), &accept, &rqb, &e)
     }
@@ -376,9 +381,9 @@ impl Receiver {
     }
 
     fn disputes(&self) -> bool {
+        // under DEP-23: it holds grounds for a removal (§5), and forks nothing
         let id = hex::encode(self.chain.id);
-        let ledgers = self.m.node.handler.ledgers.lock().unwrap();
-        ledgers.keys().any(|k| k.starts_with(&id) && *k != id)
+        crate::node::one_vault::removal_grounds(&self.m.node.data_dir, &id).is_some()
     }
 
     fn parked(&self) -> usize {

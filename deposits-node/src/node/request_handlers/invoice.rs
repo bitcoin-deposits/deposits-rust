@@ -1254,7 +1254,7 @@ impl Node {
         );
 
         // As for an offer (DEP-23 §5): no signature for an operator we hold grounds to remove.
-        if crate::node::one_vault::removal_grounds(&request.ledger_id).is_some() {
+        if crate::node::one_vault::removal_grounds(&self.data_dir, &request.ledger_id).is_some() {
             return (
                 false,
                 None,

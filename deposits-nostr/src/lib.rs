@@ -887,11 +887,30 @@ pub async fn updates_at_seq(
     max_events: usize,
     max_bytes: usize,
 ) -> Result<(Vec<deposits_protocol::types::SignedLedgerUpdate>, bool), Error> {
+    updates_at_seq_by(client, ledger_id, seq, None, max_events, max_bytes).await
+}
+
+/// [`updates_at_seq`], asked by name when `author` is given (DEP-04 §A ledger's updates on its
+/// relays, "A read that must be whole is by name"): only what that key published, so nobody
+/// else's events crowd the answer. `Err` when a relay did not finish: that is no answer.
+pub async fn updates_at_seq_by(
+    client: &Client,
+    ledger_id: &str,
+    seq: u64,
+    author: Option<bitcoin::secp256k1::XOnlyPublicKey>,
+    max_events: usize,
+    max_bytes: usize,
+) -> Result<(Vec<deposits_protocol::types::SignedLedgerUpdate>, bool), Error> {
     use ::base64::{engine::general_purpose::STANDARD as BASE64, Engine};
-    let filter = Filter::new()
+    let mut filter = Filter::new()
         .kind(Kind::Custom(KIND_LEDGER_UPDATE))
         .custom_tag(TAG_LEDGER_ID, [ledger_tag(ledger_id)])
         .custom_tag(TAG_SEQUENCE, [seq.to_string()]);
+    if let Some(x) = author {
+        let name = nostr_sdk::PublicKey::from_slice(&x.serialize())
+            .map_err(|e| Error::Nostr(format!("author: {e}")))?;
+        filter = filter.author(name);
+    }
     let read = read_whole(client, &filter, max_events, max_bytes).await?;
     let events = read.events;
     let mut updates = Vec::new();

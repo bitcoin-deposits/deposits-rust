@@ -99,7 +99,7 @@ async fn each_relay_is_walked_by_itself() {
     );
 }
 
-/// A proof published while a member was down has it enter once it reads what it missed, and once only.
+/// A proof published while a member was down has it act once it reads what it missed, and once only.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_proof_sent_while_it_was_down_has_a_member_enter() {
     let net = TestNet::new(100).await;
@@ -124,7 +124,12 @@ async fn a_proof_sent_while_it_was_down_has_a_member_enter() {
     p.broadcast_fraud_proof(&proof(&c, c.updates.len() - 1, 1))
         .await
         .unwrap();
-    assert_eq!(signed(&net, &m, &c).await.0, 0);
+    // under DEP-23 it enters nothing: it holds the proof as grounds for a removal (§5), once
+    let held = || {
+        crate::node::one_vault::removal_grounds(&m.node.data_dir, &hex::encode(c.id))
+            .map_or(0, |g| g.proofs.len())
+    };
+    assert_eq!(held(), 0);
     mute(&net.relay, true);
     assert!(!m.node.read_missed_proofs().await);
     assert!(
@@ -133,9 +138,9 @@ async fn a_proof_sent_while_it_was_down_has_a_member_enter() {
     );
     mute(&net.relay, false);
     assert!(m.node.read_missed_proofs().await);
-    assert_eq!(signed(&net, &m, &c).await.0, 1);
+    assert_eq!(held(), 1);
     assert!(m.node.read_missed_proofs().await);
-    assert_eq!(signed(&net, &m, &c).await.0, 1);
+    assert_eq!(held(), 1);
 }
 
 /// What stands between a node and its relay: cut, it drops the connections and takes no new one.

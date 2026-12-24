@@ -48,6 +48,7 @@ pub(super) fn rotated(
         let op = add(c, &kp(OP), m, &lid(m), None);
         c.push(&kp(OP), op, h, &signers);
     }
+    super::acquisition_tests::stage_standbys(c, &kp(OP), members.len(), h, &signers);
     let spec = VaultSpec {
         members: members.iter().map(|m| m.public_key().to_string()).collect(),
         quorum_expiry: 2000,

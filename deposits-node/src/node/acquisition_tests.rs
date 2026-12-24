@@ -7,8 +7,6 @@ use bitcoin::hashes::Hash;
 use bitcoin::secp256k1::{Keypair, PublicKey};
 use bitcoin::{Network, OutPoint, ScriptBuf, Txid};
 use deposits_core::messages::{LedgerOperation, QuorumMemberRef};
-use deposits_core::tapscript_reserves::{TapscriptReservesBuilder, TaprootReservesOutput};
-use deposits_core::VoterSet;
 
 const RES: u64 = 20_000_000_000;
 const COL: u64 = 30_000_000_000;
@@ -39,24 +37,28 @@ impl VaultSpec {
             .ok_or_else(|| "ledger_hash is not 32 bytes of hex".into())
     }
 
-    /// The output its script makes under `operator`.
-    pub(crate) fn output(
-        &self,
-        operator: &PublicKey,
-        network: Network,
-    ) -> Result<TaprootReservesOutput, String> {
-        let ruleset = deposits_core::ruleset::lookup(&self.protocol_version)
-            .ok_or_else(|| format!("unknown ruleset {}", self.protocol_version))?;
-        let mut others = self.keys()?;
-        others.retain(|k| k != operator);
-        let voters = VoterSet::new(*operator, others);
-        let config = (ruleset.tier_config_factory)(voters.total_count(), self.quorum_expiry);
-        TapscriptReservesBuilder::new(voters, config, network, self.hash()?)
-            .build()
-            .map_err(|e| format!("the vault's script: {e:?}"))
+    /// The vault it declares: DEP-23 §3's one vault of its members and the [`standbys`] that
+    /// complete their shape. The operator holds no key of it.
+    pub(crate) fn output(&self, _operator: &PublicKey, network: Network) -> Result<VaultOut, String> {
+        let mut keys = self.keys()?;
+        keys.extend(standbys(keys.len()).iter().map(|(k, _)| k.public_key()));
+        let vault = deposits_core::onevault::Vault::build(&keys, self.hash()?)?;
+        Ok(VaultOut {
+            address: vault.address(network),
+        })
     }
 }
 
+/// A vault's output: where it is paid.
+pub(crate) struct VaultOut {
+    pub address: bitcoin::Address,
+}
+
+impl VaultOut {
+    pub(crate) fn script_pubkey(&self) -> ScriptBuf {
+        self.address.script_pubkey()
+    }
+}
 
 /// `kp`'s consent to a seat in `c`'s next quorum under `by`.
 pub(super) fn add(
@@ -136,6 +138,10 @@ pub(super) fn begin(
     amount: u64,
     collateral: u64,
 ) -> LedgerOperation {
+    let quorum_standbys = standbys(refs.len())
+        .iter()
+        .map(|(m, l)| QuorumMemberRef::new(m.public_key(), l.clone()))
+        .collect();
     LedgerOperation::QuorumBegin {
         exit_cutoff_height: None,
         exit_outputs: Vec::new(),
@@ -160,7 +166,7 @@ pub(super) fn begin(
         collateral_amount: collateral,
         protocol_version: Some(spec.protocol_version.clone()),
         collateral_return: None,
-        quorum_standbys: Vec::new(),
+        quorum_standbys,
     }
 }
 
@@ -172,7 +178,32 @@ pub(crate) fn kp(seed: u8) -> Keypair {
     )
 }
 
-/// A chain of `by`'s with a funded vault of `members`, until `expiry`.
+/// The standbys [`with_vault`] seats beside `n` members to make a shape of DEP-23 §2: keys
+/// nobody runs a node for.
+pub(crate) fn standbys(n: usize) -> Vec<(Keypair, String)> {
+    let count = match n {
+        3 => 2,
+        5 | 7 => 4,
+        _ => 0,
+    };
+    (0..count)
+        .map(|i| (kp(240 + i as u8), hex::encode([240 + i as u8; 32])))
+        .collect()
+}
+
+/// Stage the [`standbys`] of a quorum of `n` on `c`, as `by` does at `height`.
+pub(crate) fn stage_standbys(c: &mut Chain, by: &Keypair, n: usize, height: u32, signers: &[&Keypair]) {
+    for (m, lid) in &standbys(n) {
+        let mut op = add(c, by, m, lid, None);
+        if let LedgerOperation::QuorumAddMember { role, .. } = &mut op {
+            *role = Some(1);
+        }
+        c.push(by, op, height, signers);
+    }
+}
+
+/// A chain of `by`'s with a funded vault of `members`, until `expiry`: the one vault of DEP-23
+/// §3 over `members` and the [`standbys`] that complete their shape.
 pub(crate) fn with_vault(
     net: &TestNet,
     by: &Keypair,
@@ -187,6 +218,7 @@ pub(crate) fn with_vault(
         let op = add(&c, by, m, lid, None);
         c.push(by, op, 20, &[]);
     }
+    stage_standbys(&mut c, by, members.len(), 20, &[]);
     let spec = VaultSpec {
         members: members
             .iter()

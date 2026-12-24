@@ -598,10 +598,10 @@ async fn back_to_back(m: &TestNode, c: &Chain, pair: &[SignedLedgerUpdate]) {
     }
 }
 
+/// Whether `m` acts on a fault of `c`'s: under DEP-23 it forks nothing, and holds grounds for a
+/// removal (§5).
 pub(super) fn disputed(m: &TestNode, c: &Chain) -> bool {
-    let ledgers = m.node.handler.ledgers.lock().unwrap();
-    let fork = format!("{}_", id(c));
-    ledgers.keys().any(|k| k.starts_with(&fork))
+    crate::node::one_vault::removal_grounds(&m.node.data_dir, &id(c)).is_some()
 }
 
 /// The genuine last update of `c` and others at its sequence: what the operator signed and its

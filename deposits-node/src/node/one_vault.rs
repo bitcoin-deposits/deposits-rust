@@ -796,7 +796,7 @@ pub fn judge_vault_record(
             hex8(&state.chain_tip_hash)
         ));
     }
-    if !state.is_one_vault() || !state.vault_keys().contains(&update.operator_id) {
+    if !state.is_one_vault() || !of_party(&state.vault_keys(), &update.operator_id) {
         return Err("its recorder holds no key of the vault".into());
     }
     if !update.verify_hash() || update.verify_operator_signature().is_err() {
@@ -881,11 +881,11 @@ impl super::Node {
         if !state.is_one_vault() {
             return Err("the ledger keeps no vault of its quorum's".into());
         }
-        if !state.vault_keys().contains(&recorder) {
+        if !of_party(&state.vault_keys(), &recorder) {
             return Err("the recorder holds no key of the vault".into());
         }
         let need = state.cosign_requirement(op, fields.block_height);
-        if !need.allowed || !need.signers.contains(&self.node_id) {
+        if !need.allowed || !of_party(&need.signers, &self.node_id) {
             return Err("DEP-23 §4 does not ask this key to sign the record".into());
         }
         // The ledger's own rules, as every replica will fold them, recorded by `recorder`.
@@ -914,7 +914,7 @@ impl super::Node {
                 vacate_reason,
                 ..
             } => {
-                if removed_keys.contains(&recorder) {
+                if of_party(removed_keys, &recorder) {
                     return Err("the recorder is among the keys the removal removes".into());
                 }
                 // §5 check 1, the evidence: every proof it carries verifies here, by the
@@ -958,6 +958,25 @@ impl super::Node {
                                 .into(),
                         );
                     }
+                    // §10: and only when the relays show its ledger whole, asked by its name.
+                    let operator = state
+                        .seated_operator()
+                        .ok_or("the ledger has no operator to attest absent")?;
+                    let read = tokio::time::timeout(
+                        ABSENCE_READ,
+                        crate::nostr::updates_at_seq_by(
+                            self.nostr.fetch_client(),
+                            ledger_id,
+                            fields.sequence_number,
+                            Some(operator.x_only_public_key().0),
+                            2_000,
+                            32 << 20,
+                        ),
+                    )
+                    .await
+                    .map_err(|_| "it took too long".to_string())
+                    .and_then(|r| r.map_err(|e| e.to_string()));
+                    absence_read(read, &operator, state.chain_tip_hash)?;
                 }
                 check_removal_move(&*chain, &history, &state, op, fields.previous_hash)?;
             }
@@ -1010,7 +1029,9 @@ impl super::Node {
                 let winner =
                     deposits_core::onevault::draw_winner(&state.ledger_id, &hash, &candidates)
                         .ok_or("round 1 draws no key")?;
-                if winner != recorder {
+                // the winner is drawn by its 33 bytes as the vault's record wrote them; who
+                // recorded is asked by x (§8.3)
+                if !deposits_core::acceptance::same_party(&winner, &recorder) {
                     return Err(format!(
                         "round 1 draws {}, not {}",
                         hex8(&winner.serialize()),
@@ -1024,6 +1045,44 @@ impl super::Node {
     }
 }
 
+/// How long a signer waits for the relays' answer before it attests an operator absent.
+const ABSENCE_READ: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// DEP-23 §10: whether `read`, what the relays hold by the operator's name at the sequence after
+/// our tip (the updates, and whether those are all), lets a key attest the operator absent. Only
+/// a read that finished is an answer; and an update of the operator's that follows our tip says
+/// it is not absent, whatever our replica has yet to take. As the lapse watch of the quorum's
+/// expiry read before it disputed (merge9 `expiry_watch.rs`, `relay_tip_seq` and
+/// `operator_follows`: a member whose relay had yet to connect acted on a replica that was
+/// behind, found 2026-12-17).
+pub(crate) fn absence_read(
+    read: Result<(Vec<SignedLedgerUpdate>, bool), String>,
+    operator: &PublicKey,
+    tip: [u8; 32],
+) -> Result<(), String> {
+    let (updates, all) = read.map_err(|e| {
+        format!("the relays did not show the operator's ledger whole ({e}): we attest nothing")
+    })?;
+    if !all {
+        return Err(
+            "the relays hold more past our tip than we read: we attest nothing of its operator"
+                .into(),
+        );
+    }
+    if updates.iter().any(|u| {
+        deposits_core::acceptance::same_party(&u.operator_id, operator) && u.previous_hash == tip
+    }) {
+        return Err("the relays hold an update of the operator's past our tip: it is not absent".into());
+    }
+    Ok(())
+}
+
+/// Whether `keys` has `key`'s party: by x (DEP-23 §4; DEP-02 "Keys are compared by x").
+pub(crate) fn of_party(keys: &[PublicKey], key: &PublicKey) -> bool {
+    keys.iter()
+        .any(|k| deposits_core::acceptance::same_party(k, key))
+}
+
 /// Grounds this node holds for a removal on a ledger (DEP-23 §5): a fault it found or a proof
 /// it verified. Where the old design forked the ledger and armed a dispute, a key of the vault
 /// waits its turn and records, or signs, a `QuorumRemoval`.
@@ -1033,7 +1092,7 @@ pub struct RemovalGrounds {
     pub since: u32,
     /// The ledger's last conforming sequence, as far as the grounds say.
     pub last_valid_seq: u64,
-    /// The verified proofs, by proof hash.
+    /// The verified proofs, each fault once whatever form its proof came in (`same_fault`).
     pub proofs: Vec<[u8; 32]>,
     /// A cause that is no proof (an expired quorum, an absent operator).
     pub reason: Option<String>,
@@ -1047,14 +1106,21 @@ fn pending_removals() -> &'static std::sync::Mutex<std::collections::HashMap<Str
     PENDING.get_or_init(Default::default)
 }
 
-/// The grounds held for a removal on `ledger_id`.
-pub fn removal_grounds(ledger_id: &str) -> Option<RemovalGrounds> {
-    pending_removals().lock().unwrap().get(ledger_id).cloned()
+/// A node's own entry for `ledger_id`: the node whose files are in `data_dir`.
+fn grounds_key(data_dir: &std::path::Path, ledger_id: &str) -> String {
+    format!("{}|{ledger_id}", data_dir.display())
+}
+
+/// The grounds the node at `data_dir` holds for a removal on `ledger_id`.
+pub fn removal_grounds(data_dir: &std::path::Path, ledger_id: &str) -> Option<RemovalGrounds> {
+    let key = grounds_key(data_dir, ledger_id);
+    pending_removals().lock().unwrap().get(&key).cloned()
 }
 
 /// Drop the grounds held on `ledger_id`: a removal was recorded.
-pub fn clear_removal_grounds(ledger_id: &str) {
-    pending_removals().lock().unwrap().remove(ledger_id);
+pub fn clear_removal_grounds(data_dir: &std::path::Path, ledger_id: &str) {
+    let key = grounds_key(data_dir, ledger_id);
+    pending_removals().lock().unwrap().remove(&key);
 }
 
 impl super::Node {
@@ -1067,10 +1133,11 @@ impl super::Node {
         reason: Option<&str>,
     ) {
         let height = self.wallet.get_block_height().unwrap_or(0);
+        let key = grounds_key(&self.data_dir, ledger_id);
         let mut pending = pending_removals().lock().unwrap();
-        let fresh = !pending.contains_key(ledger_id);
+        let fresh = !pending.contains_key(&key);
         let g = pending
-            .entry(ledger_id.to_string())
+            .entry(key)
             .or_insert_with(|| RemovalGrounds {
                 since: height,
                 last_valid_seq,

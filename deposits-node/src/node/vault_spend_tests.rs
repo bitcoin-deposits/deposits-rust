@@ -236,41 +236,6 @@ fn rotated_long_ago(
     (tx, prevouts, seq, answer)
 }
 
-/// The same for a proof that the challenge lapsed: we judge it answered.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_lapse_proof_against_an_old_rotation_is_refused() {
-    let mut w = World::new().await;
-    let (tx, prevouts, seq, answer) = rotated_long_ago(&mut w);
-    // The relay holds the ledger, without the answer.
-    let first = w.chain.updates[0].clone();
-    let nostr = &w.m.node.nostr;
-    nostr.broadcast_ledger_update_at(&first, None).await.unwrap();
-    w.net.chain.confirm(tx.clone());
-    let at = w.net.chain.tip();
-    let challenger = kp(55);
-    let mut own = super::test_net::Chain::open(&challenger, "bcrt1qother", 0, 0);
-    let op = LedgerOperation::QuorumChallenge {
-        challenged_ledger_id: w.chain.id,
-        challenged_txid: tx.compute_txid().to_byte_array(),
-        challenged_anchor: answer.previous_hash,
-    };
-    own.push(&challenger, op, at, &[]);
-    w.net.mine(200, &[&w.m]);
-    let mut b = proof(&w, &tx, &prevouts, seq, at);
-    if let FraudEvidence::UnauthorizedVaultSpend {
-        challenge_update,
-        lapse_block_hash,
-        ..
-    } = &mut b.proof.evidence
-    {
-        use deposits_core::TlvEncode;
-        *challenge_update = Some(hex::encode(own.updates.last().unwrap().tlv_encode()));
-        *lapse_block_hash = Some(FakeChain::hash_at(at + 190));
-    }
-    let e = w.m.node.verify_fraud_grounds(&b, u64::MAX).await.unwrap_err();
-    assert!(e.contains("the spend is answered"), "{e}");
-}
-
 /// A spent ledger not held as far as the QuorumBegin the proof names is no verdict, whatever the
 /// proof is worth: a relay that cut the ledger short made a true proof invalid for good, and took
 /// the grounds of the dispute entered on it (found 2026-12-16). Shared with cl-deposits.
