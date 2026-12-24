@@ -599,6 +599,46 @@ impl Node {
             return (false, None, Some(msg));
         }
 
+        // DEP-23 §5, §8.4: a QuorumRemoval and an OperatorSeat are recorded by a key of the
+        // vault, not by the ledger's operator, and a removal extends the last conforming
+        // update, which may lie below our tip. They are judged on the replica as it stood
+        // before them; the operator's-update checks below do not apply.
+        let vault_record = LedgerOperation::tlv_decode(fields.message)
+            .ok()
+            .filter(|op| {
+                matches!(
+                    op,
+                    LedgerOperation::QuorumRemoval { .. } | LedgerOperation::OperatorSeat { .. }
+                )
+            });
+        if let Some(op) = &vault_record {
+            let recorder = request
+                .params
+                .get("recorder")
+                .and_then(|v| v.as_str())
+                .and_then(|h| hex::decode(h).ok())
+                .and_then(|b| PublicKey::from_slice(&b).ok());
+            if let Err(e) = self
+                .check_vault_record(&request.ledger_id, &fields, op, recorder)
+                .await
+            {
+                tracing::warn!(
+                    "Cosign REFUSED for {}... seq {} ({}): {}",
+                    &request.ledger_id[..16.min(request.ledger_id.len())],
+                    sequence_number,
+                    Self::format_op_short(op),
+                    e
+                );
+                return (false, None, Some(format!("Cosign refused: {e}")));
+            }
+            tracing::info!(
+                "Cosigning {} at seq {} of {}...",
+                Self::format_op_short(op),
+                sequence_number,
+                &request.ledger_id[..16.min(request.ledger_id.len())],
+            );
+        }
+
         // If we don't have the ledger locally, get the operator from the request sender
         // The sender of a cosign_update request IS the operator who needs the co-signature
         let target_operator_id = if target_operator_id.is_none() {
@@ -659,7 +699,10 @@ impl Node {
         // it; validating it again against the state it produced double-counts it
         // (a TransferLock reads as locking twice), so that step is skipped below.
         let mut already_committed = false;
-        if let Some(ref arc) = operator_ledger_arc {
+        if let Some(arc) = operator_ledger_arc
+            .as_ref()
+            .filter(|_| vault_record.is_none())
+        {
             let ledger = arc.read().unwrap();
             let expected_seq = ledger.next_sequence();
             // For an already-committed sequence, decide idempotent-vs-equivocation
@@ -855,7 +898,7 @@ impl Node {
         //
         // Verify the update chains from our local tip — if it doesn't, we haven't
         // validated the intervening updates and MUST refuse to sign.
-        {
+        if vault_record.is_none() {
             let cosign_prev_hash = fields.previous_hash;
 
             // Check chain continuity: the update must build on our validated tip
@@ -1332,14 +1375,16 @@ impl Node {
             None => return (false, None, Some("invalid operator ledger_id".to_string())),
         };
         use deposits_signer_api::SignContext;
-        let sig_bytes = match self.handler.signer.bip340_sign(
-            &SignContext::cosign_update(
-                operator_ledger_id_bytes,
-                sequence_number,
-                member_ledger_hash,
-            ),
-            &hash,
-        ) {
+        // A QuorumRemoval lawfully stands at a sequence the removed operator already filled
+        // (DEP-23 §5), and an OperatorSeat follows it: the signer's one-update-per-sequence
+        // policy speaks of an operator's updates, so a vault key's record is signed outside it,
+        // after the checks above.
+        let context = if vault_record.is_some() {
+            SignContext::no_ledger(deposits_signer_api::SigPurpose::Bip340Untagged)
+        } else {
+            SignContext::cosign_update(operator_ledger_id_bytes, sequence_number, member_ledger_hash)
+        };
+        let sig_bytes = match self.handler.signer.bip340_sign(&context, &hash) {
             Ok(s) => s,
             Err(e) => return (false, None, Some(format!("cosign sign: {}", e))),
         };

@@ -733,3 +733,218 @@ impl super::Node {
             .map_err(|e| format!("sign: {e}"))
     }
 }
+
+impl super::Node {
+    /// Our replica of a ledger as it stood before sequence `seq`: its updates below `seq` and
+    /// the state they fold to. A removal extends the ledger's last conforming update (DEP-06
+    /// "What a removal extends"), which may lie below our tip. `Err` names a replica that has
+    /// not reached `seq - 1` yet as "not yet".
+    pub(crate) fn replica_before(
+        &self,
+        ledger_id: &str,
+        seq: u64,
+    ) -> Result<(Vec<SignedLedgerUpdate>, LedgerState), String> {
+        let (pre, live, applied) = {
+            let ledgers = self.handler.ledgers.lock().unwrap();
+            let arc = ledgers.get(ledger_id).ok_or("ledger not locally held")?;
+            let l = arc.read().unwrap();
+            let applied = l.history.last().is_some_and(|u| u.sequence_number >= seq);
+            let pre: Vec<SignedLedgerUpdate> = l
+                .history
+                .iter()
+                .filter(|u| u.sequence_number < seq)
+                .cloned()
+                .collect();
+            (pre, l.state.clone(), applied)
+        };
+        let history = self.handler.complete_history(ledger_id, pre);
+        let tip = history.last().map_or(0, |u| u.sequence_number);
+        if history.is_empty() || tip + 1 < seq {
+            self.stale_joined_ledgers
+                .lock()
+                .unwrap()
+                .insert(ledger_id.to_string());
+            return Err(format!(
+                "not yet: our replica is at seq {tip}, behind seq {seq}; catching up, retry"
+            ));
+        }
+        let state = if !applied {
+            live
+        } else if let Some(st) = self.handler.persisted_state_before(ledger_id, seq) {
+            st
+        } else {
+            let mut st = LedgerState::new(
+                history[0].operator_id,
+                live.reserves_key.clone(),
+                live.genesis_block,
+            );
+            for u in &history {
+                st.apply_update_in_place(u)
+                    .map_err(|e| format!("replay below seq {seq}: {e}"))?;
+            }
+            st
+        };
+        Ok((history, state))
+    }
+
+    /// DEP-23 §5 and §8.4: what a key of the vault verifies, on its own replica and chain,
+    /// before it cosigns a `QuorumRemoval` or an `OperatorSeat` that `recorder`, a key of the
+    /// vault, asks it to sign. Mirrors the removal and seat branches of cl-deposits'
+    /// `handle-cosign`.
+    pub(crate) async fn check_vault_record(
+        &self,
+        ledger_id: &str,
+        fields: &deposits_core::types::CosignData<'_>,
+        op: &LedgerOperation,
+        recorder: Option<PublicKey>,
+    ) -> Result<(), String> {
+        let recorder = recorder.ok_or("no recorder: a vault key records this, and is named")?;
+        let (history, state) = self.replica_before(ledger_id, fields.sequence_number)?;
+        if state.chain_tip_hash != fields.previous_hash {
+            return Err(format!(
+                "the record does not extend our replica at seq {}: it follows {}, we hold {}",
+                fields.sequence_number.saturating_sub(1),
+                hex8(&fields.previous_hash),
+                hex8(&state.chain_tip_hash),
+            ));
+        }
+        if !state.is_one_vault() {
+            return Err("the ledger keeps no vault of its quorum's".into());
+        }
+        if !state.vault_keys().contains(&recorder) {
+            return Err("the recorder holds no key of the vault".into());
+        }
+        let need = state.cosign_requirement(op, fields.block_height);
+        if !need.allowed || !need.signers.contains(&self.node_id) {
+            return Err("DEP-23 §4 does not ask this key to sign the record".into());
+        }
+        // The ledger's own rules, as every replica will fold them, recorded by `recorder`.
+        let ctx = deposits_core::types::ApplyCtx {
+            height: fields.block_height,
+            seq: fields.sequence_number,
+            hash: [0u8; 32],
+            operator: Some(recorder),
+        };
+        let violations = deposits_core::types::with_apply_ctx(ctx, || {
+            state.check_speculative_at(
+                op,
+                &deposits_core::dep16::Dep16Authorizer::new(),
+                fields.block_height,
+                fields.block_height,
+            )
+        });
+        if !violations.is_empty() {
+            return Err(format!("the record does not conform: {violations:?}"));
+        }
+        let chain = self.chain();
+        match op {
+            LedgerOperation::QuorumRemoval {
+                removed_keys,
+                removal_proofs,
+                vacate_reason,
+                ..
+            } => {
+                if removed_keys.contains(&recorder) {
+                    return Err("the recorder is among the keys the removal removes".into());
+                }
+                // §5 check 1, the evidence: every proof it carries verifies here, by the
+                // verifier a broadcast proof meets.
+                if let Some(text) = removal_proofs {
+                    let proofs: Vec<deposits_core::fraud::FraudProof> =
+                        serde_json::from_str(text)
+                            .map_err(|e| format!("removal_proofs does not decode: {e}"))?;
+                    for proof in proofs {
+                        let kind = format!("{:?}", proof.proof_type);
+                        let broadcast = deposits_core::fraud::FraudBroadcast {
+                            proof,
+                            embedding: None,
+                            causal_chain: Vec::new(),
+                        };
+                        self.verify_fraud_grounds(&broadcast)
+                            .await
+                            .map_err(|e| format!("a removal's {kind} proof does not verify: {e}"))?;
+                    }
+                }
+                // §5 check 3, a signer's part: we say an operator is absent only of a replica
+                // we hold whole. The heights are the fold's to check.
+                if *vacate_reason == Some(2) {
+                    let live_tip = self
+                        .handler
+                        .ledgers
+                        .lock()
+                        .unwrap()
+                        .get(ledger_id)
+                        .map(|a| a.read().unwrap().next_sequence());
+                    if live_tip != Some(fields.sequence_number)
+                        || self.stale_joined_ledgers.lock().unwrap().contains(ledger_id)
+                    {
+                        return Err(
+                            "our replica is not current: we do not attest its operator absent"
+                                .into(),
+                        );
+                    }
+                }
+                check_removal_move(&*chain, &history, &state, op, fields.previous_hash)?;
+            }
+            LedgerOperation::OperatorSeat {
+                removal_hash,
+                deciding_block_hash,
+                deciding_block_height,
+            } => {
+                // §8.4, on our own chain. The first round of a vacancy is judged; a later
+                // round's deciding height depends on what the earlier winners did, and this
+                // node refuses it for now.
+                let vacancy = state.vacant.ok_or("the ledger is in no succession")?;
+                let removal = history
+                    .iter()
+                    .find(|u| u.sequence_number == vacancy.seq)
+                    .ok_or("we do not hold the removal that vacated the ledger")?;
+                if removal.content_hash != *removal_hash {
+                    return Err("removal_hash is not the removal that vacated the ledger".into());
+                }
+                let removal_op = LedgerOperation::tlv_decode(&removal.message)
+                    .map_err(|e| format!("the vacating removal does not decode: {e}"))?;
+                let mut moved = None;
+                for id in record_rungs(&removal_op) {
+                    if let Some(h) = chain.tx_height(&id)? {
+                        moved = Some(h);
+                        break;
+                    }
+                }
+                let moved = moved.ok_or("the removal's move is not confirmed on our chain")?;
+                let depth = chain.final_depth();
+                let deciding = moved + depth;
+                if *deciding_block_height != deciding {
+                    return Err(format!(
+                        "deciding_block_height {deciding_block_height} is not round 1's \
+                         {deciding} (later rounds are not judged by this node)"
+                    ));
+                }
+                if chain.height()? < deciding + depth {
+                    return Err("round 1's deciding block is not final yet".into());
+                }
+                let hash = chain
+                    .block_hash(deciding)?
+                    .ok_or(format!("no block at height {deciding} in our chain view"))?;
+                if hash != *deciding_block_hash {
+                    return Err(format!(
+                        "deciding_block_hash is not our block at height {deciding}"
+                    ));
+                }
+                let (candidates, _) = state.succession_candidates(&[]);
+                let winner =
+                    deposits_core::onevault::draw_winner(&state.ledger_id, &hash, &candidates)
+                        .ok_or("round 1 draws no key")?;
+                if winner != recorder {
+                    return Err(format!(
+                        "round 1 draws {}, not {}",
+                        hex8(&winner.serialize()),
+                        hex8(&recorder.serialize())
+                    ));
+                }
+            }
+            _ => return Err("not a record a vault key records".into()),
+        }
+        Ok(())
+    }
+}

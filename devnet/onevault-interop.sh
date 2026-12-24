@@ -32,7 +32,7 @@ eq()    { [ "$1" = "$2" ]; }
 mute() { local n; for n in $MUTE; do cld_ctl "$n" "(:adversary :set :mute t)" >/dev/null 2>&1; done; }
 unmute() { local n; for n in $MUTE; do cld_ctl "$n" "(:adversary :set :mute nil)" >/dev/null 2>&1; done; }
 stop_rust() { local p; p=$(cat "$RDIR/rust.pid" 2>/dev/null) && [ -n "$p" ] && kill "$p" 2>/dev/null; rm -f "$RDIR/rust.pid"; }
-finish() { unmute; [ "${KEEP:-0}" = 1 ] || stop_rust; echo; echo "$CHECKS checks, $FAILS failures"; [ "$FAILS" -eq 0 ]; exit; }
+finish() { unmute; for n in $MUTE; do cld_ctl "$n" "(:adversary :set :hold-removals nil)" >/dev/null 2>&1; done; [ "${KEEP:-0}" = 1 ] || stop_rust; echo; echo "$CHECKS checks, $FAILS failures"; [ "$FAILS" -eq 0 ]; exit; }
 need()  { [ -n "$1" ] || { echo "FAIL  $2: cannot go on"; FAILS=$((FAILS+1)); CHECKS=$((CHECKS+1)); finish; }; }
 okp()   { case "$1" in *":STATUS :OK"*) return 0;; *) echo "      $1" >&2; return 1;; esac; }
 wait_for() { local secs=$1 t0=$SECONDS; shift; until "$@" >/dev/null 2>&1; do [ $((SECONDS-t0)) -ge "$secs" ] && return 1; sleep 1; done; }
@@ -70,16 +70,17 @@ start_rust() {
   local i; for i in $(seq 1 120); do (echo >/dev/tcp/127.0.0.1/$RPORT) 2>/dev/null && return 0; sleep 1; done; return 1
 }
 # The relay's store (devnet/relay.py: one JSON event a line): the update of ledger L at sequence N.
-relay_update() { python3 - "$RELAY_STORE" "${L:0:16}" "$1" <<'PY'
+# relay_update N [TYPE]: the latest such update, of operation type TYPE when given.
+relay_update() { python3 - "$RELAY_STORE" "${L:0:16}" "$1" "${2:-}" <<'PY'
 import sys, json
-store, d, n = sys.argv[1:4]
+store, d, n, kind = sys.argv[1:5]
 best = None
 for line in open(store):
     try: e = json.loads(line)
     except Exception: continue
     if e.get('kind') != 9100: continue
     tags = {t[0]: t[1] for t in e.get('tags', []) if len(t) > 1}
-    if tags.get('d') == d and tags.get('n') == n: best = e
+    if tags.get('d') == d and tags.get('n') == n and kind in ('', tags.get('t')): best = e
 if best: print(best['content'])
 PY
 }
@@ -167,7 +168,7 @@ RX=$(python3 -c "import sys; print(bytes.fromhex('$RPK')[1:].hex())")
 # the witness of a vault spend: a signature or an empty item per key, k_{N-1} down to k_0, then script and control block
 witness_signers() { txj "$1" | jq_ "
 import re
-w=t['vin'][0]['txinwitness']; keys=re.findall('20([0-9a-f]{64})a[cd]', w[-2])   # <k> OP_CHECKSIG / OP_CHECKSIGADD
+w=t['vin'][0]['txinwitness']; keys=re.findall('20([0-9a-f]{64})(?:ac|ba)', w[-2])   # <k> OP_CHECKSIG / OP_CHECKSIGADD
 print(' '.join(k for k, s in zip(reversed(keys), w[:-2]) if s))"; }
 echo "   rung 0 signed by: $(witness_signers "$R0" | tr ' ' '\n' | cut -c1-8 | xargs)"
 check "rung 0's witness holds the Rust key's signature (bitcoind accepted it)" bash -c "echo '$(witness_signers "$R0")' | grep -q '$RX'"
@@ -176,4 +177,36 @@ check "rung 0 confirms, spending the funded vault" eq "$(txj "$R0" | jq_ "print(
 check "it pays w2's exit" [ "$(txj "$R0" | jq_ "print(sum(round(o['value']*1e8) for o in t['vout'] if o['scriptPubKey'].get('address')=='$EXIT_ADDR'))")" -gt 49000 ]
 VAULT2=$(txj "$R0" | jq_ "print(t['vout'][0]['scriptPubKey']['address'])")
 check "op names rung 0's first output as the vault" eq "$(lf op :RESERVES-ID)" "$VAULT2"
+
+step "d  the operator equivocates: the vault's keys remove it, the Rust key among them"
+# m3 and s1 neither record nor sign a removal: three of the five keys are left, the Rust key one
+for n in $MUTE; do check "$n will neither record nor sign a removal" okp "$(cld_ctl "$n" "(:adversary :set :hold-removals t)")"; done
+check "w1 is credited 100000 sats more (the update op will sign a twin of)" pay_in "w1-$RUN" "$D1" 100000
+SEQ0=$(lf op :SEQ); TIP0=$(tip m1)
+check "the Rust node holds that credit (sequence $SEQ0)" wait_for 60 rust_follows "$SEQ0"
+check "op publishes a conflicting update at its tip sequence" okp "$(cld_ctl op "(:equivocate :ledger \"$L\")")"
+# One recorder at a time, in the order of SHA256(tip || key), two blocks a place: a block at a
+# time until a cl key's turn comes (the Rust key and the two held keys record none).
+recorded() { [ "$(lf m1 :VACANT)" = T ] && [ "$(lf m2 :VACANT)" = T ]; }
+for i in $(seq 1 12); do wait_for 25 recorded && break; mine 1; done
+check "a cl key records the removal: the ledger is vacant on m1 and m2" recorded
+REC=""; for n in m1 m2; do grep -aq "removal recorded on ${L:0:8} at seq" "$(cld_dir "$n")/node.log" && REC="$REC $n"; done
+check "one of m1 and m2 recorded it:$REC" [ "$(echo $REC | wc -w)" -eq 1 ]
+check "it took the place of the update op signed twice: sequence $SEQ0 again, another tip" [ "$(lf m1 :SEQ)" = "$SEQ0" -a "$(tip m1)" != "$TIP0" ]
+U=$(relay_update "$SEQ0" 48); need "$U" "the QuorumRemoval (type 48) at seq $SEQ0 on the relay"
+echo "   QuorumRemoval at seq $SEQ0 cosigned by: $(cosigners "$U" | cut -c1-8 | xargs)"
+check "the QuorumRemoval on the relay carries the Rust key's cosignature" cosigned_by "$U" "$RPK"
+check "and none of m3's or s1's" eq "$(cosigners "$U" | grep -cE "^(${PK[m3]}|${PK[s1]})$")" 0
+check "the Rust node judged the proof and the move before it cosigned" bash -c "$(declare -f rust_log); RDIR='$RDIR'; rust_log | grep -q 'Cosigning .* at seq $SEQ0 of ${L:0:16}'"
+check "and signed the move's rungs when asked (rotation_sign of a QuorumRemoval)" bash -c "$(declare -f rust_log); RDIR='$RDIR'; rust_log | grep -q 'signed the [0-9]* rungs of the removal on ${L:0:16} (seq $SEQ0)'"
+MOVE=$(wait_for 60 spender "$R0" 0 && spender "$R0" 0); need "$MOVE" "the removal's move in the mempool"
+echo "   move $MOVE signed by: $(witness_signers "$MOVE" | tr ' ' '\n' | cut -c1-8 | xargs)"
+check "the move's witness holds the Rust key's signature (bitcoind accepted it)" bash -c "echo '$(witness_signers "$MOVE")' | grep -q '$RX'"
+check "three keys signed it, m3 and s1 not among them" eq "$(witness_signers "$MOVE" | wc -w) $(witness_signers "$MOVE" | tr ' ' '\n' | grep -cE "^(${PK[m3]:2}|${PK[s1]:2})$")" "3 0"
+mine 1
+check "the move confirms, spending the rotated vault" eq "$(txj "$MOVE" | jq_ "print(t.get('confirmations'), t['vin'][0]['txid'], t['vin'][0]['vout'])")" "1 $R0 0"
+check "it pays the next vault, five stakes and the anchor" eq "$(txj "$MOVE" | jq_ "print(len(t['vout']), t['vout'][-1]['scriptPubKey']['type'])")" "7 nulldata"
+VAULT3=$(txj "$MOVE" | jq_ "print(t['vout'][0]['scriptPubKey']['address'])")
+check "m1 and m2 name the move's first output as the vault" eq "$(lf m1 :RESERVES-ID) $(lf m2 :RESERVES-ID)" "$VAULT3 $VAULT3"
+check "the Rust node takes the removal into its replica: the ledger has no operator there" wait_for 60 bash -c "$(declare -f rust_log); RDIR='$RDIR'; rust_log | grep -q 'removal .*${L:0:16}.*applied'"
 finish
