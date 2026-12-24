@@ -1019,8 +1019,11 @@ pub mod rung_signatures;
 pub mod vault_watch;
 pub mod write_ahead;
 mod lasting_events;
+pub mod advert_store;
 mod manifests;
 mod relays_gone;
+#[cfg(test)]
+mod advert_retract_tests;
 #[cfg(test)]
 mod manifests_tests;
 pub mod self_key;

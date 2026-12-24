@@ -1100,6 +1100,8 @@ pub struct NostrTransport {
     /// Populated by publish_ledger_advertisement(), read by fetch_ledger_advertisement()
     /// to avoid unnecessary relay round-trips when processing deposit requests.
     ad_cache: RwLock<HashMap<String, LedgerAdvertisement>>,
+    /// Ledgers whose advert the operator retracted: the mirror to the durable relay leaves them out.
+    retracted_ads: RwLock<std::collections::HashSet<String>>,
 }
 
 /// An inbound message from a peer
@@ -1591,6 +1593,62 @@ impl AdvertisedCapabilities {
         self.obligations
             .iter()
             .any(|o| o.eq_ignore_ascii_case(name))
+    }
+}
+
+/// What one relay did with an advertisement's retraction.
+#[derive(Debug, Clone)]
+pub struct RelayRetraction {
+    pub relay: String,
+    /// Its answer to the deletion: taken, or its refusal or silence.
+    pub taken: Result<(), String>,
+    /// Whether it serves the advertisement afterwards. `None`: it did not finish the read-back
+    /// (its answer never reached its end), so nothing shows the advertisement gone there.
+    pub served: Option<bool>,
+}
+
+/// What became of an advertisement's retraction ([`NostrTransport::delete_ledger_advertisement`]).
+#[derive(Debug, Clone)]
+pub struct Retraction {
+    /// The deletion event's id.
+    pub deletion_event: String,
+    /// Every relay the advertisement is published to, the durable ones too, and what each did.
+    pub relays: Vec<RelayRetraction>,
+}
+
+impl Retraction {
+    /// Whether the ledger must still be taken for advertised: there is no relay that both took the
+    /// deletion and was read to the end without the advertisement, for every relay it was sent to.
+    pub fn advertised(&self) -> bool {
+        self.relays.is_empty() || self.relays.iter().any(|r| r.taken.is_err() || r.served != Some(false))
+    }
+
+    /// Whether some relay still serves it; `None` when none was seen to and one was not read to the end.
+    pub fn served(&self) -> Option<bool> {
+        if self.relays.iter().any(|r| r.served == Some(true)) {
+            Some(true)
+        } else if self.relays.is_empty() || self.relays.iter().any(|r| r.served.is_none()) {
+            None
+        } else {
+            Some(false)
+        }
+    }
+
+    /// The admin reply: `advertised` as above, and each relay's word.
+    pub fn reply(&self, ledger_id: &str) -> serde_json::Value {
+        let relays: Vec<serde_json::Value> = (self.relays.iter())
+            .map(|r| match &r.taken {
+                Ok(()) => serde_json::json!({"relay": r.relay, "taken": true, "still_served": r.served}),
+                Err(why) => serde_json::json!({"relay": r.relay, "taken": false, "why": why, "still_served": r.served}),
+            })
+            .collect();
+        serde_json::json!({
+            "ledger_id": ledger_id,
+            "advertised": self.advertised(),
+            "deletion_event": self.deletion_event,
+            "relays": relays,
+            "still_served": self.served(),
+        })
     }
 }
 
@@ -2452,6 +2510,7 @@ impl NostrTransport {
             seen_events_prev: std::sync::Mutex::new(std::collections::HashSet::new()),
             interested_ledgers: RwLock::new(std::collections::HashSet::new()),
             ad_cache: RwLock::new(HashMap::new()),
+            retracted_ads: RwLock::new(Default::default()),
         })
     }
 
@@ -4966,7 +5025,7 @@ impl NostrTransport {
     /// required to. Also clears the local ad cache. The returned log includes
     /// the count of matched `e` ids — `0` means no live ad authored by our key
     /// was found on the relay (already gone, or signed by a different key).
-    pub async fn delete_ledger_advertisement(&self, ledger_id: &str) -> Result<String, Error> {
+    pub async fn delete_ledger_advertisement(&self, ledger_id: &str) -> Result<Retraction, Error> {
         let author = self.operator_author_pubkey()?;
         let coordinate = format!(
             "{}:{}:{}",
@@ -4990,7 +5049,7 @@ impl NostrTransport {
             .custom_tag(TAG_LEDGER_ID, [ledger_id]);
         if let Ok(events) = self
             .client
-            .fetch_events(vec![filter], Some(std::time::Duration::from_secs(5)))
+            .fetch_events(vec![filter.clone()], Some(std::time::Duration::from_secs(5)))
             .await
         {
             for ev in events.iter().filter(|e| e.pubkey == author) {
@@ -5019,12 +5078,41 @@ impl NostrTransport {
 
         let event = self.sign_as_operator(builder).await?;
         let event_id = event.id.to_hex();
-        self.send_event_with_timeout(event.clone())
-            .await
-            .map_err(|e| Error::Nostr(format!("Failed to send ad retraction: {}", e)))?;
+        // Each relay's own word: one that refuses the deletion still serves the advert, and whoever
+        // asked must not be told it is gone (a relay that takes no deletion of anything else, as
+        // cl-deposits' devnet relay, 2026-12-23).
+        // The durable relays too: adverts are copied there, and one that refuses keeps serving.
+        let mut targets = Vec::new();
+        for client in std::iter::once(&self.client).chain(self.slow_client.as_ref()) {
+            for (url, relay) in client.relays().await {
+                if !targets.iter().any(|(u, _): &(String, _)| *u == url.to_string()) {
+                    targets.push((url.to_string(), relay));
+                }
+            }
+        }
+        let mut relays = Vec::new();
+        for (url, relay) in &targets {
+            let took = tokio::time::timeout(Self::SEND_TIMEOUT, relay.send_event(event.clone())).await;
+            relays.push(RelayRetraction {
+                relay: url.clone(),
+                taken: match took {
+                    Ok(Ok(_)) => Ok(()),
+                    Ok(Err(e)) => Err(e.to_string()),
+                    Err(_) => Err("no answer".to_string()),
+                },
+                served: None,
+            });
+        }
         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-        if let Some(ref tx) = self.mirror_tx {
-            let _ = tx.send(event);
+        // And what each serves now: a relay may take a deletion and keep the event (NIP-09 asks, no
+        // more). Each relay is asked itself and must finish its answer (EOSE): the pool's own
+        // fetch says Ok with whatever came, and a relay that never finished would pass for one
+        // that holds nothing (review 2026-12-23).
+        for ((_, relay), word) in targets.iter().zip(relays.iter_mut()) {
+            let read = relay
+                .fetch_events(vec![filter.clone()], std::time::Duration::from_secs(5), nostr_sdk::FilterOptions::ExitOnEOSE)
+                .await;
+            word.served = read.ok().map(|evs| evs.iter().any(|e| e.pubkey == author));
         }
         tracing::info!(
             "Retracted ledger advertisement: ledger={}, deletion={}, e-tags={}",
@@ -5032,7 +5120,7 @@ impl NostrTransport {
             &event_id[..16],
             matched
         );
-        Ok(event_id)
+        Ok(Retraction { deletion_event: event_id, relays })
     }
 
     /// Publish a price oracle event (BTC/USD rate).
@@ -5663,6 +5751,18 @@ impl NostrTransport {
     /// Fetches Kind 39100 events authored by this node from the fast relay
     /// and sends them to the slow relay. This covers the case where the slow
     /// relay was restarted (losing its DB) after ads were originally published.
+    /// The operator retracted `ledger_id`'s advert (or advertised it again): see
+    /// [`Self::remirror_advertisements`].
+    pub fn set_advert_retracted(&self, ledger_id: &str, retracted: bool) {
+        let mut set = self.retracted_ads.write().unwrap();
+        if retracted {
+            set.insert(ledger_id.to_string());
+            self.ad_cache.write().unwrap().remove(ledger_id);
+        } else {
+            set.remove(ledger_id);
+        }
+    }
+
     pub async fn remirror_advertisements(&self) -> usize {
         let slow = match self.slow_client {
             Some(ref sc) => sc,
@@ -5698,6 +5798,15 @@ impl NostrTransport {
 
         let mut mirrored = 0usize;
         for event in events.into_iter() {
+            // An advert the operator retracted is not carried on: a relay that refused the
+            // deletion still gives it, and the mirror put it back on the durable relay.
+            let ledger = event.tags.iter().find_map(|t| match t.as_slice() {
+                [k, v, ..] if k == "d" => Some(v.clone()),
+                _ => None,
+            });
+            if ledger.is_some_and(|l| self.retracted_ads.read().unwrap().contains(&l)) {
+                continue;
+            }
             match tokio::time::timeout(std::time::Duration::from_secs(5), slow.send_event(event))
                 .await
             {
