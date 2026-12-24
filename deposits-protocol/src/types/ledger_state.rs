@@ -59,12 +59,21 @@ pub fn ruleset_yield_evidence(ruleset_name: &str) -> bool {
     ruleset_name == YIELD_EVIDENCE_V9
 }
 
+/// DEP-23: one multisig vault, removal, succession by draw.
+pub const ONE_VAULT_V10: &str = "one-vault-v10";
+
+/// DEP-23: is this one of the one-vault rulesets?
+pub fn ruleset_one_vault(ruleset_name: &str) -> bool {
+    ruleset_name == ONE_VAULT_V10
+}
+
 /// Whether a ruleset carries `anchor-ladder-v5`'s gated rules (v5 itself, v6 and v7).
 fn carries_v5_rules(ruleset_name: &str) -> bool {
     ruleset_name == ANCHOR_LADDER_V5
         || ruleset_name == BALANCE_ANCHOR_V6
         || ruleset_name == GROUNDED_ARMS_V7
         || carries_v8_rules(ruleset_name)
+        || ruleset_name == ONE_VAULT_V10
 }
 
 /// Grounded arms (DEP-03 §Grounded arms), judged under the ruleset in force at the dispute's
@@ -175,6 +184,7 @@ pub fn ruleset_requires_balance_commitments(ruleset_name: &str) -> bool {
             | "grounded-arms-v7"
             | "strict-lottery-v8"
             | "yield-evidence-v9"
+            | ONE_VAULT_V10
     )
 }
 
@@ -198,6 +208,7 @@ pub fn reserves_family(ruleset_name: &str) -> &'static str {
         | "balance-anchor-v6" | "grounded-arms-v7" | "strict-lottery-v8" | "yield-evidence-v9" => {
             "cltv-offset-v2"
         }
+        ONE_VAULT_V10 => crate::onevault::FAMILY,
         _ => "",
     }
 }
@@ -369,6 +380,9 @@ pub struct ApplyCtx {
     pub height: u32,
     pub seq: u64,
     pub hash: [u8; 32],
+    /// The update's `operator_id`: who records it. A `QuorumRemoval` and an `OperatorSeat` are
+    /// recorded by a vault key, not by the ledger's operator (DEP-23 §5, §8.4).
+    pub operator: Option<PublicKey>,
 }
 
 thread_local! {
@@ -396,7 +410,7 @@ pub fn with_apply_ctx<R>(ctx: ApplyCtx, f: impl FnOnce() -> R) -> R {
     r
 }
 
-fn apply_ctx() -> ApplyCtx {
+pub(super) fn apply_ctx() -> ApplyCtx {
     APPLY_CTX.with(|c| c.get())
 }
 
@@ -599,6 +613,25 @@ pub struct LedgerState {
     /// DEP-06: the confiscation a custody change followed (DisputeAcquire, TLV 352).
     #[serde(default)]
     pub confiscation_txid: Option<[u8; 32]>,
+    /// DEP-23 §2: the standbys, in the order they fill member seats.
+    #[serde(default)]
+    pub quorum_standbys: Vec<QuorumMember>,
+    /// DEP-23 §7: the `QuorumRemoval` that removed the operator; `None` when one is seated.
+    /// While set, `operator_key` is the operator that was removed.
+    #[serde(default)]
+    pub vacant: Option<super::one_vault::Vacancy>,
+    /// DEP-23 §8.4: an `OperatorSeat` whose first rotation is not yet recorded.
+    #[serde(default)]
+    pub seated: Option<super::one_vault::Seated>,
+    /// DEP-23 §8.2: the keys that took the seat during this vacancy.
+    #[serde(default, with = "serde_pubkey_vec")]
+    pub drawn: Vec<PublicKey>,
+    /// The outpoint of the record that made the vault, by each rung that may have made it.
+    #[serde(default)]
+    pub vault_outpoint: Option<super::one_vault::VaultOutpoint>,
+    /// The `block_height` of the last update applied.
+    #[serde(default)]
+    pub last_height: u32,
 }
 
 /// DEP-20 §8.3: what a source's DormancyNotice commits to migrate.
@@ -978,6 +1011,22 @@ impl LedgerState {
             dormancy_accept: None,
             notice_id: None,
             confiscation_txid: None,
+            quorum_standbys: Vec::new(),
+            vacant: None,
+            seated: None,
+            drawn: Vec::new(),
+            vault_outpoint: None,
+            last_height: 0,
+        }
+    }
+
+    /// Credit `amount` msats to a deposit, keeping the balance total.
+    pub(super) fn credit_deposit(&mut self, id: &DepositId, amount: u64) {
+        if let Some(d) = self.deposits.get_mut(id) {
+            let before = d.balance;
+            d.credit(amount);
+            let after = d.balance;
+            self.add_balance_delta(before, after);
         }
     }
 
@@ -1194,6 +1243,7 @@ impl LedgerState {
             height: update.block_height,
             seq: update.sequence_number,
             hash: update.chain_hash(),
+            operator: Some(update.operator_id),
         };
         with_apply_ctx(ctx, || self.apply_in_place(&op))?;
         if matches!(op, LedgerOperation::QuorumBegin { .. }) {
@@ -1258,6 +1308,7 @@ impl LedgerState {
             height: update.block_height,
             seq: update.sequence_number,
             hash: update.chain_hash(),
+            operator: Some(update.operator_id),
         };
         with_apply_ctx(ctx, || self.apply(operation))
     }
@@ -1283,6 +1334,7 @@ impl LedgerState {
         // DEP-20 §3: before an update's operation, release the exit requests that expired at
         // or below its height (on a scratch copy, so a failing op leaves state untouched).
         let h = apply_ctx().height;
+        self.one_vault_gate(operation)?;
         let is_qb = matches!(
             operation,
             crate::messages::LedgerOperation::QuorumBegin { .. }
@@ -1295,7 +1347,15 @@ impl LedgerState {
         } else {
             self.apply_op_in_place(operation)?;
         }
+        if matches!(
+            operation,
+            crate::messages::LedgerOperation::QuorumAddMember { .. }
+                | crate::messages::LedgerOperation::QuorumRemoveMember { .. }
+        ) {
+            self.note_staging();
+        }
         self.note_signed_activity(operation, h);
+        self.last_height = self.last_height.max(h);
         Ok(())
     }
 
@@ -1380,6 +1440,10 @@ impl LedgerState {
                 splice_in_outpoint,
                 consumed_notice,
                 max_op_expiry_blocks,
+                quorum_standbys,
+                new_outpoint_txid,
+                new_outpoint_vout,
+                rotation_rungs,
                 ..
             } => {
                 // DEP-20 §8.2: dormancy_outputs must be exactly the spin-outs (pre-state), a
@@ -1551,8 +1615,29 @@ impl LedgerState {
                 // documented atomicity invariant). next_quorum_members is only
                 // cleared once every check has passed. The clone is bounded by
                 // quorum size (handful of members), not by ledger size.
-                let declared: std::collections::HashSet<_> =
-                    quorum_members.iter().map(|m| m.pubkey).collect();
+                // DEP-23: standbys are seated too, and held to the same declarations
+                let one_vault = ruleset_one_vault(&chosen_ruleset);
+                if one_vault {
+                    next.check_one_vault_begin(operation)?;
+                    if next.quorum_state == QuorumState::PreQuorum
+                        && next.total_deposit_balance() > *amount
+                    {
+                        return Err(crate::DepositsError::ProtocolViolation {
+                            violation_type: "reserves_below_obligations".to_string(),
+                            details: format!(
+                                "reserves {}, owed {}",
+                                amount,
+                                next.total_deposit_balance()
+                            ),
+                        });
+                    }
+                }
+                let staged_before = next.next_quorum_members.clone();
+                let declared: std::collections::HashSet<_> = quorum_members
+                    .iter()
+                    .chain(quorum_standbys.iter())
+                    .map(|m| m.pubkey)
+                    .collect();
                 let promoted: Vec<QuorumMember> = next
                     .next_quorum_members
                     .iter()
@@ -1598,6 +1683,19 @@ impl LedgerState {
                 next.quorum_members = promoted;
                 next.quorum_state = QuorumState::Active;
                 next.quorum_at_fork.clear();
+                next.vault_outpoint = Some(super::one_vault::VaultOutpoint {
+                    vout: *new_outpoint_vout,
+                    txids: if rotation_rungs.is_empty() {
+                        vec![*new_outpoint_txid]
+                    } else {
+                        rotation_rungs.clone()
+                    },
+                });
+                if one_vault {
+                    next.seat_one_vault(operation, &staged_before);
+                } else {
+                    next.quorum_standbys.clear();
+                }
                 for k in settled {
                     if let Some(e) = next.pending_exits.remove(&k) {
                         if let Some(d) = next.deposits.get_mut(&e.deposit_id) {
@@ -2352,24 +2450,14 @@ impl LedgerState {
                 dormancy_blocks,
                 dormancy_notice_blocks,
                 member_response,
+                role,
+                succession_max_msats,
                 ..
             } => {
-                let supported_rulesets = match member_response.as_deref() {
-                    Some(blob) => {
-                        // Trust the decoded list verbatim. Signature +
-                        // loose-vs-blob equality were already checked by
-                        // `validate_quorum_add_member_blob` upstream;
-                        // by the time we apply here, the blob is
-                        // authoritative.
-                        use crate::tlv::TlvDecode;
-                        crate::types::QuorumMemberResponse::tlv_decode(blob)
-                            .map(|r| r.supported_rulesets)
-                            .unwrap_or_default()
-                    }
-                    // QuorumAddMember without a blob: no declared support,
-                    // so no QuorumBegin can promote this member.
-                    None => Vec::new(),
-                };
+                let supported_rulesets = member_response
+                    .as_deref()
+                    .map(crate::types::declared_rulesets)
+                    .unwrap_or_default();
                 let staged = QuorumMember {
                     pubkey: *quorum_member,
                     ledger_id: member_ledger_id.clone(),
@@ -2389,6 +2477,9 @@ impl LedgerState {
                     dormancy_blocks: *dormancy_blocks,
                     dormancy_notice_blocks: *dormancy_notice_blocks,
                     supported_rulesets,
+                    role: *role,
+                    succession_max_msats: *succession_max_msats,
+                    added_height: Some(apply_ctx().height),
                 };
                 // Upsert into next_quorum_members. Re-staging an existing
                 // entry (whether it's currently active or already pending)
@@ -2626,15 +2717,8 @@ impl LedgerState {
             LedgerOperation::QuorumChallenge { .. } => {
                 // DEP-06 §Spend challenge: a notice on the challenger's own ledger; no state.
             }
-            LedgerOperation::QuorumChallengeAnswer { challenge_answer, .. } => {
-                // the same, of the answerer's; bounded here as at decode
-                if let Some(why) = crate::messages::challenge_answer_refusal(challenge_answer) {
-                    return Err(crate::DepositsError::ProtocolViolation {
-                        violation_type: "challenge_answer_bounds".to_string(),
-                        details: why,
-                    });
-                }
-            }
+            LedgerOperation::QuorumRemoval { .. } => next.apply_quorum_removal(operation)?,
+            LedgerOperation::OperatorSeat { .. } => next.apply_operator_seat(operation)?,
             LedgerOperation::Batch(ops) => {
                 // DEP-02 §Batch: bounded, flat, and only the operations a batch may carry.
                 // Refused here so that every path that folds an update refuses it.
@@ -2948,9 +3032,17 @@ impl LedgerState {
 
         // 3. Custody. Genesis exempted because `self.parent_pubkey`
         //    isn't yet meaningful — the LedgerOpen establishes it.
-        if update.sequence_number != 0
-            && update.operator_id.x_only_public_key().0 != self.parent_pubkey.x_only_public_key().0
-        {
+        // DEP-23 §5, §8.4: a QuorumRemoval and an OperatorSeat are recorded by a key of the
+        // vault (the fold says which); a vacant ledger has no operator to sign anything else.
+        let vault_record = self.is_one_vault()
+            && matches!(update.message.get(..3), Some([0, 1, 48 | 49]))
+            && (self.vault_keys().iter())
+                .any(|k| crate::fraud::same_x(k, &update.operator_id));
+        // The operator is a party, not 33 bytes: by x.
+        let operators = update.operator_id.x_only_public_key().0
+            == self.parent_pubkey.x_only_public_key().0
+            && !(self.is_one_vault() && self.vacant.is_some());
+        if update.sequence_number != 0 && !vault_record && !operators {
             return Err(crate::DepositsError::ProtocolViolation {
                 violation_type: "operator_id_mismatch".to_string(),
                 details: format!(
@@ -2993,7 +3085,15 @@ impl LedgerState {
         //    past quorum_expiry, for establishment ops only) is
         //    applied uniformly. Delegates signature verification to
         //    `SignedLedgerUpdate::verify_cosign_signatures`.
-        let cosig_set: Vec<bitcoin::secp256k1::PublicKey> = if !self.quorum_members.is_empty() {
+        // DEP-23 §4: under one vault the set an update is judged against is the one its
+        // requirement names, a record's being the vault's keys, standbys included.
+        let one_vault_set = (self.is_one_vault() && !self.quorum_members.is_empty())
+            .then(|| LedgerOperation::tlv_decode(&update.message).ok())
+            .flatten()
+            .map(|op| self.cosign_requirement(&op, update.block_height).signers);
+        let cosig_set: Vec<bitcoin::secp256k1::PublicKey> = if let Some(set) = one_vault_set {
+            set
+        } else if !self.quorum_members.is_empty() {
             self.quorum_members.iter().map(|m| m.pubkey).collect()
         } else if matches!(
             LedgerOperation::tlv_decode(&update.message),
@@ -3061,6 +3161,7 @@ impl LedgerState {
             height: update.block_height,
             seq: update.sequence_number,
             hash: update.chain_hash(),
+            operator: Some(update.operator_id),
         };
         let (mut next, violations) = with_apply_ctx(ctx, || {
             self.apply_with_verifier(&op, authorizer, update.block_height)
@@ -3121,6 +3222,7 @@ impl LedgerState {
             height: update_height,
             seq: self.sequence + 1,
             hash: [0u8; 32],
+            ..apply_ctx()
         };
         match with_apply_ctx(ctx, || self.apply(operation)) {
             Ok(next) => next.check_conformance(
@@ -3186,7 +3288,8 @@ impl LedgerState {
             | Op::QuorumRemoveMember { .. }
             | Op::QuorumJoin { .. }
             | Op::QuorumChallenge { .. }
-            | Op::QuorumChallengeAnswer { .. }
+            | Op::QuorumRemoval { .. }
+            | Op::OperatorSeat { .. }
             | Op::DisputeEnter { .. }
             | Op::DisputeArmed { .. }
             | Op::DisputeAcquire { .. }

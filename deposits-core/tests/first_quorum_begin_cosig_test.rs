@@ -93,6 +93,8 @@ fn quorum_begin_op(staged_pks: &[PublicKey]) -> LedgerOperation {
             .collect(),
         collateral_amount: 500_000_000,
         protocol_version: Some("cltv-offset-v2".to_string()),
+        collateral_return: None,
+        quorum_standbys: Vec::new(),
     }
 }
 

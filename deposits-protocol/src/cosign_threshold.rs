@@ -460,6 +460,8 @@ mod tests {
                 .collect(),
             quorum_expiry: 1000,
             protocol_version: Some("cltv-offset-v2".to_string()),
+            collateral_return: None,
+            quorum_standbys: Vec::new(),
         };
         let r = cosign_requirement(&s, &op, 50);
         assert!(r.allowed);

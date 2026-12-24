@@ -1904,6 +1904,8 @@ mod tests {
             quorum_members: vec![QuorumMemberRef::pubkey_only(pubkey(2))],
             collateral_amount: 1,
             protocol_version: Some("cltv-offset-v2".to_string()),
+            collateral_return: None,
+            quorum_standbys: Vec::new(),
         });
         let armed = update_with(&LedgerOperation::DisputeArmed {
             armed_block: 1,
@@ -2093,6 +2095,8 @@ mod tests {
                     .collect(),
                 collateral_amount: 0,
                 protocol_version: Some("cltv-offset-v2".to_string()),
+                collateral_return: None,
+                quorum_standbys: Vec::new(),
             }
         }
         fn enter(lvs: u64) -> LedgerOperation {

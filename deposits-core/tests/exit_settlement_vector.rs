@@ -263,7 +263,9 @@ fn exit_fold_semantics() {
         migration_vout: None,
         consumed_notice: None,
         rotation_rungs: vec![],
+        collateral_return: None,
         max_op_expiry_blocks: None,
+        quorum_standbys: Vec::new(),
     };
     let wrong = apply(&mut st.clone(), ctx(103, 7, 7), qb(103, Vec::new()));
     assert!(
@@ -383,7 +385,9 @@ fn judge_height_matches_cl() {
         migration_vout: None,
         consumed_notice: None,
         rotation_rungs: vec![],
+        collateral_return: None,
         max_op_expiry_blocks: None,
+        quorum_standbys: Vec::new(),
     };
     let fold = |height: u32| {
         let ctx = ApplyCtx {

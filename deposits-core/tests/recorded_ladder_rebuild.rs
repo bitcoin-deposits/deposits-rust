@@ -36,6 +36,8 @@ fn qb(expiry: u32, rungs: Vec<[u8; 32]>, reserves_id: String) -> LedgerOperation
             .collect(),
         collateral_amount: 10_000_000_000,
         protocol_version: Some(RULESET.into()),
+        collateral_return: None,
+        quorum_standbys: Vec::new(),
         exit_cutoff_height: None,
         exit_outputs: Vec::new(),
         splice_in_outpoint: None,

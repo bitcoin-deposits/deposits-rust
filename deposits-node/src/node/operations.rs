@@ -626,6 +626,8 @@ impl Node {
             compensation_frequency_blocks: None,
             member_response,
             member_signature,
+            role: None,
+            succession_max_msats: None,
         };
 
         self.commit_operation(ledger_id, operation).await

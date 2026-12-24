@@ -45,6 +45,8 @@ fn op_of(kind: &str, arg: Option<u64>) -> LedgerOperation {
             quorum_members: vec![QuorumMemberRef::pubkey_only(key('m'))],
             collateral_amount: 1,
             protocol_version: Some("cltv-offset-v2".into()),
+            collateral_return: None,
+            quorum_standbys: Vec::new(),
         },
         "enter" => LedgerOperation::DisputeEnter {
             last_valid_sequence: arg.unwrap(),

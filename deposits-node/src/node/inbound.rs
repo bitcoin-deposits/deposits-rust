@@ -3821,6 +3821,8 @@ mod fork_point_collateral_tests {
                 quorum_members: vec![QuorumMemberRef::pubkey_only(pk(2))],
                 collateral_amount: COLLATERAL,
                 protocol_version: Some("cltv-offset-v2".to_string()),
+                collateral_return: None,
+                quorum_standbys: Vec::new(),
             },
             LedgerOperation::DepositOpen {
                 deposit_id: [0xAB; 16],

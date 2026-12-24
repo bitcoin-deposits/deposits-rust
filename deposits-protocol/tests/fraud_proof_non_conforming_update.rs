@@ -515,6 +515,8 @@ fn ledger_c_prefix() -> Vec<SignedLedgerUpdate> {
             quorum_members: vec![QuorumMemberRef::pubkey_only(pubkey(2))],
             collateral_amount: COLLATERAL,
             protocol_version: Some("cltv-offset-v2".to_string()),
+            collateral_return: None,
+            quorum_standbys: Vec::new(),
         },
         LedgerOperation::DepositOpen {
             deposit_id: DEPOSIT,
@@ -1316,6 +1318,8 @@ fn a_custodians_quorum_member_can_be_derelict() {
         migration_receiver: None,
         migration_vout: None,
         consumed_notice: None,
+        collateral_return: None,
+        quorum_standbys: Vec::new(),
         rotation_rungs: vec![],
         max_op_expiry_blocks: None,
         reserves_id,

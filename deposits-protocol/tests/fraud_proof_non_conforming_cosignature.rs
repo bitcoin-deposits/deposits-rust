@@ -144,6 +144,8 @@ fn prefix() -> Vec<SignedLedgerUpdate> {
             quorum_members: vec![QuorumMemberRef::pubkey_only(pubkey(MEMBER))],
             collateral_amount: COLLATERAL,
             protocol_version: Some("cltv-offset-v2".to_string()),
+            collateral_return: None,
+            quorum_standbys: Vec::new(),
         },
         LedgerOperation::DepositOpen {
             deposit_id: DEPOSIT,

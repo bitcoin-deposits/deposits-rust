@@ -2062,6 +2062,8 @@ pub async fn recovery_rebuild_quorum_add(
         compensation_frequency_blocks: None,
         member_response: None,
         member_signature: None,
+        role: None,
+        succession_max_msats: None,
     };
 
     let message_bytes = operation.tlv_encode();
@@ -4891,7 +4893,9 @@ pub async fn recovery_rotate_to_quorum(args: &[String]) -> Result<(), Box<dyn st
         // Post-win rotation pins to whichever ruleset the disputed
         // ledger had — same scheme so wallets following the chain
         // see continuous reconstruction.
-        protocol_version: Some(new_ruleset.name.to_string()), // recovery — collateral will be re-attested
+        protocol_version: Some(new_ruleset.name.to_string()), // recovery — collateral will be re-attested,
+        collateral_return: None,
+        quorum_standbys: Vec::new(),
     };
 
     let message_bytes = operation.tlv_encode();

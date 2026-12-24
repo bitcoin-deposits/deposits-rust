@@ -6206,6 +6206,8 @@ mod tests {
                 quorum_members: vec![QuorumMemberRef::pubkey_only(member)],
                 collateral_amount: 30_000_000_000,
                 protocol_version: Some("cltv-offset-v2".to_string()),
+                collateral_return: None,
+                quorum_standbys: Vec::new(),
             },
             LedgerOperation::DepositOpen {
                 deposit_id: [0xAB; 16],

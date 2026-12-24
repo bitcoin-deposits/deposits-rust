@@ -80,6 +80,8 @@ fn add_member(
             compensation_frequency_blocks: None,
             member_response: None,
             member_signature: None,
+            role: None,
+            succession_max_msats: None,
         })
         .unwrap();
 }
@@ -213,6 +215,8 @@ fn quorum_add_member_fee_limits_tlv_roundtrip() {
         compensation_frequency_blocks: None,
         member_response: None,
         member_signature: None,
+        role: None,
+        succession_max_msats: None,
     };
 
     let encoded = op.tlv_encode();
@@ -256,6 +260,8 @@ fn quorum_add_member_no_limits_tlv_roundtrip() {
         compensation_frequency_blocks: None,
         member_response: None,
         member_signature: None,
+        role: None,
+        succession_max_msats: None,
     };
 
     let encoded = op.tlv_encode();

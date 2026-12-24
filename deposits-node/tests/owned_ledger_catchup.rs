@@ -72,6 +72,8 @@ fn build_update(
         compensation_frequency_blocks: None,
         member_response: None,
         member_signature: None,
+        role: None,
+        succession_max_msats: None,
     };
     let mut update = SignedLedgerUpdate {
         message: op.tlv_encode(),

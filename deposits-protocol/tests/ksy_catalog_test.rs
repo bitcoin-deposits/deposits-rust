@@ -777,6 +777,8 @@ fn build_all_test_ops() -> Vec<(&'static str, LedgerOperation)> {
                 )],
                 collateral_amount: 50_000_000,
                 protocol_version: None,
+                collateral_return: None,
+                quorum_standbys: Vec::new(),
             },
         ),
         (
@@ -972,6 +974,8 @@ fn build_all_test_ops() -> Vec<(&'static str, LedgerOperation)> {
                 compensation_frequency_blocks: None,
                 member_response: None,
                 member_signature: None,
+                role: None,
+                succession_max_msats: None,
             },
         ),
         (

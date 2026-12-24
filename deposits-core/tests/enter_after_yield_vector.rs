@@ -56,6 +56,8 @@ fn op_of(w: &[&str], refh: &dyn Fn(&str) -> [u8; 32]) -> LedgerOperation {
             migration_receiver: None,
             migration_vout: None,
             consumed_notice: None,
+            collateral_return: None,
+            quorum_standbys: Vec::new(),
             rotation_rungs: vec![],
             max_op_expiry_blocks: None,
             reserves_id: "r".into(),

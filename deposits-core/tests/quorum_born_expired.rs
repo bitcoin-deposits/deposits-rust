@@ -40,7 +40,9 @@ fn qb_under(expiry: u32, ruleset: &str) -> LedgerOperation {
         migration_vout: None,
         consumed_notice: None,
         rotation_rungs: vec![],
+        collateral_return: None,
         max_op_expiry_blocks: None,
+        quorum_standbys: Vec::new(),
     }
 }
 

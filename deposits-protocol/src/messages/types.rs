@@ -381,6 +381,12 @@ pub enum LedgerOperation {
         /// carrying update's height a depositor-signed operation's `expiry` may reach under this
         /// quorum. Absent: no window (any expiry), as before the field existed.
         max_op_expiry_blocks: Option<u32>,
+        /// DEP-23 §2 (TLV 390): the standbys, in the order they fill emptied member seats.
+        /// `quorum_member_ledger_ids` (276) runs over the members and then these.
+        quorum_standbys: Vec<QuorumMemberRef>,
+        /// DEP-23 §6 (TLV 377): the script an absent operator's stake returns to. Absent: the
+        /// operator's key.
+        collateral_return: Option<Vec<u8>>,
     },
 
     // ========== Settlement (DEP-20) ==========
@@ -759,6 +765,10 @@ pub enum LedgerOperation {
         /// `quorum_member_response_digest(member_response)`. Always
         /// `Some` whenever `member_response` is `Some`.
         member_signature: Option<[u8; 64]>,
+        /// DEP-23 §2 (TLV 376): 0 member, 1 standby. Absent: member.
+        role: Option<u8>,
+        /// DEP-23 §8.2 (TLV 378): the most collateral this key will bring as successor.
+        succession_max_msats: Option<u64>,
     },
     /// Remove a quorum member from the VoterSet
     QuorumRemoveMember {
@@ -790,19 +800,44 @@ pub enum LedgerOperation {
         challenged_anchor: [u8; 32],
     },
 
-    /// DEP-06 §Spend challenge (disc 48, decision 48 (c′)): appended to the answerer's own ledger,
-    /// cosigned, an answer to a challenge of another ledger's spend, dated by its `block_height`:
-    /// the answer itself is in it, so whoever cosigns it holds what it publishes.
-    QuorumChallengeAnswer {
-        /// The ledger whose vault was spent (TLV 360).
-        challenged_ledger_id: [u8; 32],
-        /// The spend, internal byte order (TLV 362).
-        challenged_txid: [u8; 32],
-        /// The spend's anchor `H` (TLV 364).
-        challenged_anchor: [u8; 32],
-        /// The answering updates, each its whole TLV (TLV 376: repeated u32 BE length ‖ bytes),
-        /// bounded by [`challenge_answer_refusal`].
-        challenge_answer: Vec<Vec<u8>>,
+    /// DEP-23 §5 (disc 48): a removal, recorded by a vault key. It removes convicted keys, or the
+    /// operator (`vacate_reason`), or both, and names the vault DEP-23 §6 builds for the keys
+    /// left. The vault fields are `QuorumBegin`'s.
+    QuorumRemoval {
+        reserves_id: String,
+        spending_txid: [u8; 32],
+        new_outpoint_txid: [u8; 32],
+        new_outpoint_vout: u32,
+        /// `reserves_amount_msats` (TLV 2).
+        amount: u64,
+        ledger_hash: [u8; 32],
+        /// The members left, standbys having filled the emptied seats (TLV 6, 276).
+        quorum_members: Vec<QuorumMemberRef>,
+        /// The standbys left (TLV 390; their ledger ids follow the members' in 276).
+        quorum_standbys: Vec<QuorumMemberRef>,
+        collateral_amount: u64,
+        splice_in_outpoint: Option<([u8; 32], u32)>,
+        splice_in_amount: Option<u64>,
+        rotation_rungs: Vec<[u8; 32]>,
+        /// The vault keys removed (TLV 380); may be empty.
+        removed_keys: Vec<PublicKey>,
+        /// A JSON array of DEP-06 proofs (TLV 382).
+        removal_proofs: Option<String>,
+        /// 1 fraud, 2 inactive, 3 expired, 4 resigned (TLV 384). Absent: the operator stays.
+        vacate_reason: Option<u8>,
+        vacate_height: Option<u32>,
+        /// Reason 1: the payments proven received and never credited (TLV 388).
+        uncredited: Vec<(DepositId, u64)>,
+    },
+
+    /// DEP-23 §8.4 (disc 49): the drawn key takes the seat of a vacant ledger.
+    OperatorSeat {
+        /// The content hash of the `QuorumRemoval` that vacated the ledger (TLV 394).
+        removal_hash: [u8; 32],
+        /// The deciding block's hash, header byte order (TLV 396).
+        deciding_block_hash: [u8; 32],
+        /// `D_r` (TLV 398).
+        deciding_block_height: u32,
     },
 
     /// Off-chain consensus-version upgrade (DEP-18). A cosigned ledger op that
@@ -1000,32 +1035,6 @@ pub enum LedgerOperation {
 /// scan time.
 pub const MAX_BATCH_OPS: usize = 64;
 
-/// DEP-06 §Spend challenge (decision 48 (c′)): the most updates a `QuorumChallengeAnswer` carries.
-/// An answer is a rotation's `QuorumBegin` (one), or a confiscation's disputant updates (its
-/// `DisputeEnter`s and `DisputeArmed`s, four arms a round at most, DEP-03); 64 is also what a judge
-/// reads of one key's answers to one spend (§"A read cut short").
-pub const MAX_CHALLENGE_ANSWER_UPDATES: usize = 64;
-/// ... and the most bytes, its updates together: a judge may stop at one answer larger than 250 kB
-/// (§"A read cut short"); the largest answer on record is 98 kB.
-pub const MAX_CHALLENGE_ANSWER_BYTES: usize = 250_000;
-
-/// Why `answer` (a `QuorumChallengeAnswer`'s updates) is refused, if it is: none, or past a bound.
-pub fn challenge_answer_refusal(answer: &[Vec<u8>]) -> Option<String> {
-    let bytes: usize = answer.iter().map(Vec::len).sum();
-    if answer.is_empty() {
-        Some("a challenge answer with no update".into())
-    } else if answer.len() > MAX_CHALLENGE_ANSWER_UPDATES {
-        Some(format!(
-            "{} updates in a challenge answer, past {MAX_CHALLENGE_ANSWER_UPDATES}",
-            answer.len()
-        ))
-    } else if bytes > MAX_CHALLENGE_ANSWER_BYTES {
-        Some(format!("{bytes} bytes in a challenge answer, past {MAX_CHALLENGE_ANSWER_BYTES}"))
-    } else {
-        None
-    }
-}
-
 /// Why `ops` may not be the contents of a [`LedgerOperation::Batch`] (DEP-02 §Batch), or
 /// `None`: non-empty, at most [`MAX_BATCH_OPS`], and every one an operation a batch may carry.
 pub fn batch_refusal(ops: &[LedgerOperation]) -> Option<String> {
@@ -1153,7 +1162,8 @@ impl LedgerOperation {
             Self::QuorumRemoveMember { .. } => 44,
             Self::QuorumJoin { .. } => 46,
             Self::QuorumChallenge { .. } => 47,
-            Self::QuorumChallengeAnswer { .. } => 48,
+            Self::QuorumRemoval { .. } => 48,
+            Self::OperatorSeat { .. } => 49,
             Self::QuorumUpgrade { .. } => 45,
             Self::FeeCollect { .. } => 50,
             // Custody dispute operations
@@ -1198,7 +1208,8 @@ impl LedgerOperation {
             Self::DisputeYield { .. } => consts::LEDGER_UPDATE,
             Self::DisputeArmed { .. } => consts::LEDGER_UPDATE,
             Self::DeliveryEmbed { .. } => consts::LEDGER_UPDATE,
-            Self::QuorumChallenge { .. } | Self::QuorumChallengeAnswer { .. } => consts::LEDGER_UPDATE,
+            Self::QuorumChallenge { .. } => consts::LEDGER_UPDATE,
+            Self::QuorumRemoval { .. } | Self::OperatorSeat { .. } => consts::LEDGER_UPDATE,
             Self::ExitRequest { .. }
             | Self::ExitCancel { .. }
             | Self::DormancyNotice { .. }
@@ -1245,7 +1256,9 @@ impl LedgerOperation {
             46 => consts::QUORUM_JOIN,
             45 => consts::QUORUM_UPGRADE,
             50 => consts::MAINTENANCE_FEE_COLLECT,
-            54 | 55 | 56 | 57 | 80 | 100 | 101 | 102 | 103 | 105 | 106 => consts::LEDGER_UPDATE,
+            47 | 48 | 49 | 54 | 55 | 56 | 57 | 80 | 100 | 101 | 102 | 103 | 105 | 106 => {
+                consts::LEDGER_UPDATE
+            }
             60 => consts::LEDGER_CLOSE,
             70 => consts::TRANSFER_LOCK,
             71 => consts::TRANSFER_COMPLETE,
@@ -1573,6 +1586,7 @@ impl BinaryCodec for LedgerOperation {
                 quorum_members,
                 collateral_amount,
                 protocol_version: _,
+                ..
             } => {
                 write_string(w, reserves_id)?;
                 write_32(w, spending_txid)?;
@@ -1990,9 +2004,14 @@ impl BinaryCodec for LedgerOperation {
                     "DEP-20 exits have no legacy encoding; use TLV".into(),
                 ));
             }
-            Self::QuorumChallenge { .. } | Self::QuorumChallengeAnswer { .. } => {
+            Self::QuorumChallenge { .. } => {
                 return Err(CodecError::InvalidData(
                     "QuorumChallenge (DEP-06) has no legacy encoding; use TLV".into(),
+                ));
+            }
+            Self::QuorumRemoval { .. } | Self::OperatorSeat { .. } => {
+                return Err(CodecError::InvalidData(
+                    "DEP-23 records have no legacy encoding; use TLV".into(),
                 ));
             }
             Self::DeliveryEmbed {
@@ -2095,6 +2114,8 @@ impl BinaryCodec for LedgerOperation {
                     // protocol-version'd QuorumBegins. Always None;
                     // resolves to legacy ruleset on apply.
                     protocol_version: Some("cltv-offset-v2".to_string()),
+                    collateral_return: None,
+                    quorum_standbys: Vec::new(),
                 })
             }
             // Deposit operations (20-25) - legacy decoding extracts deposit_id from embedded bytes
@@ -2371,6 +2392,8 @@ impl BinaryCodec for LedgerOperation {
                 compensation_frequency_blocks: None,
                 member_response: None,
                 member_signature: None,
+                role: None,
+                succession_max_msats: None,
             }),
             44 => Ok(Self::QuorumRemoveMember {
                 quorum_member: read_pubkey(r)?,

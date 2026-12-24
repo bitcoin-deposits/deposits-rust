@@ -572,6 +572,8 @@ fn invariant_s1_dispute_state_gate() {
             compensation_frequency_blocks: None,
             member_response: None,
             member_signature: None,
+            role: None,
+            succession_max_msats: None,
         })
         .is_ok();
 

@@ -2165,6 +2165,8 @@ mod tests {
                         .collect(),
                     collateral_amount: 0,
                     protocol_version: Some("anchor-ladder-v5".into()),
+                    collateral_return: None,
+                    quorum_standbys: Vec::new(),
                 },
             ),
         ]
@@ -2929,6 +2931,8 @@ mod tests {
             quorum_members: Vec::new(),
             collateral_amount: 0,
             protocol_version: Some("anchor-ladder-v5".into()),
+            collateral_return: None,
+            quorum_standbys: Vec::new(),
         };
         let net = bitcoin::Network::Bitcoin;
         let st = deposits_core::types::LedgerState::new(

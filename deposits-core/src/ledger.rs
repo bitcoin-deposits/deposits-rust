@@ -3817,6 +3817,8 @@ mod tests {
                 .collect(),
             collateral_amount: 0,
             protocol_version: Some("cltv-offset-v2".to_string()),
+            collateral_return: None,
+            quorum_standbys: Vec::new(),
         };
 
         // Q is the cosigner count, operator not counted. Each value in

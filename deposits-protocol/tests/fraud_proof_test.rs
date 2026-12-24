@@ -38,6 +38,8 @@ fn seated(
         migration_receiver: None,
         migration_vout: None,
         consumed_notice: None,
+        collateral_return: None,
+        quorum_standbys: Vec::new(),
         rotation_rungs: vec![],
         max_op_expiry_blocks: None,
         reserves_id: "r".into(),
@@ -2568,6 +2570,8 @@ mod quorum_expired_verifier {
             quorum_members: vec![],
             collateral_amount: 50_000,
             protocol_version: Some("cltv-offset-v2".to_string()),
+            collateral_return: None,
+            quorum_standbys: Vec::new(),
         };
         let secp = bitcoin::secp256k1::Secp256k1::new();
         let sk = bitcoin::secp256k1::SecretKey::from_slice(&[1u8; 32]).unwrap();

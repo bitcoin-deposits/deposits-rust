@@ -11,7 +11,6 @@ pub mod admin;
 pub mod archive;
 pub mod bootstrap;
 pub mod deposit;
-pub mod disputes;
 pub mod dormancy;
 pub mod health;
 pub mod keys;
@@ -20,7 +19,6 @@ pub mod lightning;
 pub mod liquidity;
 pub mod nostr_commands;
 pub mod quorum;
-pub mod recovery;
 pub mod reserves;
 pub mod run;
 pub mod withdraw;
@@ -1188,7 +1186,7 @@ pub async fn republish_ledger_advertisements(node: &Node) -> usize {
                 // ref6 published "a first ad with default terms" for its 751e6951 fork every
                 // pass, 566 times, and advertised the disputed ledger as its own (signet soak,
                 // Nov 7..10).
-                let is_fork = crate::node::fork_publish::fork_key_last_valid_seq(lid).is_some();
+                let is_fork = lid.len() > 64;
                 matches!(l.role, deposits_core::ledger::LedgerRole::Operator)
                     && (!is_fork
                         || l.state.dispute_state == deposits_core::types::DisputeState::Normal)
@@ -1777,20 +1775,8 @@ pub fn format_operation(msg_type: u16, message: &[u8]) -> (String, String) {
                         &hex::encode(challenged_txid)[..16]
                     ),
                 ),
-                LedgerOperation::QuorumChallengeAnswer {
-                    challenged_ledger_id,
-                    challenged_txid,
-                    challenge_answer,
-                    ..
-                } => (
-                    "QuorumChallengeAnswer",
-                    format!(
-                        "ledger={}... spend={}... {} update(s)",
-                        &hex::encode(challenged_ledger_id)[..16],
-                        &hex::encode(challenged_txid)[..16],
-                        challenge_answer.len()
-                    ),
-                ),
+                LedgerOperation::QuorumRemoval { .. } => ("QuorumRemoval", String::new()),
+                LedgerOperation::OperatorSeat { .. } => ("OperatorSeat", String::new()),
                 LedgerOperation::LedgerClose => ("LedgerClose", String::new()),
                 LedgerOperation::Batch(ops) => ("Batch", format!("{} inner ops", ops.len())),
                 LedgerOperation::TransferLock {

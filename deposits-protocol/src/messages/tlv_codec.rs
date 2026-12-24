@@ -184,7 +184,19 @@ mod ledger_op_tlv {
     pub const CHALLENGED_LEDGER_ID: u64 = 360; // QuorumChallenge (DEP-06 §Spend challenge)
     pub const CHALLENGED_TXID: u64 = 362; // QuorumChallenge
     pub const CHALLENGED_ANCHOR: u64 = 364; // QuorumChallenge
-    pub const CHALLENGE_ANSWER: u64 = 376; // QuorumChallengeAnswer (repeated u32 BE len ‖ update TLV)
+                                               // DEP-23
+    pub const ROLE: u64 = 376; // u8, QuorumAddMember: 0 member, 1 standby
+    pub const COLLATERAL_RETURN: u64 = 377; // script, QuorumBegin
+    pub const SUCCESSION_MAX: u64 = 378; // u64 msats, QuorumAddMember
+    pub const REMOVED_KEYS: u64 = 380; // repeated pubkey(33), QuorumRemoval
+    pub const REMOVAL_PROOFS: u64 = 382; // JSON array, QuorumRemoval
+    pub const VACATE_REASON: u64 = 384; // u8, QuorumRemoval
+    pub const VACATE_HEIGHT: u64 = 386; // u32, QuorumRemoval
+    pub const UNCREDITED: u64 = 388; // repeated deposit_id(16)‖amount_msats(8), QuorumRemoval
+    pub const QUORUM_STANDBYS: u64 = 390; // repeated pubkey(33), QuorumBegin, QuorumRemoval
+    pub const REMOVAL_HASH: u64 = 394; // [u8; 32], OperatorSeat
+    pub const DECIDING_BLOCK_HASH: u64 = 396; // [u8; 32], OperatorSeat
+    pub const DECIDING_BLOCK_HEIGHT: u64 = 398; // u32, OperatorSeat
     /// DisputeArmed re-arm round (DEP-06 Phase 4, strict-lottery-v8): u32, absent = round 1.
     pub const REARM_ROUND: u64 = 366;
     /// DisputeYield reasons (DEP-06 "What a yield must say", `yield-evidence-v9`): odd, so a
@@ -329,27 +341,12 @@ impl TlvEncode for LedgerOperation {
                 consumed_notice,
                 rotation_rungs,
                 max_op_expiry_blocks,
+                quorum_standbys,
+                collateral_return,
             } => {
-                // Pubkeys: concat of 33-byte compressed pubkeys (existing
-                // shape — kept for backwards compatibility).
-                let mut members_bytes = Vec::new();
-                for m in quorum_members {
-                    members_bytes.extend_from_slice(&m.pubkey.serialize());
-                }
-                // Member ledger_ids: parallel array, each entry is
-                // `u8 len || ledger_id_bytes`. Skipped entirely if all
-                // entries are empty (older producers / legacy callers).
-                let any_lids = quorum_members
-                    .iter()
-                    .any(|m| !m.member_ledger_id.is_empty());
-                let mut lids_bytes = Vec::new();
-                if any_lids {
-                    for m in quorum_members {
-                        let lid = m.member_ledger_id.as_bytes();
-                        lids_bytes.push(lid.len() as u8);
-                        lids_bytes.extend_from_slice(lid);
-                    }
-                }
+                let (members_bytes, standbys_bytes, lids_bytes) =
+                    write_vault_keys(quorum_members, quorum_standbys);
+                let any_lids = !lids_bytes.is_empty();
                 builder = builder
                     .string_field(RESERVES_ID, reserves_id)
                     .bytes_field(SPENDING_TXID, spending_txid)
@@ -414,8 +411,14 @@ impl TlvEncode for LedgerOperation {
                 if !rotation_rungs.is_empty() {
                     builder = builder.bytes_field(ROTATION_RUNGS, &rotation_rungs.concat());
                 }
-                if let Some(w) = max_op_expiry_blocks {
-                    builder = builder.u32_field(MAX_OP_EXPIRY_BLOCKS, *w);
+                if let Some(v) = max_op_expiry_blocks {
+                    builder = builder.u32_field(MAX_OP_EXPIRY_BLOCKS, *v);
+                }
+                if let Some(v) = collateral_return {
+                    builder = builder.bytes_field(COLLATERAL_RETURN, v);
+                }
+                if !quorum_standbys.is_empty() {
+                    builder = builder.bytes_field(QUORUM_STANDBYS, &standbys_bytes);
                 }
             }
             Self::DepositOpen {
@@ -831,6 +834,8 @@ impl TlvEncode for LedgerOperation {
                 dormancy_notice_blocks,
                 member_response,
                 member_signature,
+                role,
+                succession_max_msats,
             } => {
                 builder = builder
                     .pubkey_field(QUORUM_MEMBER, quorum_member)
@@ -886,6 +891,12 @@ impl TlvEncode for LedgerOperation {
                 }
                 if let Some(v) = member_signature {
                     builder = builder.bytes_field(MEMBER_SIGNATURE, v);
+                }
+                if let Some(v) = role {
+                    builder = builder.u8_field(ROLE, *v);
+                }
+                if let Some(v) = succession_max_msats {
+                    builder = builder.u64_field(SUCCESSION_MAX, *v);
                 }
             }
             Self::QuorumRemoveMember {
@@ -1004,23 +1015,6 @@ impl TlvEncode for LedgerOperation {
                     .bytes_field(CHALLENGED_TXID, challenged_txid)
                     .bytes_field(CHALLENGED_ANCHOR, challenged_anchor);
             }
-            Self::QuorumChallengeAnswer {
-                challenged_ledger_id,
-                challenged_txid,
-                challenged_anchor,
-                challenge_answer,
-            } => {
-                let mut blob = Vec::new();
-                for u in challenge_answer {
-                    blob.extend_from_slice(&(u.len() as u32).to_be_bytes());
-                    blob.extend_from_slice(u);
-                }
-                builder = builder
-                    .bytes_field(CHALLENGED_LEDGER_ID, challenged_ledger_id)
-                    .bytes_field(CHALLENGED_TXID, challenged_txid)
-                    .bytes_field(CHALLENGED_ANCHOR, challenged_anchor)
-                    .bytes_field(CHALLENGE_ANSWER, &blob);
-            }
             Self::DisputeYield {
                 lost_to,
                 reestablished,
@@ -1039,6 +1033,88 @@ impl TlvEncode for LedgerOperation {
                 if let Some(h) = superseded_by {
                     builder = builder.bytes_field(YIELD_SUPERSEDED_BY, h);
                 }
+            }
+            Self::QuorumRemoval {
+                reserves_id,
+                spending_txid,
+                new_outpoint_txid,
+                new_outpoint_vout,
+                amount,
+                ledger_hash,
+                quorum_members,
+                quorum_standbys,
+                collateral_amount,
+                splice_in_outpoint,
+                splice_in_amount,
+                rotation_rungs,
+                removed_keys,
+                removal_proofs,
+                vacate_reason,
+                vacate_height,
+                uncredited,
+            } => {
+                let (members_bytes, standbys_bytes, lids_bytes) =
+                    write_vault_keys(quorum_members, quorum_standbys);
+                builder = builder
+                    .string_field(RESERVES_ID, reserves_id)
+                    .bytes_field(SPENDING_TXID, spending_txid)
+                    .bytes_field(NEW_OUTPOINT_TXID, new_outpoint_txid)
+                    .u32_field(NEW_OUTPOINT_VOUT, *new_outpoint_vout)
+                    .u64_field(AMOUNT, *amount)
+                    .bytes_field(LEDGER_HASH, ledger_hash)
+                    .bytes_field(QUORUM_MEMBERS, &members_bytes)
+                    .u64_field(TOTAL_COLLATERAL, *collateral_amount);
+                if !lids_bytes.is_empty() {
+                    builder = builder.bytes_field(QUORUM_MEMBER_LEDGER_IDS, &lids_bytes);
+                }
+                if let Some((txid, vout)) = splice_in_outpoint {
+                    let mut b = txid.to_vec();
+                    b.extend_from_slice(&vout.to_be_bytes());
+                    builder = builder.bytes_field(SPLICE_IN_OUTPOINT, &b);
+                }
+                if let Some(a) = splice_in_amount {
+                    builder = builder.u64_field(SPLICE_IN_AMOUNT, *a);
+                }
+                if !rotation_rungs.is_empty() {
+                    builder = builder.bytes_field(ROTATION_RUNGS, &rotation_rungs.concat());
+                }
+                if !removed_keys.is_empty() {
+                    let mut b = Vec::with_capacity(removed_keys.len() * 33);
+                    for k in removed_keys {
+                        b.extend_from_slice(&k.serialize());
+                    }
+                    builder = builder.bytes_field(REMOVED_KEYS, &b);
+                }
+                if let Some(p) = removal_proofs {
+                    builder = builder.string_field(REMOVAL_PROOFS, p);
+                }
+                if let Some(r) = vacate_reason {
+                    builder = builder.u8_field(VACATE_REASON, *r);
+                }
+                if let Some(h) = vacate_height {
+                    builder = builder.u32_field(VACATE_HEIGHT, *h);
+                }
+                if !uncredited.is_empty() {
+                    let mut b = Vec::with_capacity(uncredited.len() * 24);
+                    for (id, msats) in uncredited {
+                        b.extend_from_slice(id);
+                        b.extend_from_slice(&msats.to_be_bytes());
+                    }
+                    builder = builder.bytes_field(UNCREDITED, &b);
+                }
+                if !quorum_standbys.is_empty() {
+                    builder = builder.bytes_field(QUORUM_STANDBYS, &standbys_bytes);
+                }
+            }
+            Self::OperatorSeat {
+                removal_hash,
+                deciding_block_hash,
+                deciding_block_height,
+            } => {
+                builder = builder
+                    .bytes_field(REMOVAL_HASH, removal_hash)
+                    .bytes_field(DECIDING_BLOCK_HASH, deciding_block_hash)
+                    .u32_field(DECIDING_BLOCK_HEIGHT, *deciding_block_height);
             }
             Self::LedgerClose => {}
             Self::Batch(ops) => {
@@ -1076,40 +1152,7 @@ impl TlvDecode for LedgerOperation {
                 protocol_version: reader.read_string_opt(PROTOCOL_VERSION)?,
             }),
             12 => {
-                let members_bytes = reader.read_raw_opt(QUORUM_MEMBERS).unwrap_or(&[]);
-                let mut pubkeys = Vec::new();
-                let mut off = 0;
-                while off + 33 <= members_bytes.len() {
-                    if let Ok(pk) =
-                        bitcoin::secp256k1::PublicKey::from_slice(&members_bytes[off..off + 33])
-                    {
-                        pubkeys.push(pk);
-                    }
-                    off += 33;
-                }
-                // Parallel ledger_id list. New field; absent in older
-                // events. Each entry is `u8 len || ledger_id_bytes`.
-                let lids_bytes = reader.read_raw_opt(QUORUM_MEMBER_LEDGER_IDS).unwrap_or(&[]);
-                let mut ledger_ids: Vec<String> = Vec::new();
-                let mut loff = 0;
-                while loff < lids_bytes.len() {
-                    let len = lids_bytes[loff] as usize;
-                    loff += 1;
-                    if loff + len > lids_bytes.len() {
-                        break;
-                    }
-                    ledger_ids
-                        .push(String::from_utf8_lossy(&lids_bytes[loff..loff + len]).into_owned());
-                    loff += len;
-                }
-                let quorum_members: Vec<QuorumMemberRef> = pubkeys
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, pk)| QuorumMemberRef {
-                        pubkey: pk,
-                        member_ledger_id: ledger_ids.get(i).cloned().unwrap_or_default(),
-                    })
-                    .collect();
+                let (quorum_members, quorum_standbys) = read_vault_keys(&reader)?;
                 Ok(Self::QuorumBegin {
                     reserves_id: reader.read_string(RESERVES_ID)?,
                     spending_txid: reader.read_bytes(SPENDING_TXID)?,
@@ -1179,6 +1222,8 @@ impl TlvDecode for LedgerOperation {
                         }
                     },
                     max_op_expiry_blocks: reader.read_u32_opt(MAX_OP_EXPIRY_BLOCKS)?,
+                    quorum_standbys,
+                    collateral_return: reader.read_raw_opt(COLLATERAL_RETURN).map(|b| b.to_vec()),
                 })
             }
             20 => Ok(Self::DepositOpen {
@@ -1389,6 +1434,8 @@ impl TlvDecode for LedgerOperation {
                 dormancy_notice_blocks: reader.read_u32_opt(DORMANCY_NOTICE_BLOCKS)?,
                 member_response: reader.read_raw_opt(MEMBER_RESPONSE).map(|b| b.to_vec()),
                 member_signature: reader.read_bytes_opt(MEMBER_SIGNATURE)?,
+                role: reader.read_u8_opt(ROLE)?,
+                succession_max_msats: reader.read_u64_opt(SUCCESSION_MAX)?,
             }),
             44 => Ok(Self::QuorumRemoveMember {
                 quorum_member: reader.read_pubkey(QUORUM_MEMBER)?,
@@ -1470,34 +1517,75 @@ impl TlvDecode for LedgerOperation {
                 challenged_anchor: reader.read_bytes(CHALLENGED_ANCHOR)?,
             }),
             48 => {
-                let mut blob: &[u8] = reader.read_raw(CHALLENGE_ANSWER)?;
-                let bad = |reason: String| TlvError::InvalidFieldValue {
-                    field_type: CHALLENGE_ANSWER,
-                    reason,
-                };
-                let mut challenge_answer = Vec::new();
-                while !blob.is_empty() {
-                    // bounded before anything is copied
-                    if challenge_answer.len() == crate::messages::MAX_CHALLENGE_ANSWER_UPDATES {
-                        return Err(bad("more updates in a challenge answer than it may carry".into()));
-                    }
-                    let runs = || bad("an answer's length runs past the field".into());
-                    let (len, rest) = blob.split_at_checked(4).ok_or_else(runs)?;
-                    let len = u32::from_be_bytes(len.try_into().unwrap()) as usize;
-                    let (u, rest) = rest.split_at_checked(len).ok_or_else(runs)?;
-                    challenge_answer.push(u.to_vec());
-                    blob = rest;
-                }
-                if let Some(why) = crate::messages::challenge_answer_refusal(&challenge_answer) {
-                    return Err(bad(why));
-                }
-                Ok(Self::QuorumChallengeAnswer {
-                    challenged_ledger_id: reader.read_bytes(CHALLENGED_LEDGER_ID)?,
-                    challenged_txid: reader.read_bytes(CHALLENGED_TXID)?,
-                    challenged_anchor: reader.read_bytes(CHALLENGED_ANCHOR)?,
-                    challenge_answer,
+                let (quorum_members, quorum_standbys) = read_vault_keys(&reader)?;
+                Ok(Self::QuorumRemoval {
+                    reserves_id: reader.read_string(RESERVES_ID)?,
+                    spending_txid: reader.read_bytes(SPENDING_TXID)?,
+                    new_outpoint_txid: reader.read_bytes(NEW_OUTPOINT_TXID)?,
+                    new_outpoint_vout: reader.read_u32(NEW_OUTPOINT_VOUT)?,
+                    amount: reader.read_u64(AMOUNT)?,
+                    ledger_hash: reader.read_bytes(LEDGER_HASH)?,
+                    quorum_members,
+                    quorum_standbys,
+                    collateral_amount: reader.read_u64(TOTAL_COLLATERAL)?,
+                    splice_in_outpoint: match reader.read_raw_opt(SPLICE_IN_OUTPOINT) {
+                        None => None,
+                        Some(b) if b.len() == 36 => Some((
+                            b[..32].try_into().unwrap(),
+                            u32::from_be_bytes(b[32..36].try_into().unwrap()),
+                        )),
+                        Some(_) => {
+                            return Err(TlvError::InvalidFieldValue {
+                                field_type: SPLICE_IN_OUTPOINT,
+                                reason: "splice_in_outpoint is not 36 bytes".into(),
+                            })
+                        }
+                    },
+                    splice_in_amount: reader.read_u64_opt(SPLICE_IN_AMOUNT)?,
+                    rotation_rungs: match reader.read_raw_opt(ROTATION_RUNGS) {
+                        None => Vec::new(),
+                        Some(b) if !b.is_empty() && b.len() % 32 == 0 => {
+                            b.chunks(32).map(|c| c.try_into().unwrap()).collect()
+                        }
+                        Some(_) => {
+                            return Err(TlvError::InvalidFieldValue {
+                                field_type: ROTATION_RUNGS,
+                                reason: "rotation_rungs is not a list of 32-byte txids".into(),
+                            })
+                        }
+                    },
+                    removed_keys: read_pubkeys(
+                        reader.read_raw_opt(REMOVED_KEYS).unwrap_or(&[]),
+                        REMOVED_KEYS,
+                    )?,
+                    removal_proofs: reader.read_string_opt(REMOVAL_PROOFS)?,
+                    vacate_reason: reader.read_u8_opt(VACATE_REASON)?,
+                    vacate_height: reader.read_u32_opt(VACATE_HEIGHT)?,
+                    uncredited: match reader.read_raw_opt(UNCREDITED) {
+                        None => Vec::new(),
+                        Some(b) if b.len() % 24 == 0 => b
+                            .chunks(24)
+                            .map(|c| {
+                                (
+                                    c[..16].try_into().unwrap(),
+                                    u64::from_be_bytes(c[16..24].try_into().unwrap()),
+                                )
+                            })
+                            .collect(),
+                        Some(_) => {
+                            return Err(TlvError::InvalidFieldValue {
+                                field_type: UNCREDITED,
+                                reason: "uncredited is not a list of 24-byte entries".into(),
+                            })
+                        }
+                    },
                 })
             }
+            49 => Ok(Self::OperatorSeat {
+                removal_hash: reader.read_bytes(REMOVAL_HASH)?,
+                deciding_block_hash: reader.read_bytes(DECIDING_BLOCK_HASH)?,
+                deciding_block_height: reader.read_u32(DECIDING_BLOCK_HEIGHT)?,
+            }),
             60 => Ok(Self::LedgerClose),
             90 => {
                 use crate::messages::types::MAX_BATCH_OPS;
@@ -2455,6 +2543,92 @@ impl DepositsMessage {
 // ============================================================================
 
 /// DEP-02 type 316 (DEP-20 §8.3 manifest).
+/// The keys of a vault as `QuorumBegin` and `QuorumRemoval` carry them: the members (TLV 6), the
+/// standbys (TLV 390), and one list of ledger ids parallel to the members and then the standbys
+/// (TLV 276), each `u8 len ‖ bytes`. The id list is empty when no key names a ledger.
+fn write_vault_keys(
+    members: &[QuorumMemberRef],
+    standbys: &[QuorumMemberRef],
+) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    let keys = |ms: &[QuorumMemberRef]| {
+        let mut b = Vec::with_capacity(ms.len() * 33);
+        for m in ms {
+            b.extend_from_slice(&m.pubkey.serialize());
+        }
+        b
+    };
+    let mut lids = Vec::new();
+    if members
+        .iter()
+        .chain(standbys)
+        .any(|m| !m.member_ledger_id.is_empty())
+    {
+        for m in members.iter().chain(standbys) {
+            let lid = m.member_ledger_id.as_bytes();
+            lids.push(lid.len() as u8);
+            lids.extend_from_slice(lid);
+        }
+    }
+    (keys(members), keys(standbys), lids)
+}
+
+fn read_pubkeys(raw: &[u8], field_type: u64) -> Result<Vec<PublicKey>, TlvError> {
+    if raw.len() % 33 != 0 {
+        return Err(TlvError::InvalidFieldValue {
+            field_type,
+            reason: "not a list of 33-byte public keys".into(),
+        });
+    }
+    raw.chunks(33)
+        .map(|c| {
+            PublicKey::from_slice(c).map_err(|e| TlvError::InvalidFieldValue {
+                field_type,
+                reason: format!("invalid public key: {e}"),
+            })
+        })
+        .collect()
+}
+
+fn read_vault_keys(
+    reader: &TlvReader,
+) -> Result<(Vec<QuorumMemberRef>, Vec<QuorumMemberRef>), TlvError> {
+    use ledger_op_tlv::*;
+    let members = read_pubkeys(
+        reader.read_raw_opt(QUORUM_MEMBERS).unwrap_or(&[]),
+        QUORUM_MEMBERS,
+    )?;
+    let standbys = read_pubkeys(
+        reader.read_raw_opt(QUORUM_STANDBYS).unwrap_or(&[]),
+        QUORUM_STANDBYS,
+    )?;
+    let lids = reader.read_raw_opt(QUORUM_MEMBER_LEDGER_IDS).unwrap_or(&[]);
+    let mut ids: Vec<String> = Vec::new();
+    let mut off = 0;
+    while off < lids.len() {
+        let len = lids[off] as usize;
+        off += 1;
+        if off + len > lids.len() {
+            return Err(TlvError::InvalidFieldValue {
+                field_type: QUORUM_MEMBER_LEDGER_IDS,
+                reason: "truncated ledger id list".into(),
+            });
+        }
+        ids.push(String::from_utf8_lossy(&lids[off..off + len]).into_owned());
+        off += len;
+    }
+    let n = members.len();
+    let refs = |keys: Vec<PublicKey>, base: usize| {
+        keys.into_iter()
+            .enumerate()
+            .map(|(i, pubkey)| QuorumMemberRef {
+                pubkey,
+                member_ledger_id: ids.get(base + i).cloned().unwrap_or_default(),
+            })
+            .collect::<Vec<_>>()
+    };
+    Ok((refs(members, 0), refs(standbys, n)))
+}
+
 fn read_manifest(raw: Option<&[u8]>) -> Result<Vec<ManifestEntry>, TlvError> {
     match raw {
         None => Ok(Vec::new()),

@@ -83,6 +83,8 @@ fn build_quorum_add_member_update(
         compensation_frequency_blocks: None,
         member_response: None,
         member_signature: None,
+        role: None,
+        succession_max_msats: None,
     };
     let message_bytes = op.tlv_encode();
 

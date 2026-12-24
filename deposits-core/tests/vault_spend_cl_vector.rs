@@ -80,6 +80,8 @@ fn qb(spending_txid: [u8; 32], expiry: u32, version: &str) -> LedgerOperation {
             .collect(),
         collateral_amount: 0,
         protocol_version: Some(version.into()),
+        collateral_return: None,
+        quorum_standbys: Vec::new(),
     }
 }
 

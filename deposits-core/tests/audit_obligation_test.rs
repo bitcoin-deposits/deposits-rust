@@ -83,6 +83,8 @@ fn quorum_begin_stores_quorum_expiry() {
             quorum_members: vec![],
             collateral_amount: 500_000,
             protocol_version: Some("cltv-offset-v2".to_string()),
+            collateral_return: None,
+            quorum_standbys: Vec::new(),
         })
         .unwrap();
 
@@ -117,6 +119,8 @@ fn quorum_begin_updates_reserves_key_and_amount() {
             quorum_members: vec![],
             collateral_amount: 500_000,
             protocol_version: Some("cltv-offset-v2".to_string()),
+            collateral_return: None,
+            quorum_standbys: Vec::new(),
         })
         .unwrap();
 
@@ -153,6 +157,8 @@ fn quorum_begin_overwrites_previous_values() {
             quorum_members: vec![],
             collateral_amount: 500_000,
             protocol_version: Some("cltv-offset-v2".to_string()),
+            collateral_return: None,
+            quorum_standbys: Vec::new(),
         })
         .unwrap();
 
@@ -183,6 +189,8 @@ fn quorum_begin_overwrites_previous_values() {
             quorum_members: vec![],
             collateral_amount: 750_000,
             protocol_version: Some("cltv-offset-v2".to_string()),
+            collateral_return: None,
+            quorum_standbys: Vec::new(),
         })
         .unwrap();
 

@@ -670,6 +670,14 @@ impl TlvReader {
         }
     }
 
+    /// Read an optional u8 field
+    pub fn read_u8_opt(&self, field_type: u64) -> TlvResult<Option<u8>> {
+        match self.stream.get(field_type) {
+            Some(data) => Ok(Some(decode_u8(data)?)),
+            None => Ok(None),
+        }
+    }
+
     /// Read an optional u16 field
     pub fn read_u16_opt(&self, field_type: u64) -> TlvResult<Option<u16>> {
         match self.stream.get(field_type) {

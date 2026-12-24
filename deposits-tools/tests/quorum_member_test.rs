@@ -154,6 +154,8 @@ mod tests {
                 compensation_frequency_blocks: None,
                 member_response: None,
                 member_signature: None,
+                role: None,
+                succession_max_msats: None,
             })
             .unwrap();
 
@@ -193,6 +195,8 @@ mod tests {
                 compensation_frequency_blocks: None,
                 member_response: None,
                 member_signature: None,
+                role: None,
+                succession_max_msats: None,
             })
             .unwrap();
         assert!(ledger
@@ -257,6 +261,8 @@ mod tests {
                     compensation_frequency_blocks: None,
                     member_response: None,
                     member_signature: None,
+                    role: None,
+                    succession_max_msats: None,
                 })
                 .unwrap();
             hash_after_add = update.content_hash;
@@ -298,6 +304,8 @@ mod tests {
                     .collect(),
                 collateral_amount: 50_000,
                 protocol_version: Some("cltv-offset-v2".to_string()),
+                collateral_return: None,
+                quorum_standbys: Vec::new(),
             })
             .unwrap();
         let hash_after_begin = update.content_hash;

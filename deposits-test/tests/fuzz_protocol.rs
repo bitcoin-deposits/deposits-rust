@@ -196,6 +196,8 @@ impl ProtocolSim {
                         compensation_frequency_blocks: None,
                         member_response: None,
                         member_signature: None,
+                        role: None,
+                        succession_max_msats: None,
                     })
                     .unwrap();
             }
@@ -234,6 +236,8 @@ impl ProtocolSim {
                         .collect(),
                     collateral_amount: 600_000,
                     protocol_version: Some("cltv-offset-v2".to_string()),
+                    collateral_return: None,
+                    quorum_standbys: Vec::new(),
                 })
                 .unwrap();
         }
@@ -680,7 +684,8 @@ fn op_name(op: &LedgerOperation) -> &'static str {
         LedgerOperation::DisputeYield { .. } => "DisputeYield",
         LedgerOperation::DeliveryEmbed { .. } => "DeliveryEmbed",
         LedgerOperation::QuorumChallenge { .. } => "QuorumChallenge",
-        LedgerOperation::QuorumChallengeAnswer { .. } => "QuorumChallengeAnswer",
+        LedgerOperation::QuorumRemoval { .. } => "QuorumRemoval",
+        LedgerOperation::OperatorSeat { .. } => "OperatorSeat",
         LedgerOperation::LedgerClose => "LedgerClose",
         LedgerOperation::Batch(_) => "Batch",
     }

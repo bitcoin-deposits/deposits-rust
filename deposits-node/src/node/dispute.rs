@@ -779,6 +779,8 @@ mod recovery_voter_derivation_tests {
                 .collect(),
             collateral_amount: 0,
             protocol_version: Some("cltv-offset-v2".to_string()),
+            collateral_return: None,
+            quorum_standbys: Vec::new(),
         }
     }
 
@@ -834,6 +836,8 @@ mod recovery_voter_derivation_tests {
                     compensation_frequency_blocks: None,
                     member_response: None,
                     member_signature: None,
+                    role: None,
+                    succession_max_msats: None,
                 },
             ),
             // The canonical committed quorum (what the reserves UTXO used).
@@ -2104,6 +2108,8 @@ impl Node {
                             compensation_frequency_blocks: None,
                             member_response: None,
                             member_signature: None,
+                            role: None,
+                            succession_max_msats: None,
                         };
 
                         match fork_ledger.append_operation_with_block(
@@ -6241,6 +6247,8 @@ mod recovery_chaining_tests {
             )],
             collateral_amount: 0,
             protocol_version: Some("cltv-offset-v2".to_string()),
+            collateral_return: None,
+            quorum_standbys: Vec::new(),
         };
         let u2 = signed(2, winner, &qb, u1.chain_hash());
         let u3 = signed(3, winner, &deposit_open(0xCD), u2.chain_hash());
@@ -6271,6 +6279,8 @@ mod recovery_chaining_tests {
             compensation_frequency_blocks: None,
             member_response: None,
             member_signature: None,
+            role: None,
+            succession_max_msats: None,
         }
     }
 
@@ -8583,6 +8593,8 @@ mod yield_self_check_tests {
                 migration_receiver: None,
                 migration_vout: None,
                 consumed_notice: None,
+                collateral_return: None,
+                quorum_standbys: Vec::new(),
                 rotation_rungs: vec![],
                 max_op_expiry_blocks: None,
                 reserves_id: "r".into(),

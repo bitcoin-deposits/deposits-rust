@@ -27,7 +27,7 @@ use crate::node_cli::{derive_operator_secret, parse_config};
 static NOSTR_CLIENT: OnceLock<Mutex<Option<(String, Client)>>> = OnceLock::new();
 
 /// Get or create a connected nostr client for the given relay URL
-async fn get_or_create_client(relay_url: &str) -> Result<Client, Box<dyn std::error::Error>> {
+pub(crate) async fn get_or_create_client(relay_url: &str) -> Result<Client, Box<dyn std::error::Error>> {
     let mutex = NOSTR_CLIENT.get_or_init(|| Mutex::new(None));
     let mut guard = mutex.lock().await;
 
@@ -1406,7 +1406,7 @@ pub async fn nostr_validate(args: &[String]) -> Result<(), Box<dyn std::error::E
 
     let client = get_or_create_client(relay_url).await?;
 
-    let read = super::recovery::ledger_standing(&client, &ledger_id).await;
+    let read = ledger_standing(&client, &ledger_id).await;
     client.disconnect().await.ok();
     match read {
         Ok(read) if read.open_end.is_none() => {
@@ -1458,7 +1458,7 @@ pub async fn nostr_dispute_status(args: &[String]) -> Result<(), Box<dyn std::er
     println!();
 
     let client = get_or_create_client(&relay_url).await?;
-    for line in dispute_report(super::recovery::ledger_standing(&client, &ledger_id).await) {
+    for line in dispute_report(ledger_standing(&client, &ledger_id).await) {
         println!("{line}");
     }
     Ok(())
@@ -2704,20 +2704,8 @@ pub fn format_operation(msg_type: u16, message: &[u8]) -> (String, String) {
                         &hex::encode(challenged_txid)[..16]
                     ),
                 ),
-                LedgerOperation::QuorumChallengeAnswer {
-                    challenged_ledger_id,
-                    challenged_txid,
-                    challenge_answer,
-                    ..
-                } => (
-                    "QuorumChallengeAnswer",
-                    format!(
-                        "ledger={}... spend={}... {} update(s)",
-                        &hex::encode(challenged_ledger_id)[..16],
-                        &hex::encode(challenged_txid)[..16],
-                        challenge_answer.len()
-                    ),
-                ),
+                LedgerOperation::QuorumRemoval { .. } => ("QuorumRemoval", String::new()),
+                LedgerOperation::OperatorSeat { .. } => ("OperatorSeat", String::new()),
                 LedgerOperation::LedgerClose => ("LedgerClose", String::new()),
                 LedgerOperation::Batch(ops) => ("Batch", format!("{} inner ops", ops.len())),
                 LedgerOperation::TransferLock {
@@ -2753,4 +2741,55 @@ pub fn format_operation(msg_type: u16, message: &[u8]) -> (String, String) {
 
     // Fallback: couldn't decode operation, show message type
     (format!("Unknown(0x{:04X})", msg_type), String::new())
+}
+
+/// Give a client just made ten seconds to connect; a read says so itself if it has not.
+async fn connected(client: &Client) {
+    let up = async {
+        while !client.relays().await.values().any(|r| r.is_connected()) {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    };
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(10), up).await;
+}
+
+/// Every update event under `ledger_id`'s tag on the relay. Anyone can publish there, and a relay
+/// answers with its newest few hundred: one page could be all a stranger's, or leave out the
+/// ledger's beginning. `Err` when the relay did not finish.
+pub(crate) async fn ledger_events(client: &Client, ledger_id: &str) -> Result<Vec<Event>, String> {
+    let filter = Filter::new()
+        .kind(Kind::Custom(crate::nostr::KIND_LEDGER_UPDATE))
+        .custom_tag(crate::nostr::TAG_LEDGER_ID, [crate::nostr::ledger_tag(ledger_id)]);
+    connected(client).await;
+    const MOST: usize = 200_000;
+    let read = crate::nostr::read_whole(client, &filter, MOST, 512 << 20)
+        .await
+        .map_err(|e| format!("reading the ledger off the relay: {e}"))?;
+    if !read.finished {
+        return Err(format!(
+            "stopped after {} events, and the relay holds more under this ledger's tag. This command \
+             reads no more than {MOST} events or 512 MB. Either read the whole ledger with \
+             `deposits-wallet ledger validate {ledger_id}`, which has no such limit and names its \
+             custodian (800,000 updates took about ten minutes and 5 GB of memory), or ask a node \
+             that keeps a copy of it: `deposits-node ledger list` on a quorum member's",
+            read.events.len()
+        ));
+    }
+    Ok(read.events)
+}
+
+/// What the relay proves of the ledger, for a command that says so.
+pub(crate) async fn ledger_standing(
+    client: &Client,
+    ledger_id: &str,
+) -> Result<deposits_core::standing::Standing, String> {
+    use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
+    use deposits_core::TlvDecode;
+    let updates: Vec<deposits_core::SignedLedgerUpdate> = ledger_events(client, ledger_id)
+        .await?
+        .iter()
+        .filter_map(|e| BASE64.decode(&e.content).ok())
+        .filter_map(|b| deposits_core::SignedLedgerUpdate::tlv_decode(&b).ok())
+        .collect();
+    deposits_core::standing::standing(&updates, ledger_id)
 }

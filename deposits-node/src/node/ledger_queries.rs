@@ -907,6 +907,8 @@ impl Node {
             // active ruleset (legacy by default) — migrations to a
             // different ruleset are an explicit deployer action.
             protocol_version: Some(new_ruleset_name.clone()),
+            collateral_return: None,
+            quorum_standbys: Vec::new(),
         };
 
         // commit_operation runs the full stage → cosign → operator-sign →

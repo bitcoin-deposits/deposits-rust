@@ -73,6 +73,8 @@ fn quorum_begin(member: PublicKey, protocol_version: Option<String>) -> LedgerOp
         quorum_members: vec![QuorumMemberRef::new(member, "member-ledger")],
         collateral_amount: 100_000,
         protocol_version,
+        collateral_return: None,
+        quorum_standbys: Vec::new(),
     }
 }
 
@@ -238,6 +240,8 @@ fn nonlegacy_quorum_begin_rejects_when_any_member_unattested() {
         ],
         collateral_amount: 100_000,
         protocol_version: Some("cltv-offset-v2".into()),
+        collateral_return: None,
+        quorum_standbys: Vec::new(),
     };
     let err = s.apply(&op).unwrap_err();
     let msg = format!("{:?}", err);
