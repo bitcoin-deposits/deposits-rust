@@ -344,9 +344,10 @@ impl SignedLedgerUpdate {
 
         let mut seen = std::collections::HashSet::new();
         for entry in &self.cosignatures {
-            // Check for duplicate pubkeys
+            // One party once, whatever its key's parity byte (DEP-02): with both forms let in, what
+            // a reader held depended on whether it had restored the keys
             let pk_bytes = entry.cosigner_pubkey.serialize();
-            if !seen.insert(pk_bytes) {
+            if !seen.insert(entry.cosigner_pubkey.x_only_public_key().0) {
                 return Err(format!(
                     "Duplicate cosigner: {}",
                     hex::encode(&pk_bytes[..8])
