@@ -1,7 +1,7 @@
 //! Until when an event sent once is sent again to a relay that has not confirmed it (DEP-04 §What is
 //! sent once). The transport keeps them; what use one still has, only the node knows.
 
-use super::vault_watch::vault_spend_key;
+use super::carried::vault_spend_key;
 use deposits_core::fraud::{FraudBroadcast, FraudEvidence};
 use deposits_core::types::DisputeState;
 use nostr_sdk::Event;

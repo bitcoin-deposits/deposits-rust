@@ -184,36 +184,8 @@ impl Node {
             "exit_request" => self.process_exit_request(&request, false).await,
             "exit_cancel" => self.process_exit_request(&request, true).await,
             "transfer_complete" => self.process_transfer_complete_request(&request).await,
-            "confiscation_sign" => self.process_confiscation_sign_request(&request).await,
-            "forfeit_sweep_sign" => self.process_forfeit_sweep_sign_request(&request).await,
-            "lottery_subset_attest" => self.process_lottery_subset_attest_request(&request).await,
-            "lottery_rearm_sign" => self.process_lottery_rearm_sign_request(&request).await,
             "rotation_sign" => self.process_rotation_sign_request(&request).await,
-            "acquisition_sign" => self.process_acquisition_sign_request(&request).await,
-            "cooperative_refund_sign" => {
-                self.process_cooperative_refund_sign_request(&request).await
-            }
             "custodian_query" => self.process_custodian_query_request(&request).await,
-            "lottery_reveal" => {
-                // Keep the preimage: the request is ephemeral, so the relay
-                // will not hand it back when the claim task looks for it.
-                if let Some(p) = super::lottery_recovery::reveal_request_preimage(&request.params) {
-                    let mut seen = self.seen_lottery_reveals.lock().unwrap();
-                    let list = seen.entry(request.ledger_id.clone()).or_default();
-                    if !list.contains(&p) {
-                        // Anyone may send one; a genuine one is also a durable Kind 9106 event.
-                        const KEPT: usize = 256;
-                        if list.len() >= KEPT {
-                            list.remove(0);
-                        }
-                        list.push(p);
-                    }
-                }
-                // Ours follows only what DEP-06 Phase 3 waits for, a confirmed confiscation
-                // (`auto_reveal_on_confiscation`), never a request: a preimage out before that
-                // lets whoever arms or proposes next choose who wins.
-                (true, None, None) // No response needed
-            }
             "cosign_update" => {
                 // Wait-for-data: when inbound dispatch sees a cosign_update
                 // before the SignedLedgerUpdate it references (a real race
@@ -477,6 +449,12 @@ impl Node {
                 .unwrap()
                 .get(&accused_ledger)
                 .map_or(0, |l| l.read().unwrap().next_sequence().saturating_sub(1));
+            super::built_on::keep_beside(
+                &self.data_dir,
+                &accused_ledger,
+                [update_a.clone(), _update_b.clone()],
+            );
+            super::built_on::note_signed_twice_at(&self.data_dir, &accused_ledger, equiv_seq);
             self.equivocation_last_valid_seq(&accused_ledger, equiv_seq, tip)
         };
 
@@ -500,23 +478,22 @@ impl Node {
         };
         remember_broadcast(&proof);
         match self
-            .auto_arm_for_dispute_on_proof(
+            .hold_removal_grounds_on_proof(
                 &accused_ledger,
                 last_valid,
-                proof.proof.proof_hash(),
+                proof.proof.same_fault(),
                 "equivocation",
             )
             .await
         {
-            Ok(false) => {}
-            Ok(true) => tracing::warn!(
-                "Equivocation on {}... seq {}: armed dispute fork (last_valid={}) — confiscation cascade should follow",
+            Ok(()) => tracing::warn!(
+                "Equivocation on {}... seq {}: held as grounds for a removal (last conforming seq {})",
                 &accused_ledger[..16.min(accused_ledger.len())],
                 equiv_seq,
                 last_valid
             ),
             Err(e) => tracing::error!(
-                "Equivocation on {}... seq {}: failed to arm dispute: {}",
+                "Equivocation on {}... seq {}: no grounds held: {}",
                 &accused_ledger[..16.min(accused_ledger.len())],
                 equiv_seq,
                 e
@@ -524,12 +501,21 @@ impl Node {
         }
     }
 
-    /// DEP-06 §"Where it forks": the last valid sequence for an equivocation at `seq`. A member
-    /// whose own chain has an update there, and every one to its `tip`, cosigned at the threshold
-    /// forks from the tip: the sibling nobody cosigned is the operator's lie, and the deposits its
-    /// quorum cosigned are the ledger's. Otherwise the update before it.
+    /// DEP-06 §Acting on a proof, *Two updates at one sequence*: the last conforming sequence
+    /// after an equivocation at `seq`, by what we hold now ([`super::built_on::view`]): the tip
+    /// of the one version that was built on, or the update before the fault when none or two
+    /// were. What the relays hold beyond that is read when a removal is to be signed.
     pub(crate) fn equivocation_last_valid_seq(&self, ledger_id: &str, seq: u64, tip: u64) -> u64 {
-        equivocation_fork_point(seq, tip, self.handler.unvouched(ledger_id, tip).is_none())
+        match super::built_on::view(&self.handler, ledger_id, None) {
+            Ok(v) => v.high,
+            Err(e) => {
+                tracing::debug!(
+                    "Ledger {}…: what stands after seq {seq} not read ({e})",
+                    &ledger_id[..16.min(ledger_id.len())]
+                );
+                equivocation_fork_point(seq, tip, false)
+            }
+        }
     }
 
     /// Ledger ids `operator` operates: its Kind 39100 advertisements (tag
@@ -1243,11 +1229,10 @@ impl Node {
             // Auto-arm for the dispute
             tracing::info!("Auto-arming for dispute...");
             match self
-                .auto_arm_for_dispute(&inbound.ledger_id, last_valid_seq)
+                .hold_removal_grounds(&inbound.ledger_id, last_valid_seq)
                 .await
             {
-                Ok(false) => {}
-                Ok(true) => {
+                Ok(()) => {
                     tracing::info!("Successfully auto-armed for dispute on invalid update");
                 }
                 Err(e) => {
@@ -1309,44 +1294,18 @@ impl Node {
             return;
         }
 
-        // A notice is a lead, never a ground: anyone can publish one, and acting on it forks the
-        // ledger where it says. Only a member's counts, and where arms need grounds (DEP-03
-        // §Grounded arms) only once we hold a proof to cite; without one we would not enter.
+        // A notice is a lead, never a ground: anyone can publish one. Only a member's is heard.
         if let Err(why) = self.notice_is_a_members(&dispute) {
             tracing::warn!("Ignoring the dispute notice: {why}");
             return;
         }
-        // A lapsed quorum our own watch finds, and judges our copy first.
-        if super::expiry_watch::is_expiry_reason(&dispute.reason) {
-            tracing::info!("Dispute notice on a lapsed quorum: left to our own watch");
-            return;
-        }
-        if self.ledger_grounds_arms(&dispute.ledger_id)
-            && self.cited_grounds(&dispute.ledger_id).await.is_none()
-        {
-            tracing::info!("Ignoring the dispute notice: no proof we can cite");
-            return;
-        }
 
-        tracing::info!("We are a quorum member - auto-participating in dispute");
-
-        // Auto-arm for the dispute
-        match self
-            .auto_arm_for_dispute(&dispute.ledger_id, dispute.last_valid_sequence)
-            .await
-        {
-            Ok(false) => {}
-            Ok(true) => {
-                tracing::info!("Successfully auto-armed for dispute");
-            }
-            Err(e) => {
-                tracing::error!("Failed to auto-arm for dispute: {}", e);
-                tracing::warn!(
-                    "Manual intervention required: Run 'recovery arm {}'",
-                    dispute.ledger_id
-                );
-            }
-        }
+        // Under DEP-23 the grounds for a removal are a proof we verified or a fault we found
+        // (§5): a member's word adds none, and takes no cosignature of ours from its operator.
+        tracing::info!(
+            "Dispute notice on {}: a lead, and no grounds of ours",
+            &dispute.ledger_id[..16.min(dispute.ledger_id.len())]
+        );
     }
 
     /// Fully verify a fraud broadcast against our own view of the world.
@@ -1395,33 +1354,6 @@ impl Node {
         broadcast: &deposits_core::fraud::FraudBroadcast,
         grounds_at: Option<u64>,
     ) -> Result<(), String> {
-        let Some(w) = self.verify_fraud_broadcast_as_it_is(broadcast, grounds_at).await? else {
-            return Ok(());
-        };
-        if super::accusations::lapsed_challenge(&broadcast.proof)
-            .is_some_and(|(spent, txid, _)| super::lapse_excuse::excused_here(spent, &txid))
-        {
-            return Ok(());
-        }
-        // That its challenge went unanswered, or that a member was shown a dispute, is the accuser's
-        // word, at a date of its choosing.
-        match self.may_still_answer(&broadcast.proof, w).await {
-            None => Ok(()),
-            Some(until) => Err(format!(
-                "{}{}{until}",
-                deposits_core::fraud::NO_VERDICT,
-                super::accusations::MAY_ANSWER
-            )),
-        }
-    }
-
-    /// Whether the proof verifies by what it says: of a vault spend proven by a lapsed challenge, and of
-    /// a dereliction, with the blocks its accused have to answer.
-    async fn verify_fraud_broadcast_as_it_is(
-        &self,
-        broadcast: &deposits_core::fraud::FraudBroadcast,
-        grounds_at: Option<u64>,
-    ) -> Result<Option<u32>, String> {
         let evidence_only = grounds_at.is_some();
         let mut lapse_stands = false;
         if let Some(f) = self.chain_fault() {
@@ -1462,7 +1394,7 @@ impl Node {
                                 seg,
                                 &authorizer,
                             ) {
-                                Ok(verdict) => return verdict.map(|()| None),
+                                Ok(verdict) => return verdict,
                                 Err(why) => tracing::debug!(
                                     "checkpoint cannot judge the proof on {}… ({}); full history",
                                     &broadcast.proof.ledger_id
@@ -1589,14 +1521,11 @@ impl Node {
                             )
                             .await
                         {
-                            Ok(answers) => {
-                                self.keep_challenge_answers(spent_ledger_id, &answers, &parties)
-                            }
+                            Ok(_) => {}
                             Err(_) => answers_readable = false,
                         }
                     }
-                    // A confiscation is the rebuild as of the spend's block: the height is the
-                    // one our own chain holds the spend at, read once and judged on below, never
+                    // Where our own chain holds the spend, read once and judged on below, never
                     // the height of whatever block the proof names.
                     let txid = tx.compute_txid().to_byte_array();
                     let read = deposits_core::fraud::BlockOracle::output_in_block(
@@ -1605,45 +1534,6 @@ impl Node {
                         0,
                         spend_block_hash,
                     );
-                    if let deposits_core::fraud::ChainOutput::Paid { height, .. } = &read {
-                        let verdict = self
-                            .confiscation_verdict(
-                                spent_ledger_id,
-                                &tx,
-                                Some(*height),
-                                super::confiscation_rebuild::Asker::Proof,
-                            )
-                            .await;
-                        confiscation_answer = verdict == Some(true);
-                        // DEP-06 §Spend challenge, decision 48 (c′): no confiscation now, for its
-                        // dispute's lapsed ground was answered since; but the accused may be
-                        // excused on it, and then the ground stands for it as it did then.
-                        if verdict == Some(false) {
-                            let accused = (broadcast.proof.accused.parse::<bitcoin::secp256k1::PublicKey>())
-                                .map(|k| k.x_only_public_key().0);
-                            if let Ok(accused) = accused {
-                                let updates = self.judge_updates(spent_ledger_id).await;
-                                let excused = self
-                                    .lapse_excuses(&updates, *height, &accused, &broadcast.proof.ledger_id)
-                                    .await;
-                                if !excused.is_empty() {
-                                    let again = super::lapse_excuse::with_excused(
-                                        excused,
-                                        self.confiscation_verdict(
-                                            spent_ledger_id,
-                                            &tx,
-                                            Some(*height),
-                                            super::confiscation_rebuild::Asker::Proof,
-                                        ),
-                                    )
-                                    .await;
-                                    confiscation_answer = again == Some(true);
-                                }
-                            }
-                        }
-                        // it may be the answer: no lapse is judged until we can say
-                        answers_readable &= verdict.is_some();
-                    }
                     spend_read = Some((txid, *spend_block_hash, read));
                     answer_pool = self.whole_replica(spent_ledger_id).await;
                     if relay.is_empty() {
@@ -1783,12 +1673,6 @@ impl Node {
             fn answers_through(&self) -> u64 {
                 self.answers_through
             }
-            fn claimed_members(
-                &self,
-                acquire: &deposits_core::types::SignedLedgerUpdate,
-            ) -> Result<Vec<(bitcoin::XOnlyPublicKey, [u8; 20])>, String> {
-                self.node.claimed_members(acquire)
-            }
             fn source_chains(
                 &self,
                 _: &[u8; 32],
@@ -1814,6 +1698,14 @@ impl Node {
                     .get(ledger_id)
                     .map(|arc| arc.read().unwrap().history.clone())
             }
+            // What verified Equivocations showed the operator signed off our copy, and what
+            // our copy left for the branch that stands.
+            fn ledger_beside(
+                &self,
+                ledger_id: &str,
+            ) -> Vec<deposits_core::types::SignedLedgerUpdate> {
+                super::built_on::beside(self.handler.node_dir(), ledger_id)
+            }
             fn ledger_forks(
                 &self,
                 ledger_id: &str,
@@ -1828,7 +1720,11 @@ impl Node {
                     .flat_map(|(k, arc)| {
                         // Our old fork logs hold their base's last update signed again with our
                         // key (see `sign_last_update_held`): that one is no evidence.
-                        let from = super::fork_publish::fork_key_last_valid_seq(k).unwrap_or(0);
+                        let from = k
+                            .get(ledger_id.len() + 1..)
+                            .and_then(|rest| rest.split('_').next())
+                            .and_then(|s| s.parse::<u64>().ok())
+                            .unwrap_or(0);
                         let mut history = arc.read().unwrap().history.clone();
                         history.retain(|u| {
                             u.sequence_number < from || u.verify_operator_signature().is_ok()
@@ -1967,13 +1863,8 @@ impl Node {
                 chain: &*self.wallet,
                 read: spend_read.as_ref(),
             };
-            // decision 48 (c′): judged for an accused excused on this spend, its late answers count not
-            let excused = (spend_read.as_ref())
-                .is_some_and(|(t, _, _)| super::lapse_excuse::excused_here(spent_ledger_id, t));
-            let answers_readable = answers_readable || excused;
             let answered = |txid: &[u8; 32], anchor: &[u8; 32], tier: usize| {
-                !excused
-                    && (confiscation_answer
+                confiscation_answer
                     || deposits_core::vault_spend::rotation_answer(
                         &answer_pool,
                         &history,
@@ -1982,7 +1873,7 @@ impl Node {
                         txid,
                         tier,
                     )
-                    .is_some())
+                    .is_some()
             };
             deposits_core::vault_spend::verify_unauthorized_vault_spend_read(
                 &broadcast.proof,
@@ -1992,8 +1883,6 @@ impl Node {
                 answers_readable,
             )
             .map_err(|e| format!("UnauthorizedVaultSpend: {}", e))?;
-            let lapsed = super::accusations::lapsed_challenge(&broadcast.proof).is_some();
-            window = lapsed.then(|| deposits_core::vault_spend::spend_window(&history, governing));
             lapse_stands = matches!(
                 &broadcast.proof.evidence,
                 deposits_core::fraud::FraudEvidence::UnauthorizedVaultSpend { challenge_update: Some(_), .. }
@@ -2010,7 +1899,7 @@ impl Node {
             self.verify_winner_collateral_deviation_onchain(broadcast, oracle)
                 .map_err(|e| format!("WinnerCollateralDeviation: {}", e))?;
         }
-        Ok(window)
+        Ok(())
     }
 
     /// `broadcast` verifies, and rests on somebody's silence: no verdict while a relay that may hold
@@ -2026,7 +1915,17 @@ impl Node {
 
     /// [`Self::judge_fraud_proof`], of one that came.
     pub(crate) async fn handle_fraud_proof(&self, fp: crate::nostr::FraudProofEvent) {
+        let lid = fp.broadcast.proof.ledger_id.clone();
+        let twice = |n: &Self| super::built_on::signed_twice(&n.data_dir, &lid).len();
+        let before = twice(self);
         self.judge_fraud_proof(fp).await;
+        // DEP-06 §Acting on a proof: "A key that cannot read an `Equivocation` yet keeps it,
+        // and judges it again when another verifies."
+        if twice(self) > before {
+            for kept in super::built_on::take_unread(&self.data_dir, &lid) {
+                Box::pin(self.judge_fraud_proof(kept)).await;
+            }
+        }
     }
 
     /// Handle an incoming fraud proof broadcast.
@@ -2104,8 +2003,7 @@ impl Node {
         let proof_hash_hex = hex::encode(broadcast.proof.proof_hash());
         let recent_key = RecentVerified::key(broadcast);
         // One that can still be answered is judged afresh each time.
-        let answerable = deposits_core::fraud::is_migration_proof(&broadcast.proof)
-            || super::accusations::rests_on_silence(&broadcast.proof).is_some();
+        let answerable = deposits_core::fraud::is_migration_proof(&broadcast.proof);
         let recently_verified = !answerable && recent_key.is_some_and(|k| {
             self.recent_verified_proofs
                 .lock()
@@ -2132,14 +2030,6 @@ impl Node {
             r
         };
         if let Err(e) = verified {
-            let until = e.strip_prefix(deposits_core::fraud::NO_VERDICT);
-            let until = until.and_then(|e| e.strip_prefix(super::accusations::MAY_ANSWER));
-            if let Some(until) = until {
-                self.settle_parked_proof(broadcast);
-                self.hold_accusation(broadcast, until.parse().unwrap_or(0));
-                tracing::warn!("Fraud proof {}... held: {e}", &proof_hash_hex[..16]);
-                return Judged::NotYet;
-            }
             // Cannot judge yet, or invalid? A proof whose evidence rests on a
             // sequence our replica has not reached fails for want of history,
             // not for want of fraud: regtest 1120-075609, ref7 3 s behind
@@ -2201,6 +2091,15 @@ impl Node {
                 return Judged::NotYet;
             }
             self.settle_parked_proof(broadcast);
+            // An update of an Equivocation that follows nothing we hold may follow one that
+            // another proof, not here yet, shows the operator signed (DEP-06 §Acting on a proof).
+            if matches!(
+                broadcast.proof.evidence,
+                deposits_core::fraud::FraudEvidence::Equivocation { .. }
+            ) && e.contains("does not follow an update of this ledger")
+            {
+                super::built_on::park_unread(&self.data_dir, ledger_id, &fp);
+            }
             tracing::warn!("Fraud proof rejected ({}...): {}", &proof_hash_hex[..16], e);
             return Judged::Refused;
         }
@@ -2308,26 +2207,18 @@ impl Node {
         };
         let last_valid_seq = match &broadcast.proof.evidence {
             deposits_core::fraud::FraudEvidence::Equivocation { sequence, .. } => {
+                // what it shows the operator signed is evidence of what stands
+                super::built_on::note_signed_twice(&self.data_dir, ledger_id, &broadcast.proof);
                 self.equivocation_last_valid_seq(ledger_id, *sequence, replica_tip)
+            }
+            // DEP-06 "What a removal extends": a faulty update no copy took undoes nothing
+            deposits_core::fraud::FraudEvidence::NonConformingUpdate {
+                fault_update_hex, ..
+            } if !super::built_on::took_fault(&self.handler, ledger_id, fault_update_hex) => {
+                replica_tip
             }
             e => fraud_proof_last_valid_seq(e, ledger_id, replica_tip),
         };
-
-        // Our own entry on the expiry stands at that very sequence, not armed yet: a second one there
-        // would be ours at one sequence twice. It arms when we have a coin for it. Found out only
-        // after a read of the dispute, for every copy of the proof anyone sent: regtest, December
-        // 2026, ref7 every two to three minutes.
-        if !broadcast.proof.proof_type.is_respectful() {
-            let exact =
-                self.handler.our_fork_key(ledger_id, last_valid_seq);
-            let ours = self.our_fork_kinds(ledger_id);
-            if let super::dispute::ForkChoice::Refuse(why) =
-                super::dispute::fork_for_dispute(&exact, true, &ours)
-            {
-                tracing::info!("Not entering on proof {}: {}", &proof_hash_hex[..16], why);
-                return Judged::Done;
-            }
-        }
 
         // DEP-03 §When the set is final: no dispute of a vault already confiscated, and no second
         // DisputeEnter on a proof a fork of ours already entered and armed on. A re-sent contagion
@@ -2335,38 +2226,14 @@ impl Node {
         // DisputeEnter's grounds convicted the only armer of its round 2 (regtest 2026-11-21).
         {
             let armed_on_it = self.armed_on_proof(ledger_id, &broadcast.proof);
-            let confiscated = if armed_on_it
+            let confiscated = !(armed_on_it
                 || matches!(
                     broadcast.proof.evidence,
                     deposits_core::fraud::FraudEvidence::UnauthorizedVaultSpend { .. }
-                ) {
-                false
-            } else {
-                match self.fetch_lottery_updates(ledger_id).await {
-                    Ok(updates) => super::lottery_recovery::confiscation_height(
-                        &*self.wallet.chain_backend(),
-                        &updates,
-                        self.acquisition_confs().max(1),
-                    )
-                    .is_some(),
-                    // Whether its vault was confiscated is not told by part of its updates.
-                    Err(why) => {
-                        let outcome = self.parked_fraud_proofs.lock().unwrap().park_for_chain(
-                            ledger_id,
-                            super::parked_proofs::ProofId::of(broadcast),
-                            fp.clone(),
-                            std::time::Instant::now(),
-                        );
-                        tracing::warn!(
-                            "Fraud proof not judgeable yet ({}...): {}; {:?}",
-                            &proof_hash_hex[..16],
-                            why,
-                            outcome
-                        );
-                        return Judged::NotYet;
-                    }
-                }
-            };
+                ))
+                && self
+                    .get_ledger(ledger_id)
+                    .is_some_and(|l| l.state.vacant.is_some());
             if let Some(why) =
                 proof_dispute_refusal(&broadcast.proof.evidence, confiscated, armed_on_it)
             {
@@ -2413,81 +2280,36 @@ impl Node {
         // `proof.proof_type.is_respectful()` here and skip the cascade
         // for the respectful case.
 
-        // Anyone can publish this one. Our own watch enters on an expiry, once the wait is over and
-        // our copy is judged (DEP-05 §"A replica that is behind").
-        if broadcast.proof.proof_type.is_respectful() {
-            tracing::info!(
-                "QuorumExpired proof on {}: left to our own watch",
-                &ledger_id[..16.min(ledger_id.len())]
-            );
-            return Judged::Done;
-        }
-
-        tracing::warn!(
-            "INITIATING DISPUTE based on fraud proof: ledger={}, last_valid_seq={}, type={:?}",
-            &ledger_id[..16],
-            last_valid_seq,
-            broadcast.proof.proof_type
-        );
-
-        // 6. Auto-arm for dispute
-        let reason = format!("fraud_proof:{:?}", broadcast.proof.proof_type);
-        let armed = self
-            .auto_arm_for_dispute_on_proof(
-                ledger_id,
-                last_valid_seq,
-                broadcast.proof.proof_hash(),
-                broadcast.proof.proof_type.dispute_reason(),
-            )
-            .await;
-        match armed {
-            // Nothing entered: no notice that we did, and no watch for members that did not.
-            Ok(false) => tracing::info!(
-                "Not disputing {}... on proof {}...",
-                &ledger_id[..16],
-                &proof_hash_hex[..16]
-            ),
-            Ok(true) => {
-                tracing::warn!("In dispute based on fraud proof");
-
-                // DEP-19 §6: having disputed on a *punitive* proof, start a
-                // dereliction watch on the faulted ledger. A periodic task
-                // scans the ledger's OTHER quorum members once their response
-                // window elapses and accuses any that stayed active without
-                // acting. Respectful (QuorumExpired) faults don't cascade, and
-                // a DisputeDereliction isn't itself watched (no second-order
-                // cascade).
-                if !broadcast.proof.proof_type.is_respectful()
-                    && !matches!(
-                        broadcast.proof.proof_type,
-                        deposits_core::fraud::FraudProofType::DisputeDereliction
-                    )
-                {
-                    self.register_dereliction_watch(ledger_id, broadcast.proof.clone());
-                }
-
-                // Also broadcast a dispute event referencing the fraud proof.
-                // Routes the operator-key BIP-340 sig through the Signer
-                // so the daemon doesn't need a local keypair.
-                if let Err(e) = self
-                    .nostr
-                    .publish_dispute(
+        // 6. Hold the proof as grounds for a removal (DEP-23 §5). A lapsed quorum is grounds
+        // without fault: the operator may still re-establish it.
+        let held = if broadcast.proof.proof_type.is_respectful() {
+            match self.wallet.fetch_block_info() {
+                Ok((h, hash)) => {
+                    self.hold_removal_grounds_with_anchor(
                         ledger_id,
-                        &reason,
-                        &format!("Fraud proof verified: {}", &fp.event_id[..16.min(fp.event_id.len())]),
-                        broadcast.proof.proof_hash(),
                         last_valid_seq,
-                        None,
-                        &*self.handler.signer,
+                        Some((hash, h)),
                     )
                     .await
-                {
-                    tracing::error!("Failed to broadcast dispute: {:?}", e);
                 }
+                Err(e) => Err(e),
             }
-            Err(e) => {
-                tracing::error!("Failed to arm for fraud-proof dispute: {}", e);
-            }
+        } else {
+            self.hold_removal_grounds_on_proof(
+                ledger_id,
+                last_valid_seq,
+                broadcast.proof.same_fault(),
+                broadcast.proof.proof_type.dispute_reason(),
+            )
+            .await
+        };
+        if let Err(e) = held {
+            tracing::info!(
+                "No grounds held on {} for a {:?} proof: {}",
+                &ledger_id[..16.min(ledger_id.len())],
+                broadcast.proof.proof_type,
+                e
+            );
         }
         Judged::Done
     }
@@ -2660,180 +2482,6 @@ impl Node {
         // Prefer fork over original for dispute operations
         fork.or(original)
     }
-
-    /// Create a dispute fork of a ledger at the given divergence point.
-    ///
-    /// Takes the Partner copy's history up to `last_valid_seq`, rebuilds the
-    /// state there from genesis (`fork_state_at`: nothing is inherited from
-    /// the Partner copy's current state, which may include the fault), and
-    /// stores the fork under a compound tracking key. The original Partner
-    /// copy stays untouched for evidence/auditing.
-    ///
-    /// Returns the compound tracking key for the fork.
-    pub(crate) fn create_dispute_fork(
-        &self,
-        ledger_id: &str,
-        last_valid_seq: u64,
-        punitive: bool,
-    ) -> Result<String, Error> {
-        // One creation at a time per ledger: the choice below and the insert
-        // at the end must be one step (`DepositsHandler::creating_fork`).
-        self.handler.creating_fork(ledger_id, || {
-            self.create_dispute_fork_serialized(ledger_id, last_valid_seq, punitive, false)
-        })
-    }
-
-    /// [`Self::create_dispute_fork`], under its lock; `again` as for
-    /// [`fork_for_entry`](super::dispute::fork_for_entry).
-    pub(super) fn create_dispute_fork_serialized(
-        &self,
-        ledger_id: &str,
-        last_valid_seq: u64,
-        punitive: bool,
-        again: bool,
-    ) -> Result<String, Error> {
-        use crate::handler::DepositsHandler;
-
-        // Operator pubkey straight from the signer — no per-call seed
-        // derivation, and no operator_secret field on Wallet anymore.
-        let our_pubkey = self.node_id;
-
-        // DEP-06 §Enter: never a fork of a ledger we operate, not even an
-        // existing one (a self-fork left on disk by an older binary is void).
-        if self.operates_ledger(ledger_id) {
-            return Err(Error::Protocol(format!(
-                "refusing to fork ledger {}: we operate it (DEP-06 §Enter)",
-                &ledger_id[..16.min(ledger_id.len())]
-            )));
-        }
-
-        // Our forks of this ledger, and which of them this dispute may use
-        // (`fork_for_dispute`). A punitive dispute is never absorbed by an
-        // un-armed expiry fork: ref7 (signet, 2026-11-20) self-detected the
-        // Equivocation on 5effb9e8, reused its un-armed quorum_expired fork of
-        // 2026-11-14, signed no punitive DisputeEnter, and was proved derelict.
-        let exact = self.handler.our_fork_key(ledger_id, last_valid_seq);
-        let ours = self.our_fork_kinds(ledger_id);
-        match super::dispute::fork_for_entry(&exact, punitive, again, &ours) {
-            super::dispute::ForkChoice::Use(existing_fork) => {
-                tracing::info!(
-                    "Already have fork for ledger {}: {}",
-                    &ledger_id[..16],
-                    &existing_fork[..32.min(existing_fork.len())]
-                );
-                return Ok(existing_fork);
-            }
-            super::dispute::ForkChoice::Refuse(why) => return Err(Error::Protocol(why)),
-            super::dispute::ForkChoice::Create { bypassed } => {
-                for k in bypassed.iter().filter(|_| !again) {
-                    tracing::warn!(
-                        "Dispute on {}: not absorbed by our un-armed expiry fork {} \
-                         (it stands down when its ground is answered); forking at {}",
-                        &ledger_id[..16],
-                        &k[..32.min(k.len())],
-                        last_valid_seq
-                    );
-                }
-            }
-        }
-
-        // Clone the Partner copy of the disputed ledger
-        let original_arc = self
-            .handler
-            .ledgers
-            .lock()
-            .unwrap()
-            .get(ledger_id)
-            .cloned()
-            .ok_or_else(|| {
-                Error::Protocol(format!("Don't have disputed ledger: {}", &ledger_id[..16]))
-            })?;
-        let original = original_arc.read().unwrap();
-
-        // Truncate history to last_valid_seq
-        let truncated_history: Vec<_> = original
-            .history
-            .iter()
-            .filter(|u| u.sequence_number <= last_valid_seq)
-            .cloned()
-            .collect();
-
-        // Rebuild the fork's state as of `last_valid_seq` from genesis.
-        //
-        // The fork's state is the ledger AT THE FORK POINT: everything the
-        // dispute computes from it (the replacement-collateral floor in
-        // auto-arm, and the recovered ledger's balances) must exclude the
-        // fault. It used to be `original.state.clone()` with a few fields
-        // cleared and the prefix replayed on top, but the base replica has
-        // applied the faulty update (see `LedgerActor::apply_inbound`), and
-        // the clone kept every field the reset list missed, among them the
-        // cached `total_deposit_balance`. Replay then ADDED the prefix's
-        // balances to the post-fault total: on ledger C, 40,480,000,000 msat
-        // (after a fraudulent 40,000,000,000 credit) + 480,000,000 replayed,
-        // so ref3 demanded 61,445,000 sats of replacement collateral where
-        // 725,000 was right, and armed without any.
-        //
-        // In-memory history is capped (`history_retain`), so when it no
-        // longer reaches genesis the chain comes from the on-disk JSONL.
-        let replay_chain: Vec<deposits_core::SignedLedgerUpdate> =
-            if original.history.first().map(|u| u.sequence_number) == Some(0) {
-                truncated_history.clone()
-            } else {
-                self.handler
-                    .read_persisted_history(ledger_id)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter(|u| u.sequence_number <= last_valid_seq)
-                    .collect()
-            };
-        let fork_state = match fork_state_at(&original.state, &replay_chain, last_valid_seq) {
-            Some(state) => state,
-            None => {
-                return Err(Error::Protocol(format!(
-                    "cannot rebuild ledger {} at fork point {}: no LedgerOpen (seq 0) \
-                     in memory or on disk",
-                    &ledger_id[..16.min(ledger_id.len())],
-                    last_valid_seq
-                )));
-            }
-        };
-
-        // what the fork's own chain credited below the window it starts with
-        let mut credits_dropped = original.credits_dropped.clone();
-        credits_dropped.retain(|_, seq| *seq <= last_valid_seq);
-        let mut payments_dropped = original.payments_dropped.clone();
-        payments_dropped.retain(|_, (seq, _)| *seq <= last_valid_seq);
-        let fork = Ledger {
-            state: fork_state,
-            protocol: Default::default(),
-            role: deposits_core::ledger::LedgerRole::Operator, // We operate the fork
-            history: truncated_history,
-            created_at: Default::default(),
-            pre_quorum_begin: None,
-            credits_dropped,
-            payments_dropped,
-            verified_checkpoint: Default::default(),
-        };
-        drop(original);
-
-        // Store under compound key
-        let fork_key = self.handler.our_fork_key(ledger_id, last_valid_seq);
-
-        tracing::info!(
-            "Created dispute fork: {} (diverged at seq {}, {} updates)",
-            &fork_key[..32.min(fork_key.len())],
-            last_valid_seq,
-            fork.history.len(),
-        );
-
-        self.handler
-            .ledgers
-            .lock()
-            .unwrap()
-            .insert(fork_key.clone(), Arc::new(RwLock::new(fork)));
-
-        Ok(fork_key)
-    }
 }
 
 /// The ledger's state at `last_valid_seq`, replayed from a FRESH state over
@@ -2972,7 +2620,9 @@ pub(crate) fn fraud_proof_last_valid_seq(
 /// `cosigned`: every update of it carries its cosignatures. Vector `dispute_entry.txt` (forkpoint
 /// rows).
 pub(crate) fn equivocation_fork_point(seq: u64, tip: u64, cosigned: bool) -> u64 {
-    if cosigned && tip >= seq {
+    // built on: a cosigned update follows our version (DEP-06 §Acting on a proof). A fault at
+    // the tip leaves the update before it.
+    if cosigned && tip > seq {
         tip
     } else {
         tip.min(seq.saturating_sub(1))
@@ -3440,61 +3090,6 @@ mod fraud_proof_base_tests {
         assert_eq!(n, 9);
     }
 
-    /// The property the rule keeps: for every (us, operator, accused) the
-    /// decision lets through, the fork it would open puts no update under our
-    /// key that conflicts with one we signed on the base chain; and for the
-    /// operator, the fork it is refused WOULD have (so the guard is the thing
-    /// standing between it and an equivocation proof against itself).
-    #[test]
-    fn no_permitted_dispute_makes_us_equivocate() {
-        use crate::node::fork_publish::{fork_tail, own_conflicting_signatures};
-        use deposits_core::SignedLedgerUpdate;
-        let signed = |seq: u64, by: bitcoin::secp256k1::PublicKey, c: u8| SignedLedgerUpdate {
-            message: Vec::new(),
-            message_type: 0,
-            operator_id: by,
-            ledger_id: [7u8; 32],
-            sequence_number: seq,
-            previous_hash: [0u8; 32],
-            content_hash: [c; 32],
-            block_height: 0,
-            block_hash: [0u8; 32],
-            operator_signature: [0u8; 64],
-            cosignatures: Vec::new(),
-        };
-        let names = ["op", "m1", "m2", "w"];
-        let mut permitted = 0;
-        for us_n in names {
-            for op_n in names {
-                for acc_n in names {
-                    let (us, op) = (vector_key(us_n), vector_key(op_n));
-                    let accused = hex::encode(vector_key(acc_n).serialize());
-                    // The operator keeps signing its chain past any fork point.
-                    let base: Vec<_> = (0..=20u64).map(|s| signed(s, op, 1)).collect();
-                    let fork_point = 9;
-                    let mut fork: Vec<_> = base
-                        .iter()
-                        .filter(|u| u.sequence_number <= fork_point)
-                        .cloned()
-                        .collect();
-                    fork.push(signed(fork_point + 1, us, 2)); // our DisputeEnter
-                    let conflicts =
-                        own_conflicting_signatures(&us, &base, &fork_tail(&fork, fork_point));
-                    if enters_dispute(&us, &accused, Some(&op)) {
-                        permitted += 1;
-                        assert!(conflicts.is_empty(), "{us_n} {op_n} {acc_n}");
-                    }
-                    if us == op {
-                        assert!(!enters_dispute(&us, &accused, Some(&op)));
-                        assert_eq!(conflicts, vec![fork_point + 1]);
-                    }
-                }
-            }
-        }
-        // A member (3 choices of us != op) disputing the operator it accuses: 4 * 3.
-        assert_eq!(permitted, 12);
-    }
-
     #[test]
     fn a_proof_against_a_former_operator_does_not_dispute_the_successor() {
         let (cld1, cld3) = (key(1), key(3));
@@ -3688,313 +3283,6 @@ mod equivocation_detection_tests {
     }
 }
 
-#[cfg(test)]
-mod equivocation_detect_vector {
-    use super::inbound_equivocates;
-    use deposits_core::tlv::TlvDecode;
-    use deposits_core::types::SignedLedgerUpdate;
-
-    /// `equivocation_detect.json` (shared with cl-deposits and the spec): whether a held update and
-    /// an incoming one at the same slot are the operator double-signing it.
-    #[test]
-    fn detection_matches_the_shared_vector() {
-        let v: serde_json::Value =
-            serde_json::from_str(include_str!("../../tests/vectors/equivocation_detect.json"))
-                .unwrap();
-        let dec = |h: &str| SignedLedgerUpdate::tlv_decode(&hex::decode(h).unwrap()).unwrap();
-        let mut n = 0;
-        for c in v["cases"].as_array().unwrap() {
-            let (a, b) = (
-                dec(c["ours"].as_str().unwrap()),
-                dec(c["incoming"].as_str().unwrap()),
-            );
-            assert_eq!(
-                inbound_equivocates(&a, &b),
-                c["equivocation"].as_bool().unwrap(),
-                "equivocation_detect: {}",
-                c["name"]
-            );
-            n += 1;
-        }
-        assert_eq!(n, 13);
-    }
-}
-
-#[cfg(test)]
-mod fork_point_collateral_tests {
-    //! Finding 9a (cl-deposits REDTEAM, 2026-09-28): a colluding operator's
-    //! non-conforming 40,000,000,000 msat credit on ledger C (obligations
-    //! 480,000,000 msat, collateral/reserves = 30e9/20e9) made the honest
-    //! disputant demand 61,445,000 sats of replacement collateral instead of
-    //! 725,000, so it armed without any. DEP-06 §Phase 1 sizes the bond from
-    //! obligations at `last_valid_sequence`. These pin both the arming side
-    //! (`fork_state_at`) and the cosigner side (`collateral_basis_at`) to that.
-    use super::fork_state_at;
-    use crate::node::replacement_collateral::{
-        collateral_basis_at, compute_required_replacement_sats, CollateralPolicy,
-    };
-    use bitcoin::hashes::{sha256, Hash};
-    use bitcoin::secp256k1::{PublicKey, Secp256k1, SecretKey};
-    use deposits_core::messages::{LedgerOperation, QuorumMemberRef};
-    use deposits_core::types::LedgerState;
-    use deposits_core::{SignedLedgerUpdate, TlvEncode};
-
-    const RESERVES: u64 = 20_000_000_000;
-    const COLLATERAL: u64 = 30_000_000_000;
-    const HONEST: u64 = 480_000_000;
-    const FRAUD: u64 = 40_000_000_000;
-    const LVS: u64 = 3;
-
-    fn pk(seed: u8) -> PublicKey {
-        let secp = Secp256k1::new();
-        PublicKey::from_secret_key(&secp, &SecretKey::from_slice(&[seed; 32]).unwrap())
-    }
-
-    fn signed(
-        seq: u64,
-        operator: PublicKey,
-        op: &LedgerOperation,
-        prev: [u8; 32],
-    ) -> SignedLedgerUpdate {
-        let message = op.tlv_encode();
-        let mut u = SignedLedgerUpdate {
-            message,
-            message_type: 0x8001,
-            operator_id: operator,
-            ledger_id: [7u8; 32],
-            sequence_number: seq,
-            previous_hash: prev,
-            content_hash: [0u8; 32],
-            block_height: 100 + seq as u32,
-            block_hash: [0u8; 32],
-            operator_signature: [seq as u8 + 1; 64],
-            cosignatures: Vec::new(),
-        };
-        u.content_hash = u.compute_hash();
-        u
-    }
-
-    fn credit(n: u8, amount: u64) -> LedgerOperation {
-        LedgerOperation::OnchainCredit {
-            txid: [n; 32],
-            vout: 0,
-            deposit_id: [0xAB; 16],
-            amount,
-            funding_address: "bcrt1qfund".to_string(),
-            commitment: None,
-        }
-    }
-
-    /// seq 0 LedgerOpen, 1 QuorumBegin, 2 DepositOpen, 3 the honest credit
-    /// (the last valid update), 4 the fraudulent credit.
-    fn ledger_c() -> (PublicKey, Vec<SignedLedgerUpdate>) {
-        let operator = pk(1);
-        let ops = [
-            LedgerOperation::LedgerOpen {
-                operator_id: operator,
-                reserves_id: "bcrt1qreserves".to_string(),
-                genesis_block: 0,
-                reserves_amount: RESERVES,
-                collateral_amount: COLLATERAL,
-                protocol_version: None,
-            },
-            LedgerOperation::QuorumBegin {
-                exit_cutoff_height: None,
-                exit_outputs: Vec::new(),
-                splice_in_outpoint: None,
-                splice_in_amount: None,
-                reference_feerate: None,
-                dormancy_outputs: Vec::new(),
-                migration_manifest: Vec::new(),
-                migration_receiver: None,
-                migration_vout: None,
-                consumed_notice: None,
-                rotation_rungs: vec![],
-                max_op_expiry_blocks: None,
-                reserves_id: "bcrt1qreserves".to_string(),
-                spending_txid: [0; 32],
-                new_outpoint_txid: [1; 32],
-                new_outpoint_vout: 0,
-                amount: RESERVES,
-                quorum_expiry: 1_000_000,
-                ledger_hash: [0; 32],
-                quorum_members: vec![QuorumMemberRef::pubkey_only(pk(2))],
-                collateral_amount: COLLATERAL,
-                protocol_version: Some("cltv-offset-v2".to_string()),
-                collateral_return: None,
-                quorum_standbys: Vec::new(),
-            },
-            LedgerOperation::DepositOpen {
-                deposit_id: [0xAB; 16],
-                descriptor: "wpkh(deadbeef)".to_string(),
-                fees: None,
-                transfer_fees: None,
-                payment_hash: None,
-                invoice: None,
-                cosigner_guarantee_signature: None,
-                receive_requires_sig: false,
-                fee_change_after_blocks: None,
-                fee_change_notice_blocks: None,
-                fee_change_limit_bps: None,
-                commitment: None,
-            },
-            credit(1, HONEST),
-            credit(2, FRAUD),
-        ];
-        let mut chain = Vec::new();
-        let mut prev = [0u8; 32];
-        for (seq, op) in ops.iter().enumerate() {
-            let u = signed(seq as u64, operator, op, prev);
-            prev = u.chain_hash();
-            chain.push(u);
-        }
-        (operator, chain)
-    }
-
-    /// The base replica's state: it applies the non-conforming update too
-    /// (`LedgerActor::apply_inbound` logs the violations and applies).
-    fn base_state(operator: PublicKey, chain: &[SignedLedgerUpdate]) -> LedgerState {
-        use deposits_core::TlvDecode;
-        let mut state = LedgerState::new(operator, String::new(), 0);
-        for u in chain {
-            state.apply_update_in_place(u).unwrap();
-        }
-        state
-    }
-
-    fn required(obligations: u64) -> u64 {
-        compute_required_replacement_sats(
-            obligations,
-            COLLATERAL,
-            RESERVES,
-            &CollateralPolicy::default(),
-        )
-        .unwrap()
-    }
-
-    #[test]
-    fn fork_state_is_the_fork_point_not_the_faulted_base() {
-        let (operator, chain) = ledger_c();
-        let base = base_state(operator, &chain);
-        assert_eq!(base.total_deposit_balance(), HONEST + FRAUD);
-
-        let fork = fork_state_at(&base, &chain, LVS).unwrap();
-        assert_eq!(fork.total_deposit_balance(), HONEST);
-        assert_eq!(
-            fork.fold_deposit_balance(),
-            HONEST,
-            "cache matches the deposits map"
-        );
-        assert_eq!(fork.sequence, LVS);
-        assert_eq!(fork.chain_tip_hash, chain[LVS as usize].chain_hash());
-        assert_eq!(
-            (fork.collateral_amount, fork.reserves_amount),
-            (COLLATERAL, RESERVES)
-        );
-        assert_eq!(fork.quorum_begin_sequence, Some(1));
-    }
-
-    #[test]
-    fn required_collateral_uses_obligations_at_the_fork_point() {
-        let (operator, chain) = ledger_c();
-        let base = base_state(operator, &chain);
-        let fork = fork_state_at(&base, &chain, LVS).unwrap();
-
-        // 480,000,000 msat × 1.5 / 1000 + 5,000: what cl pledged against.
-        let at_fork = required(fork.total_deposit_balance());
-        assert_eq!(at_fork, 725_000);
-        // The faulted tip would demand 60,725,000; the old fork rebuild
-        // (clone of the base, deposits cleared, cached total NOT cleared,
-        // prefix replayed on top) demanded 61,445,000, the logged figure.
-        assert_eq!(required(base.total_deposit_balance()), 60_725_000);
-        assert_eq!(required(HONEST + FRAUD + HONEST), 61_445_000);
-        assert!(at_fork < required(base.total_deposit_balance()));
-    }
-
-    #[test]
-    fn fork_state_ignores_the_callers_current_state() {
-        // Whatever the base replica holds (here a cached total the replay
-        // must not add to), the rebuild starts fresh.
-        let (operator, chain) = ledger_c();
-        let mut base = base_state(operator, &chain);
-        base.total_deposit_balance = u64::MAX / 2;
-        base.fees_accumulated = 12345;
-        let fork = fork_state_at(&base, &chain[..=LVS as usize], LVS).unwrap();
-        assert_eq!(fork.total_deposit_balance(), HONEST);
-        assert_eq!(fork.fees_accumulated, 0);
-    }
-
-    #[test]
-    fn fork_state_needs_genesis() {
-        let (operator, chain) = ledger_c();
-        let base = base_state(operator, &chain);
-        assert!(fork_state_at(&base, &chain[1..], LVS).is_none());
-    }
-
-    #[test]
-    fn cosigner_basis_is_the_fork_point_and_agrees_with_the_armer() {
-        // fixtures that open with an update not deriving their ledger id (custody::SYNTHETIC_ORIGIN)
-        deposits_core::custody::SYNTHETIC_ORIGIN.store(true, std::sync::atomic::Ordering::Relaxed);
-        let (operator, mut chain) = ledger_c();
-        // A disputant's fork-branch updates past lvs are on the relay too.
-        let disputant = pk(3);
-        chain.push(signed(LVS + 1, disputant, &credit(9, FRAUD), [9; 32]));
-        chain.sort_by_key(|u| (u.sequence_number, u.operator_id));
-
-        let basis = collateral_basis_at(&chain, LVS).unwrap();
-        assert_eq!(basis.obligations_msat, HONEST);
-        assert_eq!(
-            (
-                basis.qb_collateral_msat,
-                basis.qb_reserves_msat,
-                basis.qb_seq
-            ),
-            (COLLATERAL, RESERVES, 1)
-        );
-        let policy = CollateralPolicy::default();
-        assert_eq!(basis.required_sats(&policy), Some(725_000));
-
-        // Armer and cosigner size the bond the same way.
-        let base = base_state(
-            operator,
-            &chain
-                .iter()
-                .filter(|u| u.operator_id == operator)
-                .cloned()
-                .collect::<Vec<_>>(),
-        );
-        let fork = fork_state_at(
-            &base,
-            &chain
-                .iter()
-                .filter(|u| u.operator_id == operator)
-                .cloned()
-                .collect::<Vec<_>>(),
-            LVS,
-        )
-        .unwrap();
-        assert_eq!(
-            compute_required_replacement_sats(
-                fork.total_deposit_balance(),
-                fork.collateral_amount,
-                fork.reserves_amount,
-                &policy
-            ),
-            basis.required_sats(&policy)
-        );
-
-        // At the faulted tip the basis would include the fraud.
-        let tip = collateral_basis_at(&chain, LVS + 1).unwrap();
-        assert_eq!(tip.obligations_msat, HONEST + FRAUD);
-    }
-
-    #[test]
-    fn cosigner_basis_refuses_without_a_quorum_begin() {
-        let (operator, chain) = ledger_c();
-        assert!(collateral_basis_at(&chain, 0).is_err());
-    }
-}
-
 /// Broadcasts that verified here, by proof hash, as their DEP-06 JSON form: the grounds a
 /// `DisputeEnter` acting on one carries (DEP-02 TLV 345). One node per process.
 fn known_broadcasts() -> &'static std::sync::Mutex<std::collections::HashMap<[u8; 32], String>> {
@@ -4073,73 +3361,6 @@ pub(crate) fn remember_broadcast(b: &deposits_core::fraud::FraudBroadcast) {
 /// The broadcast whose proof hash is `h`, if one verified here.
 pub(crate) fn known_broadcast_json(h: &[u8; 32]) -> Option<String> {
     known_broadcasts().lock().unwrap().get(h).cloned()
-}
-
-impl crate::node::Node {
-    /// Every disputant's grounds in the current dispute (DEP-03 §Grounded arms): an expiry
-    /// ground, none, or its carried proof verified as a received proof is. A proof whose
-    /// evidence this node does not hold is `Unknown`, never a verdict.
-    pub(crate) async fn grounds_verdicts(
-        &self,
-        updates: &[deposits_core::SignedLedgerUpdate],
-    ) -> crate::node::armers::GroundsVerdicts {
-        use crate::node::armers::{dispute_enter_grounds, GroundsClass, GroundsVerdicts, Verdict};
-        let mut judged = Vec::new();
-        for (k, reason, class) in dispute_enter_grounds(updates) {
-            let v = match class {
-                GroundsClass::Expiry => (Verdict::Grounded, "an expiry ground".to_string()),
-                GroundsClass::Ungrounded(w) => (Verdict::Ungrounded, w),
-                #[cfg(test)]
-                GroundsClass::Verify(..)
-                    if super::named_dispute_tests::holds_the_evidence(&self.node_id, updates) =>
-                {
-                    (Verdict::Grounded, "its proof verifies".to_string())
-                }
-                GroundsClass::Verify(b, lvs) => match self.verify_fraud_grounds(&b, lvs).await {
-                    Ok(()) => (Verdict::Grounded, "its proof verifies".to_string()),
-                    Err(e) if self.grounds_unjudged(&b.proof, &e) => (Verdict::Unknown, e),
-                    Err(e) => (
-                        Verdict::Ungrounded,
-                        format!("its proof does not verify: {e}"),
-                    ),
-                },
-            };
-            judged.push((k, reason, v));
-        }
-        GroundsVerdicts::from_judged(updates, judged)
-    }
-
-    /// Whether `e`, the failure of a `DisputeEnter`'s proof here, is no verdict on it: what it rests
-    /// on is not held, or not held far enough (DEP-06 §Judging a proof, as for a received one).
-    pub(crate) fn grounds_unjudged(
-        &self,
-        proof: &deposits_core::fraud::FraudProof,
-        e: &str,
-    ) -> bool {
-        // a vault spend's chain is read, and measured, where it is verified
-        let spend = matches!(
-            proof.evidence,
-            deposits_core::fraud::FraudEvidence::UnauthorizedVaultSpend { .. }
-        );
-        e.contains("not available")
-            || deposits_core::fraud::is_no_verdict(e)
-            || deposits_core::acceptance::is_not_vouched(e)
-            || !spend
-                && !super::parked_proofs::unmet_needs(&proof.history_needs(), |l| {
-                    self.replica_tip(l)
-                })
-                .is_empty()
-    }
-
-    /// The lottery's recovery voters and threshold, judged with this node's grounds verdicts
-    /// ([`crate::node::armers::lottery_voters_with`]).
-    pub(crate) async fn lottery_voters(
-        &self,
-        updates: &[deposits_core::SignedLedgerUpdate],
-    ) -> Option<(Vec<bitcoin::secp256k1::XOnlyPublicKey>, usize)> {
-        let grounds = Box::pin(self.grounds_verdicts(updates)).await;
-        crate::node::armers::lottery_voters_with(updates, &grounds)
-    }
 }
 
 #[cfg(test)]
@@ -4318,10 +3539,12 @@ impl Node {
                                 <deposits_core::messages::LedgerOperation as deposits_core::TlvDecode>::tlv_decode(&u.message).ok()
                             })
                             .is_some_and(|op| match op {
+                                // DEP-23: a standby holds a key of the vault too.
                                 deposits_core::messages::LedgerOperation::QuorumBegin {
                                     quorum_members,
+                                    quorum_standbys,
                                     ..
-                                } => quorum_members.iter().any(|m| self.is_me(&m.pubkey)),
+                                } => quorum_members.iter().chain(&quorum_standbys).any(|m| self.is_me(&m.pubkey)),
                                 _ => false,
                             })
                     });
@@ -4336,12 +3559,6 @@ impl Node {
                 AtStart::JudgeOnly("we were no member of the quorum it was signed under")
             } else if start > seq {
                 AtStart::ProveOnly("its custody has changed since")
-            } else if self.lottery_completed(&f.ledger_id) {
-                AtStart::ProveOnly("its lottery is over")
-            } else if self.dispute_vault_spent(&f.ledger_id, seq.saturating_sub(1)).await
-                == Some(true)
-            {
-                AtStart::ProveOnly("its vault is spent")
             } else {
                 AtStart::Dispute
             };
@@ -4514,10 +3731,10 @@ impl Node {
             }
             if !arm {
             } else if let Err(e) = node
-                .auto_arm_for_dispute_on_proof(
+                .hold_removal_grounds_on_proof(
                     &ledger_id,
                     last_valid,
-                    ncu.proof.proof_hash(),
+                    ncu.proof.same_fault(),
                     "non_conforming_update",
                 )
                 .await
@@ -4567,5 +3784,37 @@ fn ncu_of(ledger_id: &str, fault: &deposits_core::types::SignedLedgerUpdate) -> 
         },
         embedding: None,
         causal_chain: Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod equivocation_detect_vector {
+    use super::inbound_equivocates;
+    use deposits_core::tlv::TlvDecode;
+    use deposits_core::types::SignedLedgerUpdate;
+
+    /// `equivocation_detect.json` (shared with cl-deposits and the spec): whether a held update and
+    /// an incoming one at the same slot are the operator double-signing it.
+    #[test]
+    fn detection_matches_the_shared_vector() {
+        let v: serde_json::Value =
+            serde_json::from_str(include_str!("../../tests/vectors/equivocation_detect.json"))
+                .unwrap();
+        let dec = |h: &str| SignedLedgerUpdate::tlv_decode(&hex::decode(h).unwrap()).unwrap();
+        let mut n = 0;
+        for c in v["cases"].as_array().unwrap() {
+            let (a, b) = (
+                dec(c["ours"].as_str().unwrap()),
+                dec(c["incoming"].as_str().unwrap()),
+            );
+            assert_eq!(
+                inbound_equivocates(&a, &b),
+                c["equivocation"].as_bool().unwrap(),
+                "equivocation_detect: {}",
+                c["name"]
+            );
+            n += 1;
+        }
+        assert_eq!(n, 13);
     }
 }

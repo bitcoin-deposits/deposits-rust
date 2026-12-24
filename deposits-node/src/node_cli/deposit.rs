@@ -813,8 +813,8 @@ async fn deposit_verify_custodian(args: &[String]) -> Result<(), Box<dyn std::er
     // of a stranger's own answers was printed as the verified custodian. The ledger's chain names it.
     println!("Reading the ledger's chain for its custodian...");
     println!("  Ledger: {}...", &ledger_id[..16.min(ledger_id.len())]);
-    let client = super::recovery::get_or_create_client(&relay_url).await?;
-    let read = super::recovery::ledger_standing(&client, &ledger_id).await;
+    let client = super::nostr_commands::get_or_create_client(&relay_url).await?;
+    let read = super::nostr_commands::ledger_standing(&client, &ledger_id).await;
     client.disconnect().await.ok();
     match read {
         Ok(read) if read.open_end.is_none() && read.disputers.is_empty() => {

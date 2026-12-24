@@ -282,19 +282,6 @@ impl Node {
                 let _ = std::fs::remove_file(&p.path);
                 continue;
             }
-            // A fork's pass may have signed several (members, arm; acquire, residue) and its
-            // pending file names the last: publish its whole own tail, in order, as saved.
-            if p.key.len() > 64 {
-                if self.publish_fork(&p.key).await.is_ok() {
-                    tracing::warn!(
-                        "write-ahead: published saved fork {} through seq {} (killed before its publish)",
-                        &p.key[..16.min(p.key.len())],
-                        p.update.sequence_number
-                    );
-                    sent += 1;
-                }
-                continue;
-            }
             match self.nostr.broadcast_ledger_update(&p.update).await {
                 Ok(_) => {
                     tracing::warn!(
@@ -369,53 +356,6 @@ mod tests {
         };
         y.content_hash = y.compute_hash();
         y
-    }
-
-    /// cl's restart gate, in Rust: ref6's armed fork signs its yield, writes it ahead, and is
-    /// KILLED before the broadcast. The restart holds it, publishes exactly those bytes once,
-    /// and leaves nothing pending; the store never accepts a second, different update there.
-    #[test]
-    fn killed_between_the_save_and_the_publish_the_restart_publishes_the_saved_bytes() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/vectors/ref6_armed_fork.jsonl");
-        let ledger = DepositsHandler::load_single_ledger_from_jsonl(KEY, &src).unwrap();
-        let tip = ledger.history.last().unwrap().clone();
-        let y = yield_on(&tip, tip.block_height + 3);
-        {
-            let h = handler(dir.path());
-            h.ledgers.lock().unwrap().insert(KEY.into(), std::sync::Arc::new(std::sync::RwLock::new(ledger)));
-            h.persist_ledger_durable(KEY, true).unwrap();
-            // Write-ahead (as withdraw_dispute): the pending file, then the record, fsync'd.
-            write_pending(dir.path(), KEY, &y, true).unwrap();
-            assert_eq!(
-                h.commit_self_authored_update(KEY, &LedgerOperation::dispute_yield(), y.clone(), y.block_height),
-                Ok(true)
-            );
-            // KILLED: no broadcast, nothing removed.
-        }
-        let published: Vec<SignedLedgerUpdate> = {
-            let h = handler(dir.path());
-            let arc = h.ledgers.lock().unwrap().get(KEY).cloned().expect("the fork reloads");
-            let history = arc.read().unwrap().history.clone();
-            assert_eq!(history.last(), Some(&y), "the saved yield is the tip after the restart");
-            assert!(
-                crate::node::yield_backfill::armed_round1_tip(&history, &tip.operator_id).is_none(),
-                "not an armed tip: nothing will sign at that seq again"
-            );
-            let pending = scan_pending(dir.path());
-            assert_eq!(pending.len(), 1, "one update saved and not published");
-            // The start pass: publish what the ledger holds, as held.
-            let mut out = Vec::new();
-            for p in pending {
-                assert!(pending_held(Some(&history), &p.update));
-                out.push(p.update.clone());
-                std::fs::remove_file(&p.path).unwrap();
-            }
-            out
-        };
-        assert_eq!(published, vec![y.clone()], "published once, the saved bytes, not a re-signing");
-        assert!(scan_pending(dir.path()).is_empty(), "nothing left pending");
-        assert!(scan_pending(dir.path()).is_empty(), "a second start publishes nothing more");
     }
 
     /// A pending file whose update the ledger does not hold was never saved, so never left this

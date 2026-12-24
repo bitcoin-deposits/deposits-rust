@@ -3,7 +3,7 @@
 //! bounded, counted on the ledger itself, so a restart forgets nothing. Shared with cl's
 //! `consent-verdict`; vector `consent_bounds.json`.
 
-use super::acquire_binding::qb_vault;
+use deposits_core::custody::vault_outpoints as qb_vault;
 use super::*;
 use deposits_core::messages::LedgerOperation;
 use deposits_core::vault_spend::{op_is, QUORUM_BEGIN};

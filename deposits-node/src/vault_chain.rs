@@ -749,3 +749,104 @@ impl ChainView for BitcoinChain {
             .map_err(|e| e.to_string())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bitcoin::secp256k1::{Keypair, Message, Secp256k1, SecretKey};
+
+    fn chain() -> BitcoinChain {
+        // No call below reaches the backend: a vault's moves and signatures need no chain.
+        BitcoinChain::new(
+            Network::Regtest,
+            Arc::new(crate::esplora_backend::EsploraBackend::new("http://127.0.0.1:9")),
+        )
+    }
+
+    fn keypair(i: u8) -> Keypair {
+        Keypair::from_secret_key(&Secp256k1::new(), &SecretKey::from_slice(&[i; 32]).unwrap())
+    }
+
+    fn sign_with(kp: Keypair) -> impl Fn(&[u8; 32]) -> Result<Vec<u8>, String> {
+        move |h| {
+            let secp = Secp256k1::new();
+            Ok(secp
+                .sign_schnorr_no_aux_rand(&Message::from_digest(*h), &kp)
+                .serialize()
+                .to_vec())
+        }
+    }
+
+    /// A rotation through the trait alone, as the node drives it: the vault of five keys, the
+    /// rungs, three keys' signatures gathered one by one, the assembled move.
+    #[test]
+    fn a_rotation_is_built_signed_and_verified_through_the_trait() {
+        let c = chain();
+        let kps: Vec<Keypair> = (1..=5).map(keypair).collect();
+        let keys: Vec<PublicKey> = kps.iter().map(|k| k.public_key()).collect();
+        let seats = |hash: u8| Seats {
+            members: &keys[..3],
+            standbys: &keys[3..],
+            ledger_hash: [hash; 32],
+        };
+        let old = c.make_vault(&seats(7)).unwrap();
+        let new = c.make_vault(&seats(8)).unwrap();
+        assert_eq!((old.keys.len(), old.threshold), (5, 3));
+        assert_ne!(old.destination, new.destination);
+        assert!(c.vault_named(&old, &old.reserves_id) && !c.vault_named(&old, &new.reserves_id));
+
+        let vault = Outpoint {
+            txid: [9; 32],
+            vout: 0,
+        };
+        let amount = 50_000_000;
+        let rungs = c
+            .rotation_rungs(&RotationSpec {
+                vault: vault.clone(),
+                vault_amount: amount,
+                voters: 5,
+                feerate: 2,
+                new_vault: &new,
+                extras: &[],
+                splice: None,
+                anchor: [3; 32],
+                collateral_msats: 30_000_000_000,
+                max_rungs: c.max_rungs(),
+            })
+            .unwrap();
+        assert!(!rungs.is_empty() && rungs.len() <= c.max_rungs());
+        let spent = c.spent_outputs(&old, &vault.txid, amount, None).unwrap();
+        let rung = &rungs[0];
+        assert!(c.unrelayable(rung).is_none());
+        assert_eq!(c.spend_anchor(rung, None), Some([3; 32]));
+        assert!(c.vault_value(rung, &new).unwrap() < amount);
+
+        let mut signatures = Vec::new();
+        for kp in &kps[..3] {
+            let key = c.chain_key(&kp.public_key()).unwrap();
+            let sig = c.sign_rung(rung, 0, &spent, &old, &sign_with(*kp)).unwrap();
+            assert!(c.verify_rung(rung, 0, &spent, &old, &key, &sig));
+            let other = c.chain_key(&kps[4].public_key()).unwrap();
+            assert!(!c.verify_rung(rung, 0, &spent, &old, &other, &sig));
+            signatures.push((key, sig));
+        }
+        // two signatures are no move of a vault of five
+        let short = c.assemble(rung, 0, &old, &signatures[..2]);
+        assert!(short.is_err() || c.verify_move(&short.unwrap(), &spent).is_err());
+        let signed = c.assemble(rung, 0, &old, &signatures).unwrap();
+        c.verify_move(&signed, &spent).unwrap();
+        assert_eq!(c.tx_id(&signed).unwrap(), c.tx_id(rung).unwrap());
+        assert_eq!(
+            c.tx_unsigned_bytes(&signed).unwrap(),
+            c.tx_unsigned_bytes(rung).unwrap()
+        );
+        let mut signers = c.spend_signers(&signed, 0, &old).unwrap();
+        let mut expected: Vec<ChainKey> = signatures.iter().map(|(k, _)| k.clone()).collect();
+        signers.sort_by(|a, b| a.0.cmp(&b.0));
+        expected.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(signers, expected);
+        // signed for another vault's output, it is no spend of this one
+        let wrong = c.spent_outputs(&new, &vault.txid, amount, None).unwrap();
+        assert!(c.verify_move(&signed, &wrong).is_err());
+    }
+}

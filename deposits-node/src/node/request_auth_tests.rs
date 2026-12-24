@@ -618,59 +618,6 @@ async fn a_dispute_notice_is_no_ground() {
     );
 }
 
-/// DEP-06 Phase 3: our preimage waits for a confirmed confiscation, whoever asks for it.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn nobody_asks_our_lottery_preimage_out_of_us() {
-    let net = TestNet::new(100).await;
-    let mut op = net.node(1).await;
-    let c = Chain::open(&op.kp, "bcrt1qopen", RES, RES);
-    let id = hex::encode(c.id);
-    op.hold(&c);
-    std::fs::write(
-        op.node
-            .data_dir
-            .join(format!("lottery_preimage_{}.hex", &id[..16])),
-        "44".repeat(20),
-    )
-    .unwrap();
-    op.start().await;
-    let stranger = SecretKey::from_slice(&[0x51; 32]).unwrap();
-    let r = ask(
-        &net,
-        &stranger,
-        &id,
-        "lottery_reveal",
-        serde_json::json!({"ledger_id": id, "preimage": "55".repeat(20)}),
-        15,
-    )
-    .await
-    .unwrap();
-    assert!(r.success);
-    assert!(
-        !op.node.have_revealed_lottery(&id).await,
-        "a stranger's request published our preimage"
-    );
-    // Theirs is kept for the claim, and junk cannot fill our memory.
-    for i in 0..300u32 {
-        let params = serde_json::json!({"ledger_id": id, "preimage": format!("{i:040x}")});
-        op.node
-            .handle_ledger_request(LedgerRequest {
-                action: "lottery_reveal".into(),
-                ledger_id: id.clone(),
-                params,
-                event_id: format!("{i:064x}"),
-                sender: "51".repeat(32),
-                timestamp: now(),
-                gift_wrap_sender: None,
-                subkey_account: None,
-                subkey_attestation: None,
-                addressee: None,
-            })
-            .await;
-    }
-    assert_eq!(op.node.seen_lottery_reveals.lock().unwrap()[&id].len(), 256);
-}
-
 /// Anyone may ask for a resync; not for an unbounded number of them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn resyncs_are_bounded() {
@@ -700,25 +647,6 @@ async fn resyncs_are_bounded() {
     }
     assert_eq!(served, 64);
     assert_eq!(op.node.resync_last_broadcast.lock().unwrap().len(), 64);
-}
-
-/// The cooperative refund is for reserves that never existed: funded ones refuse, and so does not
-/// being able to tell.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_refund_is_refused_unless_the_reserves_are_seen_empty() {
-    let net = TestNet::new(100).await;
-    let op = net.node(1).await;
-    let addr = |k: &Keypair| {
-        bitcoin::Address::p2wpkh(
-            &bitcoin::CompressedPublicKey(k.public_key()),
-            bitcoin::Network::Regtest,
-        )
-    };
-    net.chain.fund(addr(&kp(5)).script_pubkey(), 1000);
-    let judge = |a: String| op.node.reserves_never_funded(&a);
-    judge(addr(&kp(6)).to_string()).unwrap();
-    assert!(judge(addr(&kp(5)).to_string()).is_err());
-    assert!(judge("not an address".into()).is_err());
 }
 
 /// DEP-04's account (`v` tag) and the keys of its subkey list are hex, and hex is read without

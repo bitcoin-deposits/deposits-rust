@@ -6,7 +6,6 @@
 //! Shared with cl-deposits: vector `reader_poison.json`, gate `reader-poison`.
 use bitcoin::secp256k1::{Keypair, Message, Secp256k1, SecretKey};
 use deposits_core::{custody::Custody, SignedLedgerUpdate as U, TlvDecode, TlvEncode};
-use deposits_node::node::confiscation_rebuild::dispute_view;
 use deposits_wallet::wallet_cli::view::LedgerView;
 
 fn case(name: &str) -> (String, Vec<U>) {
@@ -49,41 +48,6 @@ fn strangers_seq0(like: &U) -> U {
         .as_ref();
     assert!(z.verify_authentic().is_ok());
     z
-}
-
-#[test]
-fn a_strangers_sequence_0_does_not_say_whose_ledger_it_is() {
-    let (id, us) = case("a ledger a member disputed and acquired");
-    let id32: [u8; 32] = hex::decode(&id).unwrap().try_into().unwrap();
-    let read = |x: &[U]| {
-        let c = Custody::of(x).unwrap();
-        (
-            c.operator(),
-            c.changed(),
-            x.iter().filter(|u| c.on_chain(u)).cloned().collect::<Vec<_>>(),
-            dispute_view(&id32, x),
-        )
-    };
-    let genuine = read(&us);
-    assert!(genuine.2.len() > 1);
-    let z = strangers_seq0(&us[0]);
-    let mut first = vec![z.clone()];
-    first.extend(us.clone());
-    let mut last = us.clone();
-    last.push(z.clone());
-    assert_eq!(read(&first), genuine, "the stranger's update first");
-    assert_eq!(read(&last), genuine, "the stranger's update last");
-    // and alone it is nobody's ledger
-    assert!(Custody::of(&[z.clone()]).is_none());
-    // a LedgerOpen copied under the stranger's signature is not the ledger's either
-    let mut copied = us[0].clone();
-    let s = Secp256k1::new();
-    let kp = Keypair::from_secret_key(&s, &SecretKey::from_slice(&[0x56; 32]).unwrap());
-    copied.operator_id = kp.public_key();
-    copied.operator_signature = *s
-        .sign_schnorr_no_aux_rand(&Message::from_digest(copied.operator_digest()), &kp)
-        .as_ref();
-    assert!(Custody::of(&[copied]).is_none());
 }
 
 /// Every copy of `u` that differs only in parity bytes and still verifies, as it comes off the

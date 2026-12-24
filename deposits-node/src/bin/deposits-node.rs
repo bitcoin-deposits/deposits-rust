@@ -17,7 +17,7 @@ use tikv_jemallocator::Jemalloc;
 static GLOBAL: Jemalloc = Jemalloc;
 
 use deposits_node::node_cli;
-use deposits_node::node_cli::{nostr_commands, recovery};
+use deposits_node::node_cli::nostr_commands;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // rustls 0.23+ doesn't auto-pick a CryptoProvider even when only
@@ -129,8 +129,6 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
         "lightning" | "ln" => node_cli::lightning::lightning_command(&args[2..]).await?,
         "liquidity" => node_cli::liquidity::liquidity_command(&args[2..]).await?,
         "nostr" => nostr_commands::nostr_command(&args[2..]).await?,
-        "recovery" => recovery::recovery_command(&args[2..]).await?,
-        "disputes" => node_cli::disputes::disputes_command(&args[2..]).await?,
         "archive" => node_cli::archive::archive_command(&args[2..]).await?,
         "health" => node_cli::health::health_command(&args[2..]).await?,
         "version" | "--version" | "-V" => {

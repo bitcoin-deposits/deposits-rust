@@ -1235,18 +1235,7 @@ impl Node {
 
         for snap in ledgers_to_check {
             // Trigger condition: chain tip plus threshold reaches expiry.
-            // Or at once, with exits the operator we took custody from left due (DEP-20: the
-            // acquisition's own QuorumBegin has no vault to settle them from).
-            let inherited = || {
-                let ledgers = self.handler.ledgers.lock().unwrap();
-                ledgers.get(&snap.ledger_id).is_some_and(|arc| {
-                    super::acquire_rotation::inherited_exits_due(
-                        &arc.read().unwrap().state,
-                        current_block,
-                    )
-                })
-            };
-            if current_block.saturating_add(threshold_blocks) < snap.quorum_expiry && !inherited() {
+            if current_block.saturating_add(threshold_blocks) < snap.quorum_expiry {
                 continue;
             }
             // Nobody to rotate to: no seated and no staged member (signet ref6's red-team

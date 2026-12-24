@@ -2,7 +2,7 @@
 //! deep; an operator that waits for that is never convicted for it. At mainnet's six
 //! confirmations. Mirrors cl-deposits' inspect/deposit-depth-test.lisp.
 
-use super::acquire_rotation::TEST_CONFS;
+use super::carried::TEST_CONFS;
 use super::acquisition_tests::{kp, with_vault};
 use super::offer_evidence_tests::offered;
 use super::test_net::{ops, Chain, TestNet, TestNode};

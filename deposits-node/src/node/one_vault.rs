@@ -930,8 +930,13 @@ impl super::Node {
                             embedding: None,
                             causal_chain: Vec::new(),
                         };
-                        self.verify_fraud_grounds(&broadcast)
-                            .await
+                        // Judged on the chain the removal extends: what it answers stands
+                        // at or below the update the record follows.
+                        self.verify_fraud_grounds(
+                            &broadcast,
+                            fields.sequence_number.saturating_sub(1),
+                        )
+                        .await
                             .map_err(|e| format!("a removal's {kind} proof does not verify: {e}"))?;
                     }
                 }
@@ -1090,5 +1095,114 @@ impl super::Node {
                 reason.map(|r| format!(", {r}")).unwrap_or_default(),
             );
         }
+    }
+}
+
+/// The sequence a removal on grounds at `requested` extends: never past a fault the replica
+/// followed the chain through.
+pub(crate) fn conforming_base(requested: u64, first_non_conforming: Option<u64>) -> u64 {
+    match first_non_conforming {
+        Some(fault) if fault <= requested => fault.saturating_sub(1),
+        _ => requested,
+    }
+}
+
+impl super::Node {
+    /// Hold grounds for a removal on `ledger_id` whose last conforming update is at
+    /// `last_valid_seq` (DEP-23 §5). The operator never holds grounds against its own ledger.
+    pub(crate) async fn hold_removal_grounds(
+        &self,
+        ledger_id: &str,
+        last_valid_seq: u64,
+    ) -> Result<(), crate::error::Error> {
+        self.hold_grounds(ledger_id, last_valid_seq, None, None)
+    }
+
+    /// [`Self::hold_removal_grounds`] on a verified proof.
+    pub(crate) async fn hold_removal_grounds_on_proof(
+        &self,
+        ledger_id: &str,
+        last_valid_seq: u64,
+        proof_hash: [u8; 32],
+        reason: &str,
+    ) -> Result<(), crate::error::Error> {
+        self.hold_grounds(ledger_id, last_valid_seq, Some(proof_hash), Some(reason))
+    }
+
+    /// [`Self::hold_removal_grounds`] on a quorum that lapsed at `anchor` (block hash, height).
+    pub(crate) async fn hold_removal_grounds_with_anchor(
+        &self,
+        ledger_id: &str,
+        last_valid_seq: u64,
+        anchor: Option<([u8; 32], u32)>,
+    ) -> Result<(), crate::error::Error> {
+        let reason = anchor.map(|_| "quorum_expired");
+        self.hold_grounds(ledger_id, last_valid_seq, None, reason)
+    }
+
+    fn hold_grounds(
+        &self,
+        ledger_id: &str,
+        last_valid_seq: u64,
+        proof: Option<[u8; 32]>,
+        reason: Option<&str>,
+    ) -> Result<(), crate::error::Error> {
+        if self.operates_ledger(ledger_id) {
+            return Err(crate::error::Error::Protocol(format!(
+                "no grounds held against ledger {}: we operate it",
+                &ledger_id[..16.min(ledger_id.len())]
+            )));
+        }
+        let base = conforming_base(last_valid_seq, self.handler.first_non_conforming(ledger_id));
+        self.note_removal_grounds(ledger_id, base, proof, reason);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bitcoin::secp256k1::{Secp256k1, SecretKey};
+
+    fn key(i: u8) -> PublicKey {
+        PublicKey::from_secret_key(&Secp256k1::new(), &SecretKey::from_slice(&[i; 32]).unwrap())
+    }
+
+    /// DEP-23 §5 "the recorder": the vault's keys, the removed ones left out, in the order of
+    /// SHA256(tip ‖ key). Another tip, another order; a removed key has no turn.
+    #[test]
+    fn removal_turns_are_a_permutation_of_the_keys_that_stay() {
+        let keys: Vec<PublicKey> = (1..=5).map(key).collect();
+        let mut state = LedgerState::new(key(9), String::new(), 0);
+        let member = |k: &PublicKey| -> deposits_core::types::QuorumMember {
+            serde_json::from_value(serde_json::json!({
+                "pubkey": k.serialize().to_vec(),
+                "ledger_id": "",
+            }))
+            .unwrap()
+        };
+        state.quorum_members = keys[..3].iter().map(member).collect();
+        state.quorum_standbys = keys[3..].iter().map(member).collect();
+        let removed = [keys[1]];
+        let turns = |tip: [u8; 32]| -> Vec<Option<usize>> {
+            keys.iter()
+                .map(|k| removal_turn(&state, &tip, &removed, k))
+                .collect()
+        };
+        let a = turns([1; 32]);
+        assert_eq!(a[1], None);
+        let mut places: Vec<usize> = a.iter().flatten().copied().collect();
+        places.sort_unstable();
+        assert_eq!(places, vec![0, 1, 2, 3]);
+        assert!((2..40u8).any(|t| turns([t; 32]) != a));
+        assert_eq!(removal_turn(&state, &[1; 32], &removed, &key(9)), None);
+    }
+
+    #[test]
+    fn a_removal_extends_the_update_before_the_first_fault() {
+        assert_eq!(conforming_base(6, Some(4)), 3);
+        assert_eq!(conforming_base(6, Some(9)), 6);
+        assert_eq!(conforming_base(6, None), 6);
+        assert_eq!(conforming_base(0, Some(0)), 0);
     }
 }

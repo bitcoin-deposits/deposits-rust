@@ -12,8 +12,6 @@ use deposits_core::fraud::{FraudBroadcast, FraudEvidence, FraudProof, FraudProof
 use deposits_core::messages::LedgerOperation;
 
 use super::acquisition_tests::{kp, with_vault};
-use super::armers::{GroundsVerdicts, Verdict};
-use super::confiscation_rebuild::rebuild_arm_set;
 use super::second_dispute_tests::Fixture;
 use super::test_net::{Chain, FakeChain, TestNet, TestNode};
 use crate::chain_backend::ChainOracle;
@@ -259,55 +257,6 @@ async fn a_payment_never_credited_still_convicts() {
     assert!(w.receives(&w.proof(&kp(11), paid, 9000)).await);
 }
 
-/// While the chain cannot show the payment there is no verdict: the proof is kept, a lottery
-/// cosigner holds the disputant's grounds unknown, and once the chain answers both are judged.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn what_the_chain_cannot_show_yet_is_judged_again() {
-    let w = World::new().await;
-    let paid = w.pay(9000);
-    w.net.mine(80, &[&w.m]);
-    let p = w.proof(&kp(11), paid, 9000);
-    let mut fork = w.chain.clone();
-    let last_valid_sequence = fork.updates.last().unwrap().sequence_number;
-    let body = FraudBroadcast {
-        embedding: None,
-        causal_chain: vec![],
-        proof: p.clone(),
-    };
-    fork.push(
-        &kp(12),
-        LedgerOperation::DisputeEnter {
-            last_valid_sequence,
-            reason: "uncredited_onchain_payment".into(),
-            anchor_block_hash: None,
-            anchor_block_height: None,
-            fraud_proof_hash: Some(p.proof_hash()),
-            fraud_proof: Some(serde_json::to_string(&body).unwrap()),
-        },
-        180,
-        &[],
-    );
-    let entered = kp(12).public_key();
-
-    w.net.chain.blind.store(true, Ordering::Relaxed);
-    assert!(!w.receives(&p).await);
-    assert_eq!(w.parked(), 1);
-    let g = w.m.node.grounds_verdicts(&fork.updates).await;
-    assert_eq!(g.by_key[&entered].0, Verdict::Unknown, "{g:?}");
-
-    w.net.chain.blind.store(false, Ordering::Relaxed);
-    let g = w.m.node.grounds_verdicts(&fork.updates).await;
-    assert_eq!(g.by_key[&entered].0, Verdict::Grounded, "{g:?}");
-    w.m.node
-        .parked_fraud_proofs
-        .lock()
-        .unwrap()
-        .progress_rejudge = std::time::Duration::ZERO;
-    w.m.node.rejudge_parked_fraud_proofs().await;
-    assert!(w.disputing());
-    assert_eq!(w.parked(), 0);
-}
-
 /// Copies of `b` that anybody can make, each with one thing its proof hash leaves out spoiled.
 pub(crate) fn spoiled(b: &FraudBroadcast) -> Vec<(String, FraudBroadcast)> {
     use serde_json::{json, Value};
@@ -391,127 +340,6 @@ async fn a_spoiled_copy_ends_no_proofs_wait() {
     }
     assert!(tried >= 16, "{tried}");
     assert!(lost.is_empty(), "{tried} tried, lost: {lost:#?}");
-}
-
-/// The winner of the ledger owes what its confiscation left unpaid: a payment its own chain shows,
-/// and nothing on a fork's record alone.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_winner_owes_the_payments_its_chain_shows() {
-    let w = World::new().await;
-    let paid = w.pay(9000);
-    w.net.mine(80, &[&w.m]);
-    let never = OutPoint::new(Txid::from_byte_array([0xde; 32]), 0);
-    let conf = Transaction {
-        version: bitcoin::transaction::Version::TWO,
-        lock_time: bitcoin::absolute::LockTime::ZERO,
-        input: vec![],
-        output: vec![bitcoin::TxOut {
-            value: bitcoin::Amount::from_sat(1000),
-            script_pubkey: w.m.script(),
-        }],
-    };
-    let conf = w.net.chain.confirm(conf);
-    let mut won = w.chain.clone();
-    let record = |p: FraudProof| LedgerOperation::ObligationRecord {
-        source_notice_update: None,
-        source_qb_update: None,
-        uncredited_proof: Some(serde_json::to_vec(&p).unwrap()),
-    };
-    for op in [
-        LedgerOperation::DisputeEnter {
-            last_valid_sequence: won.updates.last().unwrap().sequence_number,
-            reason: "quorum_expired".into(),
-            anchor_block_hash: None,
-            anchor_block_height: None,
-            fraud_proof_hash: None,
-            fraud_proof: None,
-        },
-        record(w.proof(&kp(11), never, 5000)),
-        record(w.proof(&kp(11), paid, 9000)),
-        LedgerOperation::DisputeArmed {
-            armed_block: 180,
-            commitment_hash: [1; 20],
-            target_reserves: "t".into(),
-            replacement_collateral: None,
-            rearm_round: None,
-        },
-        LedgerOperation::DisputeAcquire {
-            new_custodian: w.m.pk(),
-            claim_txid: [3; 32],
-            new_reserves_address: "bcrt1qclaim".into(),
-            confiscation_txid: Some(conf.to_byte_array()),
-        },
-    ] {
-        won.push(&w.m.kp, op, 180, &[]);
-    }
-    w.m.hold(&won);
-    let id = hex::encode(won.id);
-    let (owed, _) = w.m.node.residue_owed(&id).await.unwrap().unwrap();
-    match &owed.items[..] {
-        [super::residue::Item {
-            msats: 9_000_000,
-            duty: true,
-            kind: super::residue::ItemKind::Payment { out, .. },
-        }] => assert_eq!(*out, paid),
-        _ => panic!("{owed:?}"),
-    }
-}
-
-/// `offer_confiscation.json`: three payments proven uncredited, two of them to one deposit, on a
-/// ledger that never accepted a migration. cl-deposits' confiscation, byte for byte.
-#[test]
-fn the_confiscation_pays_what_the_chain_shows_was_paid() {
-    let f = Fixture::of(
-        serde_json::from_str(include_str!(
-            "../../../deposits-core/tests/vectors/offer_confiscation.json"
-        ))
-        .unwrap(),
-    );
-    let d = &f.v["dispute"];
-    let lid: [u8; 32] = hex::decode(f.v["ledger_id"].as_str().unwrap())
-        .unwrap()
-        .try_into()
-        .unwrap();
-    let tx: Transaction =
-        deserialize(&hex::decode(d["confiscation"].as_str().unwrap()).unwrap()).unwrap();
-    assert_eq!(
-        tx.compute_txid().to_string(),
-        d["landed"]["txid"].as_str().unwrap()
-    );
-    let landed = d["landed"]["height"].as_u64().unwrap() as u32;
-    let chain = f.at(landed);
-    let ups = f.then("dispute");
-    let grounds = GroundsVerdicts::with_verifier(&ups, |b| {
-        let mut base: Vec<_> = ups.clone();
-        base.retain(|u| u.sequence_number <= d["fork_point"].as_u64().unwrap());
-        match deposits_core::fraud::verify_uncredited_onchain(&b.proof, &base, &ChainOracle(&chain))
-        {
-            Ok(_) => (Verdict::Grounded, String::new()),
-            Err(e) => (Verdict::Ungrounded, e),
-        }
-    });
-    let rebuild = |t: &Transaction| {
-        rebuild_arm_set(
-            &chain,
-            &lid,
-            &ups,
-            Network::Signet,
-            t,
-            Some(landed),
-            &grounds,
-        )
-    };
-    let mut armers: Vec<String> = rebuild(&tx)
-        .expect("the same bytes")
-        .iter()
-        .map(|(k, ..)| k.x_only_public_key().0.to_string())
-        .collect();
-    armers.sort();
-    let want: Vec<String> = serde_json::from_value(d["armers"].clone()).unwrap();
-    assert_eq!(armers, want);
-    let mut short = tx.clone();
-    short.output[1].value -= bitcoin::Amount::from_sat(1);
-    assert!(rebuild(&short).is_err(), "a payment a sat short");
 }
 
 /// A node's own offer on a ledger it operates: `max` 50 000 sats, `min` 1 000, deadline 110.
@@ -942,73 +770,6 @@ async fn a_payment_named_as_the_watch_reads_it_is_credited_once() {
             again(vout + 1, &open.to_string())
         ]))
         .is_some());
-}
-
-/// One uncredited payment, its proof on the relays under both forms of the accused's key (DEP-06
-/// "The accused is a party, not 33 bytes"), the form that is not as made heard first, and once more
-/// with its txid in capitals, which is no proof (DEP-06 "Hex in a proof is lower-case": read as one
-/// it was a second record of the payment): one `DisputeEnter`, one `ObligationRecord`, one arm.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn one_payment_proven_in_every_form_is_owed_once() {
-    let mut w = World::new().await;
-    w.net.chain.fund(w.m.script(), 1_000_000_000);
-    let paid = w.pay(9000);
-    w.net.mine(80, &[&w.m]);
-    let made = w.proof(&kp(11), paid, 9000);
-    let mut other = made.clone();
-    other.accused = {
-        let mut k = hex::decode(&made.accused).unwrap();
-        k[0] ^= 1;
-        hex::encode(k)
-    };
-    let mut capitals = made.clone();
-    if let FraudEvidence::UncreditedOnchain { txid, .. } = &mut capitals.evidence {
-        *txid = txid.to_uppercase();
-    }
-    assert_ne!(made.proof_hash(), other.proof_hash());
-    assert_eq!(made.same_fault(), other.same_fault());
-
-    w.m.start().await;
-    let stranger = crate::nostr::NostrTransport::new(kp(81).secret_key(), vec![w.net.relay.clone()])
-        .await
-        .unwrap();
-    for p in [&other, &capitals, &made] {
-        let b = FraudBroadcast { embedding: None, causal_chain: vec![], proof: p.clone() };
-        stranger.broadcast_fraud_proof(&b).await.unwrap();
-    }
-    assert!(w.receives(&other).await, "the member disputes on the other form of the accused");
-    let text = serde_json::to_string(&capitals).unwrap();
-    let read = serde_json::from_str::<FraudProof>(&text);
-    assert!(read.is_err_and(|e| e.to_string().contains(deposits_core::fraud::UPPER_CASE_HEX)));
-    for p in [&made, &other, &made] {
-        w.m.node.auto_rearm_disputes().await;
-        w.net.mine(1, &[&w.m]);
-        w.receives(p).await;
-    }
-    let id = hex::encode(w.chain.id);
-    let forks: Vec<String> = {
-        let ledgers = w.m.node.handler.ledgers.lock().unwrap();
-        ledgers.keys().filter(|k| k.starts_with(&id) && **k != id).cloned().collect()
-    };
-    assert_eq!(forks.len(), 1, "one fork");
-    let count = |want: fn(&LedgerOperation) -> bool| {
-        use deposits_core::TlvDecode;
-        w.m.ledger(&forks[0])
-            .history
-            .iter()
-            .filter(|u| u.operator_id == w.m.pk())
-            .filter(|u| LedgerOperation::tlv_decode(&u.message).is_ok_and(|o| want(&o)))
-            .count()
-    };
-    assert_eq!(
-        (
-            count(|o| matches!(o, LedgerOperation::DisputeEnter { .. })),
-            count(|o| matches!(o, LedgerOperation::ObligationRecord { .. })),
-            count(|o| matches!(o, LedgerOperation::DisputeArmed { .. })),
-        ),
-        (1, 1, 1),
-        "entries, records, arms"
-    );
 }
 
 /// While the chain cannot show the payment, the proof under both forms of the accused's key waits

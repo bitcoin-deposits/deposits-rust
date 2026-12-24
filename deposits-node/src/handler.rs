@@ -899,9 +899,7 @@ impl DepositsHandler {
                     DisputeState::Normal => 3,
                     DisputeState::Tombstoned => 4,
                 };
-                let over = crate::node::dispute_era::left_behind(k, start)
-                    || crate::node::dispute_era::superseded(&ledgers, k, &self.our_node_id);
-                ((!crate::node::self_key::fork_key_is_of(k, &self.our_node_id), over, rank, k.clone()), k)
+                ((!crate::node::self_key::fork_key_is_of(k, &self.our_node_id), rank, k.clone()), k)
             })
             .min_by(|a, b| a.0.cmp(&b.0))
             .map(|(_, k)| k.clone())
@@ -3526,7 +3524,6 @@ impl DepositsHandler {
         // The chain is being replaced: the QuorumBegin remembered for it may not be on the new one.
         self.latest_quorum_begins.lock().unwrap().remove(ledger_id);
         self.old_custody_rows.lock().unwrap().remove(ledger_id);
-        crate::node::acquire_binding::forget_deep_vaults(ledger_id);
     }
 
     /// Another chain takes the place of `key`'s in memory: its next persist rewrites the log. The
@@ -6348,9 +6345,9 @@ mod tests {
         // A later flag doesn't raise it; an earlier one lowers it.
         handler.note_non_conforming(&ledger_key, 6);
         assert_eq!(handler.first_non_conforming(&ledger_key), Some(4));
-        // The replica's tip is 6; the dispute forks at 3.
+        // The replica's tip is 6; a removal extends 3.
         assert_eq!(
-            crate::node::dispute::dispute_base(6, handler.first_non_conforming(&ledger_key)),
+            crate::node::one_vault::conforming_base(6, handler.first_non_conforming(&ledger_key)),
             3
         );
         handler.note_non_conforming(&ledger_key, 2);
@@ -6435,67 +6432,6 @@ mod tests {
         assert_eq!(
             disk_seqs(&handler, &ledger_id),
             (0..252).collect::<Vec<_>>()
-        );
-    }
-
-    /// `recovery reconstruct-taproot` takes the operator, tip and quorum from
-    /// the log replayed to its tip, not from the last State row: with rows
-    /// written by volume that row can be 10k updates behind.
-    #[test]
-    fn recovery_reads_the_tip_past_the_last_state_row() {
-        let (operator, updates) = replica_past_a_fault();
-        let dir = TempDir::new().unwrap();
-        let id = hex::encode([7u8; 32]);
-        let path = dir.path().join(format!("{}.jsonl", id));
-        // A truncated history (no seq 0), so the replay starts from the log's one State row:
-        // at seq 1, with the quorum, and five updates behind the tip.
-        let quorum: Vec<PublicKey> = (11..14u8)
-            .map(|b| {
-                PublicKey::from_secret_key(
-                    &bitcoin::secp256k1::Secp256k1::new(),
-                    &SecretKey::from_slice(&[b; 32]).unwrap(),
-                )
-            })
-            .collect();
-        let mut stale = LedgerState::new(operator, "stale".into(), 100);
-        stale.sequence = 1;
-        stale.chain_tip_hash = updates[1].chain_hash();
-        stale.quorum_members = quorum
-            .iter()
-            .map(|pk| {
-                serde_json::from_value(serde_json::json!({
-                    "pubkey": pk.serialize().to_vec(),
-                    "ledger_id": "",
-                }))
-                .unwrap()
-            })
-            .collect();
-        let mut lines = vec![
-            serde_json::to_string(&LedgerLogRow::Role {
-                role: LedgerRole::Operator,
-            })
-            .unwrap(),
-            serde_json::to_string(&LedgerLogRow::State(stale.clone())).unwrap(),
-        ];
-        for u in &updates[1..] {
-            lines.push(serde_json::to_string(&LedgerLogRow::Update(u.clone())).unwrap());
-        }
-        std::fs::write(&path, lines.join("\n")).unwrap();
-
-        let (op_hex, tip_hex, members) =
-            crate::node_cli::recovery::recovery_ledger_facts(&id, &path).unwrap();
-        assert_eq!(op_hex, hex::encode(operator.serialize()));
-        let tip = updates.last().unwrap();
-        assert!(tip.sequence_number >= 5);
-        assert_eq!(tip_hex, hex::encode(tip.chain_hash()));
-        // What the State row alone says, and what the old reader returned:
-        assert_ne!(tip_hex, hex::encode(stale.chain_tip_hash));
-        assert_eq!(
-            members,
-            quorum
-                .iter()
-                .map(|pk| hex::encode(pk.serialize()))
-                .collect::<Vec<_>>()
         );
     }
 

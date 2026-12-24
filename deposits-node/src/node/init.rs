@@ -215,8 +215,6 @@ impl Node {
         // Load existing deposit offers from disk
         let deposit_offers = Self::load_deposit_offers(&config.data_dir)?;
         let relays_gone = super::relays_gone::load(&config.data_dir);
-        let kept_manifests = super::manifests::load(&config.data_dir);
-        super::rearm::load_spend_unknown(&config.data_dir);
 
         // Load existing withdrawals from disk
         let withdrawals = Self::load_withdrawals(&config.data_dir)?;
@@ -328,9 +326,6 @@ impl Node {
             consent_fetches: Mutex::new(HashMap::new()),
             stalled_joins: Mutex::new(HashMap::new()),
             joins_under_way: Mutex::new(HashMap::new()),
-            acquisition_asked: Mutex::new(HashMap::new()),
-            residue_passes: Mutex::new(HashMap::new()),
-            acquisition_answers: Mutex::new(HashMap::new()),
             cosign_semaphore: Arc::new(tokio::sync::Semaphore::new(8)),
             dispute_wakeup,
             pending_invoices: Arc::new(Mutex::new(Self::load_pending_invoices(&config.data_dir))),
@@ -391,13 +386,8 @@ impl Node {
             confiscation_ladders: Mutex::new(HashMap::new()),
             dispute_waits: Mutex::new(HashMap::new()),
             missed_proofs_handled: Mutex::new(Default::default()),
-            kept_manifests: Mutex::new(kept_manifests),
             relays_gone: Mutex::new(relays_gone),
             outbox_weeded: Mutex::new(None),
-            manifests_mended: Mutex::new(None),
-            prepared_confiscations: Mutex::new(HashMap::new()),
-            rearm: Default::default(),
-            pending_subset_claims: Mutex::new(HashMap::new()),
             wallet_sync_running: std::sync::atomic::AtomicBool::new(false),
             height_sync_running: std::sync::atomic::AtomicBool::new(false),
             stale_joined_ledgers: Mutex::new(std::collections::HashSet::new()),
@@ -406,7 +396,6 @@ impl Node {
             recent_verified_proofs: Mutex::new(Default::default()),
             pending_fork_publications: Mutex::new(std::collections::HashSet::new()),
             forks_to_look_for: Mutex::new(std::collections::HashSet::new()),
-            pending_dereliction_watches: Mutex::new(HashMap::new()),
             reported_derelictions: Mutex::new(std::collections::HashSet::new()),
             chain_health: Default::default(),
             vault_scanned: Mutex::new(None),
@@ -416,14 +405,12 @@ impl Node {
             answer_by: Mutex::new(None),
             dereliction_answered: Mutex::new(std::collections::HashMap::new()),
             reported_vault_spends: Mutex::new(std::collections::HashSet::new()),
-            owed_vault_spends: Mutex::new(std::collections::HashMap::new()),
             vault_watch_loaded: std::sync::atomic::AtomicBool::new(false),
             migrations_done: Mutex::new(std::collections::HashSet::new()),
             known_confiscation_txids: Mutex::new(std::collections::HashSet::new()),
             relay_walks: Default::default(),
             seen_lottery_reveals: Mutex::new(HashMap::new()),
             last_relay_fetch_times: Mutex::new(HashMap::new()),
-            auto_dispute_grace_blocks: super::expiry_watch::auto_dispute_grace_blocks().into(),
             last_resync_requests: Mutex::new(HashMap::new()),
             conflicts_in_hand: Mutex::new(Default::default()),
             cosign_catchup_gates: Mutex::new(HashMap::new()),

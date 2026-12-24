@@ -44,33 +44,6 @@ fn some_ledger() -> String {
     "cd".repeat(32)
 }
 
-/// Uncredited payment proofs are published by whoever paid, under a tag anyone can heap: best
-/// effort until decision 69. A relay that never finishes is asked again, then the arm and the
-/// residue go on with what came, as on merge9: no new wait.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn who_is_owed_stays_best_effort_and_waits_for_nobody() {
-    let m = node_beside(Vec::new(), |f| asks_for(f, FRAUD_PROOF)).await;
-    let from = std::time::Instant::now();
-    let got = m.node.fetch_uncredited_payment_proofs(&some_ledger(), &[]).await;
-    assert!(got.is_empty());
-    assert!(from.elapsed() < std::time::Duration::from_secs(60), "it waited {:?}", from.elapsed());
-}
-
-/// The fault that shapes a confiscation, under a ruleset whose entries need no grounds. The
-/// relay's 9101s are anyone's (best effort, decision 69); the dispute is read by its members'
-/// keys (`fetch_dispute_whole`). A node whose dispute read did not finish has no fault: the
-/// builder waits and the voter refuses, where merge9 fell through to the punitive shape. One whose
-/// 9101 read did not finish goes on to the evidence the dispute carries.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn no_fault_from_a_dispute_read_that_did_not_finish() {
-    let unread = node_beside(Vec::new(), |f| asks_for(f, UPDATE)).await;
-    let why = (unread.node.fault_evidence(&some_ledger()).await)
-        .expect_err("a fault, or none, from a dispute read that did not finish");
-    assert!(why.contains("cannot tell"), "{why}");
-    let heaped = node_beside(Vec::new(), |f| asks_for(f, FRAUD_PROOF)).await;
-    assert!(heaped.node.fault_evidence(&some_ledger()).await.is_ok());
-}
-
 fn armed_by(armer: u8, commitment: [u8; 20]) -> (Chain, SignedLedgerUpdate) {
     let mut c = Chain::open(&kp(1), "bcrt1qcutread", 0, 0);
     let arm = LedgerOperation::DisputeArmed {
@@ -101,75 +74,6 @@ fn reveal_by(armer: u8, ledger: &str, preimage: &[u8]) -> Event {
         .tag(Tag::parse(["d", &ledger[..16]]).unwrap())
         .sign_with_keys(&keys)
         .unwrap()
-}
-
-/// Who revealed. Each armer is asked for by its own key first, and when every armer's reveal is
-/// in hand the tag-wide read does not matter. Only when one is missing does it: then a tag-wide
-/// read that did not finish is no answer, not "not revealed" (a non-revealer, or anyone for it,
-/// can hold that off with one second of junk: decision 69).
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn reveals_by_author_first_and_no_answer_from_an_unheard_source() {
-    use bitcoin::hashes::{hash160, Hash};
-    let preimage = [7u8; 32];
-    let commitment = hash160::Hash::hash(&preimage).to_byte_array();
-    let (c, arm) = armed_by(11, commitment);
-    let l = hex::encode(c.id);
-    // the tag-wide reads never finish; a read by author does
-    let tag_wide = |f: &[nostr_sdk::Filter]| {
-        (asks_for(f, REVEAL) || asks_for(f, 9001) || asks_for(f, 20101))
-            && f.iter().all(|f| json(f).get("authors").is_none())
-    };
-    let m = node_beside(vec![reveal_by(11, &l, &preimage)], tag_wide).await;
-    let got = m.node.revealed_lottery_preimages(&l, &[arm.clone()]).await;
-    assert_eq!(got.unwrap(), vec![preimage.to_vec()], "the armer's own reveal, read by its key");
-    // nobody's reveal in hand, and a tag-wide read unheard
-    let m = node_beside(Vec::new(), tag_wide).await;
-    let why = (m.node.revealed_lottery_preimages(&l, &[arm]).await)
-        .expect_err("who revealed, from a source that did not finish");
-    assert!(why.contains("unheard"), "{why}");
-}
-
-/// Rows 9-12 and 16 as they stand: the dispute's update walks are tag-wide and paged by time. A
-/// stranger's 600 events in one second, on a relay that gives 500 at most: the walk steps past
-/// that second and goes on, the caller proceeds on what it has, as merge9 did; it neither waits for
-/// good nor, under a flood that cuts a page, takes the cut walk for whole without saying so.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_one_second_flood_leaves_the_update_walks_as_merge9_left_them() {
-    use base64::{engine::general_purpose::STANDARD, Engine};
-    use deposits_core::TlvEncode;
-    let (c, arm) = armed_by(11, [3; 20]);
-    let l = hex::encode(c.id);
-    let ours = |u: &SignedLedgerUpdate, at: u64| {
-        EventBuilder::new(Kind::Custom(UPDATE), STANDARD.encode(u.tlv_encode()))
-            .tag(Tag::parse(["d", &l[..16]]).unwrap())
-            .tag(Tag::parse(["n", &u.sequence_number.to_string()]).unwrap())
-            .custom_created_at(at.into())
-            .sign_with_keys(&Keys::generate())
-            .unwrap()
-    };
-    let stranger = Keys::generate();
-    let mut held: Vec<Event> = (0..600)
-        .map(|i| {
-            EventBuilder::new(Kind::Custom(UPDATE), format!("junk {i}"))
-                .tag(Tag::parse(["d", &l[..16]]).unwrap())
-                .custom_created_at(5_000.into())
-                .sign_with_keys(&stranger)
-                .unwrap()
-        })
-        .collect();
-    held.push(ours(&c.updates[0], 6_000));
-    held.push(ours(&arm, 4_000));
-    let url = spawn_small_relay(held, u64::MAX, 500).await;
-    let mut net = TestNet::new(100).await;
-    net.relay = url;
-    let m = net.node(10).await;
-    let from = std::time::Instant::now();
-    let read = m.node.fetch_ledger_updates_window(&l, &[], None).await;
-    assert!(from.elapsed() < std::time::Duration::from_secs(120), "it waited {:?}", from.elapsed());
-    assert!(read.updates.contains(&c.updates[0]), "what is newer than the flooded second");
-    assert!(read.updates.contains(&arm), "what is older: the walk stepped past the second");
-    // and the lottery's reads go on with it, as before
-    assert!(m.node.fetch_lottery_updates(&l).await.is_ok());
 }
 
 /// A whole read asks with a limit and is read past a relay's cap: a relay that gives 150 at once
@@ -249,104 +153,6 @@ fn reveal_flood(l: &str, at: u64) -> Vec<Event> {
         .collect()
 }
 
-/// A Rust daemon's own reveal is authored by its operator key (DEP-06 §Phase 3, as cl publishes
-/// it), so another node finds it by the disputant's name below a stranger's crowded second. Under
-/// the messaging key it was found by nobody's name, and the flood's capped page, called finished,
-/// made the revealer a non-revealer (the reviewer's RUN on f2c5211: "B flooded: Ok((500, false))").
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_rust_reveal_is_read_by_its_disputants_name_below_a_flood() {
-    use bitcoin::hashes::{hash160, Hash};
-    let (url, stored) = spawn_relay_that(Vec::new(), |_, _| true).await;
-    let mut net = TestNet::new(100).await;
-    net.relay = url.clone();
-    let (a, b) = (net.node(10).await, net.node(12).await);
-    let preimage = [9u8; 32];
-    let mut c = Chain::open(&kp(1), "bcrt1qcutread", 0, 0);
-    let arm = LedgerOperation::DisputeArmed {
-        armed_block: 200,
-        commitment_hash: hash160::Hash::hash(&preimage).to_byte_array(),
-        target_reserves: "bcrt1qown".into(),
-        replacement_collateral: None,
-        rearm_round: None,
-    };
-    c.push(&a.kp, arm, 200, &[]);
-    let arm = c.updates.last().unwrap().clone();
-    let l = hex::encode(c.id);
-    a.node.publish_lottery_reveal(&l, &preimage).await;
-    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-    let op_x = hex::encode(a.kp.x_only_public_key().0.serialize());
-    let authors: Vec<String> = (stored.lock().unwrap().iter())
-        .filter(|e| e.kind.as_u16() == REVEAL)
-        .map(|e| e.pubkey.to_hex())
-        .collect();
-    assert_eq!(authors, vec![op_x], "the 9106 is the operator's");
-    super::test_net::give(&url, reveal_flood(&l, nostr_sdk::Timestamp::now().as_u64() + 5));
-    let got = b.node.revealed_lottery_preimages(&l, &[arm]).await;
-    assert!(got.as_ref().is_ok_and(|v| v.contains(&preimage.to_vec())), "{got:?}");
-}
-
-/// A reveal an older daemon published under its delegate key is found by the delegate its own
-/// operator-signed advertisement names. Without that advertisement nothing binds the delegate to
-/// the disputant, and below a crowded second the answer is "unheard", never "did not reveal".
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_delegate_signed_reveal_is_read_by_the_delegate_its_ads_name() {
-    use bitcoin::hashes::{hash160, Hash};
-    let preimage = [7u8; 32];
-    let (c, arm) = armed_by(11, hash160::Hash::hash(&preimage).to_byte_array());
-    let l = hex::encode(c.id);
-    let now = nostr_sdk::Timestamp::now().as_u64();
-    let delegate = Keys::generate();
-    let content = serde_json::json!({
-        "member_pubkey": hex::encode(kp(11).public_key().serialize()),
-        "ledger_id": l, "preimage_hex": hex::encode(preimage), "signature": "00".repeat(64),
-    });
-    let real = EventBuilder::new(Kind::Custom(REVEAL), content.to_string())
-        .tag(Tag::parse(["l", &l]).unwrap())
-        .tag(Tag::parse(["d", &l[..16]]).unwrap())
-        .custom_created_at((now - 100).into())
-        .sign_with_keys(&delegate)
-        .unwrap();
-    let operator =
-        Keys::new(nostr_sdk::SecretKey::from_slice(&kp(11).secret_key().secret_bytes()).unwrap());
-    let d33 = "02".to_string() + &delegate.public_key().to_hex();
-    let ad = EventBuilder::new(
-        Kind::Custom(crate::nostr::KIND_LEDGER_ADVERTISE),
-        serde_json::json!({"ledger_id": "ef".repeat(32), "delegate_pubkey": d33}).to_string(),
-    )
-    .tag(Tag::parse(["d", &"ef".repeat(32)]).unwrap())
-    .sign_with_keys(&operator)
-    .unwrap();
-    // (its advertisement held, its reveal held): Some(found) is an answer, None "unheard"
-    for (with_ad, with_reveal, answer) in
-        // no reveal at all: "unheard" while messaging-key reveals are honoured and everyone's
-        // read is not whole (DEPOSITS_LEGACY_REVEALS; the decision itself is
-        // vectors/reveals_read.json)
-        [(true, true, Some(true)), (true, false, None), (false, true, None)]
-    {
-        let mut held = reveal_flood(&l, now - 10);
-        if with_reveal {
-            held.push(real.clone());
-        }
-        if with_ad {
-            held.push(ad.clone());
-        }
-        let m = node_beside(held, |_| false).await;
-        let got = m.node.revealed_lottery_preimages(&l, &[arm.clone()]).await;
-        match answer {
-            // the read by its names is whole: a stranger's burst under the tag decides nothing
-            Some(found) => assert!(
-                got.as_ref().is_ok_and(|v| v.contains(&preimage.to_vec()) == found),
-                "ad {with_ad}, reveal {with_reveal}: {got:?}"
-            ),
-            // no delegate known: a messaging-key reveal is only in everyone's read, not whole
-            None => {
-                let why = got.expect_err("did not reveal, from a crowded read");
-                assert!(why.contains("unheard"), "{why}");
-            }
-        }
-    }
-}
-
 /// A relay that gives fewer than asked, whatever its cap: below one crowded second, and over
 /// seconds of one event each. A page shorter than what was asked ends the read only if this relay
 /// has given more than it before; else its oldest second is asked alone and what is older read on.
@@ -395,42 +201,6 @@ async fn read_whole_does_not_assume_a_relay_cap() {
             }
         }
     }
-}
-
-/// Our own reveal is ours: under our key, signed by us, of our preimage. A stranger's 9106 naming
-/// our member key made `have_revealed_lottery` true, and `auto_reveal_preimage` never published
-/// ours (the reviewer's RUN on merge9).
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_strangers_reveal_in_our_name_does_not_stop_ours() {
-    let url = super::test_net::spawn_relay_with(Vec::new()).await;
-    let mut net = TestNet::new(100).await;
-    net.relay = url.clone();
-    let m = net.node(10).await;
-    let l = some_ledger();
-    let preimage = [5u8; 32];
-    std::fs::write(
-        m.node.data_dir.join(format!("lottery_preimage_{}.hex", &l[..16])),
-        hex::encode(preimage),
-    )
-    .unwrap();
-    for pre in [preimage.to_vec(), vec![0x55; 32]] {
-        let content = serde_json::json!({
-            "member_pubkey": hex::encode(m.node.node_id.serialize()),
-            "ledger_id": l, "preimage_hex": hex::encode(&pre), "signature": "00".repeat(64),
-        });
-        let fake = EventBuilder::new(Kind::Custom(REVEAL), content.to_string())
-            .tag(Tag::parse(["l", &l]).unwrap())
-            .tag(Tag::parse(["d", &l[..16]]).unwrap())
-            .sign_with_keys(&Keys::generate())
-            .unwrap();
-        super::test_net::give(&url, vec![fake]);
-    }
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-    assert!(!m.node.have_revealed_lottery(&l).await, "a stranger's 9106 in our name");
-    m.node.publish_lottery_reveal(&l, &preimage).await;
-    m.node.revealed_ledgers.lock().unwrap().clear();
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-    assert!(m.node.have_revealed_lottery(&l).await, "our own, read back");
 }
 
 /// A new subkey list is dated past the previous one even within one second: the relay keeps the

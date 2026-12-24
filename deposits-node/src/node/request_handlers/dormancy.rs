@@ -100,7 +100,7 @@ impl Node {
         ledger_id: &str,
         updates: Vec<deposits_core::SignedLedgerUpdate>,
     ) -> Vec<deposits_core::SignedLedgerUpdate> {
-        let settled = self.custody_settled(ledger_id, updates).await;
+        let settled = updates;
         let id = ledger_id.to_string();
         tokio::task::spawn_blocking(move || proved_chain(&settled, &id))
             .await
@@ -396,11 +396,6 @@ impl Node {
                 };
                 if let Err(e) = self.check_migration_terms(&self.complete_ledger_history(&ledger_id)) {
                     return err(e);
-                }
-                // The accept it took over may still wait for what the confiscation left (DEP-06
-                // §Residue).
-                if self.residue_held(&ledger_id) != Ok(0) {
-                    return err("the residue of its confiscation is not credited yet");
                 }
                 let hash = sha256::Hash::hash(&bytes).to_byte_array();
                 // DEP-20 §8.3: the migration pays our current vault script.

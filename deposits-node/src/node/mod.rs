@@ -459,14 +459,6 @@ struct PendingConfiscation {
     again_at: Option<u32>,
 }
 
-/// A confiscation built and signed before the tier that one signature opens.
-struct PreparedConfiscation {
-    prefix: String,
-    /// The first height at which it can be sent.
-    opens: u32,
-    rungs: Vec<bitcoin::Transaction>,
-}
-
 /// A deposits-node node
 pub struct Node {
     /// Our node ID (secp256k1 pubkey)
@@ -530,15 +522,6 @@ pub struct Node {
     pub(crate) stalled_joins: Mutex<HashMap<String, std::time::Instant>>,
     /// The ledgers we are recording a `QuorumJoin` for, or stopped waiting to, by when we began.
     pub(crate) joins_under_way: Mutex<HashMap<String, std::time::Instant>>,
-    /// DEP-06 §Phase 4: who was asked into an acquired ledger's quorum since we started, by
-    /// ledger; each is asked once before we settle for fewer.
-    pub(crate) acquisition_asked:
-        Mutex<HashMap<String, std::collections::HashSet<bitcoin::secp256k1::PublicKey>>>,
-    /// DEP-06 §Residue: the last pass over each acquired ledger's residue since we started.
-    pub(crate) residue_passes: Mutex<HashMap<String, residue::Pass>>,
-    /// Answers to the `acquisition_sign` requests in flight, by request id.
-    pub(crate) acquisition_answers:
-        Mutex<HashMap<String, tokio::sync::mpsc::UnboundedSender<serde_json::Value>>>,
 
     /// Semaphore to limit concurrent request_cosign calls.
     /// Multiple concurrent mini loops compete for shared channels (response_rx,
@@ -714,20 +697,8 @@ pub struct Node {
     dispute_waits: Mutex<HashMap<String, u64>>,
     /// The proofs (by hash) [`Node::read_missed_proofs`] has handled: its reads overlap.
     missed_proofs_handled: Mutex<std::collections::HashSet<String>>,
-    /// The arm manifests we published, on disk too, and when we last looked for them on the relays.
-    kept_manifests: Mutex<Vec<manifests::KeptManifest>>,
     relays_gone: Mutex<relays_gone::RelaysGone>,
     outbox_weeded: Mutex<Option<std::time::Instant>>,
-    manifests_mended: Mutex<Option<std::time::Instant>>,
-
-    /// Later arm rounds of the lotteries we are in.
-    rearm: rearm::RearmDriver,
-    /// Ledger id -> the spend we hold ready for the height at which one signature is enough.
-    prepared_confiscations: Mutex<HashMap<String, PreparedConfiscation>>,
-
-    /// Pending `lottery_subset_attest` requests for revealer-subset claims,
-    /// keyed by ledger id (see `lottery_recovery`).
-    pending_subset_claims: Mutex<HashMap<String, lottery_recovery::PendingSubsetClaim>>,
 
     /// A full wallet sync / block-height sync is running (spawned off the run
     /// loop: both make blocking chain-backend calls).
@@ -757,12 +728,6 @@ pub struct Node {
     /// sent again.
     forks_to_look_for: Mutex<std::collections::HashSet<String>>,
 
-    /// Punitive fraud proofs we verified and disputed, awaiting a
-    /// dereliction scan of the faulted ledger's OTHER quorum members once
-    /// their response window elapses (DEP-19 §6, see `node::dereliction`).
-    /// Keyed by the faulted ledger id.
-    pub(crate) pending_dereliction_watches: Mutex<HashMap<String, dereliction::DerelictionWatch>>,
-
     /// `(member_ledger_id, original_fraud_hash_hex)` pairs we have already
     /// broadcast a `DisputeDereliction` for, so the periodic scan never
     /// double-accuses the same member for the same ignored proof.
@@ -772,22 +737,12 @@ pub struct Node {
     chain_health: chain_health::ChainHealth,
     /// Last block the vault-spend watch has scanned (`node::vault_watch`).
     pub(crate) vault_scanned: Mutex<Option<u32>>,
-    /// How long one pass reads blocks, for the live watch and for the read-back each.
-    pub(crate) vault_scan_budget: Mutex<std::time::Duration>,
-    /// The block it scanned last, and the vault spends it has read (`node::vault_watch`).
-    pub(crate) vault_scan_marks: Mutex<crate::node::vault_watch::ScanMarks>,
     /// Migration proofs whose accused may still answer ([`accusations`]).
     pub(crate) accusations: Mutex<accusations::Accusations>,
-    /// Until when the signers of a challenged spend may answer ([`accusations`]).
-    pub(crate) answer_by: Mutex<accusations::AnswerBy>,
-    /// The ledgers we were lately accused of not disputing ([`accusations`]).
-    pub(crate) dereliction_answered: Mutex<std::collections::HashMap<String, std::time::Instant>>,
     /// Ledgers whose vault theft we already reported: once each.
     pub(crate) reported_vault_spends: Mutex<std::collections::HashSet<String>>,
     /// Thefts (`ledger:txid`) whose proofs we still owe; persisted with the scan height.
     pub(crate) vault_watch_loaded: std::sync::atomic::AtomicBool,
-    pub(crate) owed_vault_spends:
-        Mutex<std::collections::HashMap<String, crate::node::vault_watch::OwedTheft>>,
     /// DEP-20 §8.3: migrations ("ledger:seq") settled — proved against, or fully credited.
     pub(crate) migrations_done: Mutex<std::collections::HashSet<String>>,
     /// Txids of confiscations we built, which spend a vault legitimately
@@ -806,8 +761,6 @@ pub struct Node {
     /// Tracks when each ledger was last fetched from relay (30s cooldown per ledger).
     last_relay_fetch_times: Mutex<HashMap<String, std::time::Instant>>,
 
-    /// Blocks past a quorum's expiry before we dispute it ([`expiry_watch::auto_dispute_grace_blocks`]).
-    pub(crate) auto_dispute_grace_blocks: std::sync::atomic::AtomicU32,
     /// When we last asked each joined ledger's operator to publish again what we lack
     /// ([`Node::resync_due`]).
     last_resync_requests: Mutex<HashMap<String, std::time::Instant>>,
@@ -891,22 +844,16 @@ impl Node {
     const RESYNC_BATCH_CAP: usize = 500;
 }
 
-pub mod acquire_binding;
-pub mod acquire_rotation;
-pub(crate) mod acquisition_checks;
 #[cfg(test)]
 mod amount_overflow_tests;
 mod withdraw_once;
 #[cfg(test)]
 mod withdraw_once_tests;
-pub(crate) mod acquisition_rules;
-pub mod armers;
 pub mod auto_tasks;
+pub(crate) mod carried;
 pub(crate) mod chain_health;
-pub mod confiscation_rebuild;
 pub(crate) mod consent_bounds;
 pub mod coordination;
-pub mod cosign_policy;
 pub mod cosign_restage;
 #[cfg(test)]
 mod cosign_restage_tests;
@@ -921,11 +868,7 @@ mod expiry_wait_tests;
 #[cfg(test)]
 mod huge_sequence_tests;
 #[cfg(test)]
-mod flood_stall_tests;
-#[cfg(test)]
 mod named_dispute_tests;
-#[cfg(test)]
-mod outcome_queue_tests;
 #[cfg(test)]
 mod pending_ids_tests;
 #[cfg(test)]
@@ -934,11 +877,7 @@ pub(crate) mod receive_nonces;
 #[cfg(test)]
 mod count_bounds_tests;
 #[cfg(test)]
-mod recovery_command_tests;
-#[cfg(test)]
 mod deposit_depth_tests;
-#[cfg(test)]
-mod recorded_spends;
 #[cfg(test)]
 mod offer_evidence_tests;
 #[cfg(test)]
@@ -1000,50 +939,36 @@ mod ln_credit_tests;
 #[cfg(test)]
 pub(crate) mod test_net;
 pub mod cosign_rounds;
-pub mod dereliction;
-pub mod dispute;
-pub(crate) mod dispute_era;
-pub mod dispute_tip;
 pub(crate) mod early_updates;
-pub mod expiry_watch;
-pub mod fork_publish;
 #[cfg(test)]
-mod fork_support_tests;
+mod vault_keys_tests;
 pub mod heal;
 pub mod inbound;
 pub mod init;
 pub mod ledger_actor;
 pub mod ledger_queries;
 pub mod ledger_repair;
-pub mod lottery_recovery;
 pub mod main_loop;
+pub(crate) mod built_on;
+#[cfg(test)]
+mod built_on_tests;
 pub mod one_vault;
 pub mod operations;
 pub(crate) mod promise_policy;
 pub(crate) mod ln_settle;
 pub(crate) mod accusations;
 pub mod parked_proofs;
-pub mod rearm;
-pub mod residue;
 pub(crate) mod relay_walk;
-pub mod replacement_collateral;
 pub(crate) mod request_auth;
 pub mod request_handlers;
 pub mod rung_recovery;
 pub mod rung_signatures;
-pub mod vault_watch;
 pub mod write_ahead;
-#[cfg(test)]
-mod hidden_challenge_tests;
-pub(crate) mod lapse_excuse;
 mod lasting_events;
 pub mod advert_store;
-mod manifests;
 mod relays_gone;
 #[cfg(test)]
 mod advert_retract_tests;
-#[cfg(test)]
-mod manifests_tests;
 pub mod self_key;
 #[cfg(test)]
 mod self_by_x_tests;
@@ -1052,4 +977,3 @@ mod operator_restore_tests;
 mod missed;
 #[cfg(test)]
 mod missed_tests;
-pub mod yield_backfill;

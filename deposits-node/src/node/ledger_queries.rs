@@ -715,36 +715,7 @@ impl Node {
         // (set at `ledger open`, carried forward through every
         // rotation).
         let total_msats = result.amount.saturating_mul(1000);
-        // DEP-06 §Phase 4: an acquirer's first QuorumBegin divides what is left of the claim, with
-        // reserves never below what the ledger owes (the residue included) nor collateral below the members' floor.
-        let acquired = {
-            let l = ledger_arc.read().unwrap();
-            let s = &l.state;
-            (pre_quorum && s.custody_fork_sequence.is_some()).then(|| s.clone())
-        };
-        let acquired = match acquired {
-            None => None,
-            Some(s) => {
-                let (owed, hold) = self.acquisition_owed(ledger_id).await?;
-                let split = super::acquisition_rules::size_vault(
-                    total_msats,
-                    s.reserves_amount,
-                    s.collateral_amount,
-                    owed,
-                    hold,
-                    deposits_core::types::collateral_floor_bps(&s.next_quorum_members),
-                );
-                Some(split.ok_or_else(|| {
-                    Error::Protocol(format!(
-                        "a vault of {total_msats} msat cannot hold the {owed} owed and the \
-                         collateral floor"
-                    ))
-                }))
-            }
-        };
-        let (reserves_msats, collateral_msats) = if let Some(split) = acquired {
-            split?
-        } else if let Some(bps) = collateral_bps {
+        let (reserves_msats, collateral_msats) = if let Some(bps) = collateral_bps {
             let collateral = (total_msats as u128 * bps as u128 / 10_000) as u64;
             (total_msats.saturating_sub(collateral), collateral)
         } else {
@@ -2220,7 +2191,7 @@ impl Node {
                 .max()
                 .unwrap_or(0);
             if deepest >= 1 {
-                if deepest < self.acquisition_confs().max(1) {
+                if deepest < self.quorum_begin_confs().max(1) {
                     // In a block a reorganisation may yet replace: look again while it is.
                     self.handler.rotation_lookups.lock().unwrap().remove(&rung0);
                 }
@@ -2282,7 +2253,7 @@ impl Node {
         let tip = self.wallet.get_block_height().unwrap_or(0);
         // DEP-03's confirmations of a QuorumBegin's spend: under them a reorganisation may yet
         // take the rung out of its block, and its bytes are then wanted again.
-        let settled = self.acquisition_confs().max(1);
+        let settled = self.quorum_begin_confs().max(1);
         for (rung0, r) in held {
             let deepest = r
                 .rungs
@@ -2642,7 +2613,7 @@ impl Node {
     /// DEP-10 §Depth: the confirmations a payment needs on our network before we credit it, or
     /// cosign its credit.
     pub(crate) fn deposit_depth(&self) -> u32 {
-        self.acquisition_confs()
+        self.quorum_begin_confs()
     }
 
     /// DEP-10 §Depth, member policy and never judged (whether an update conforms cannot hang on
@@ -2823,14 +2794,6 @@ impl Node {
                 "not yet: the payment has {confs} of {} confirmations",
                 self.deposit_depth()
             )));
-        }
-        // What was paid before we took custody is the residue's to credit (`drive_residue`), whole,
-        // where the room below may hold less of it. Tried again here once the residue is settled.
-        if self.older_than_custody(&reserves_id, confirmed_at) {
-            return Err(Error::Protocol(
-                "not yet: the payment is older than our custody, whose residue is not credited yet"
-                    .into(),
-            ));
         }
         let credited_amount = sats.min(offer.max_amount_sats);
         // What the room holds; 1 msat of the slack when it holds nothing (promise_policy).

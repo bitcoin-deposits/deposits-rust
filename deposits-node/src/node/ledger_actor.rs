@@ -580,10 +580,6 @@ impl LedgerActor {
             // doesn't block readers.
             let (mut staged, quorum_active, members) = {
                 let ledger = self.ledger.read().unwrap();
-                super::acquire_rotation::between_custodians_allows(
-                    &ledger.state,
-                    &operation_in,
-                )?;
                 // Fill DEP-02 balance commitments before staging so the
                 // operator declares the post-op (balance, locked_balance) it
                 // computes; cosigners recompute and compare (verify-when-present,

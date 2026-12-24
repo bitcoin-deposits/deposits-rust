@@ -350,14 +350,13 @@ impl Node {
                 let ledger = ledger_arc.read().unwrap();
                 // DEP-05 §Co-signing: a member signs from its validated tip, and what the
                 // operator builds on an update that broke a rule is refused. This replica
-                // applies such an update (it follows the chain to find where a dispute
-                // forks), so its tip alone does not say so. Only while nobody has forked the
-                // ledger: after that §"Deposed operator" below decides, on the forks.
-                let fork_prefix = format!("{}_", request.ledger_id);
+                // applies such an update, so its tip alone does not say so. A vault record
+                // (DEP-23 §5: the removal such an update is grounds for, and the seat after
+                // it) is not the operator's building on it, and is judged below.
                 if let Some(bad) = rule_break.filter(|bad| {
                     *bad < ledger.next_sequence()
                         && sequence_number > *bad
-                        && !ledgers.keys().any(|k| k.starts_with(&fork_prefix))
+                        && vault_record_request(&request.params).is_none()
                 }) {
                     return (
                         false,
@@ -369,20 +368,16 @@ impl Node {
                         )),
                     );
                 }
-                // DEP-05 §"Deposed operator" (an expiry dispute does not freeze).
-                if let Some(why) = crate::node::cosign_policy::refusal_for(
-                    &ledgers,
-                    &request.ledger_id,
-                    &ledger,
-                    &self.node_id_hex,
-                ) {
+                // DEP-23 §5: no signature for an operator we hold grounds to remove.
+                if crate::node::one_vault::removal_grounds(&request.ledger_id).is_some()
+                    && vault_record_request(&request.params).is_none()
+                {
                     return (
                         false,
                         None,
                         Some(format!(
-                            "Ledger {}... deposed: {}",
+                            "Ledger {}...: we hold grounds for a removal of its operator",
                             &request.ledger_id[..16.min(request.ledger_id.len())],
-                            why
                         )),
                     );
                 }
@@ -1463,12 +1458,9 @@ impl Node {
             let ledgers = self.handler.ledgers.lock().unwrap();
             if let Some(ledger_arc) = ledgers.get(&request.ledger_id) {
                 let ledger = ledger_arc.read().unwrap();
-                if let Some(why) = crate::node::cosign_policy::refusal_for(
-                    &ledgers,
-                    &request.ledger_id,
-                    &ledger,
-                    &self.node_id_hex,
-                ) {
+                if let Some(why) = crate::node::one_vault::removal_grounds(&request.ledger_id)
+                    .map(|_| "we hold grounds for a removal of its operator")
+                {
                     tracing::warn!(
                         "Refusing to cosign offer for ledger {} - deposed: {}",
                         &request.ledger_id[..16.min(request.ledger_id.len())],
@@ -1755,6 +1747,12 @@ pub(crate) fn check_cosign_header(
         }
     }
     Ok(())
+}
+
+/// The recorder a `cosign_update` request names: set for a `QuorumRemoval` and an
+/// `OperatorSeat`, which a key of the vault records (DEP-23 §5, §8.4).
+fn vault_record_request(params: &serde_json::Value) -> Option<&str> {
+    params.get("recorder").and_then(|v| v.as_str())
 }
 
 /// The cosigner's core safety rule, factored out pure so it's unit-testable.

@@ -1253,25 +1253,16 @@ impl Node {
             &request.ledger_id[..16.min(request.ledger_id.len())]
         );
 
-        // As for an offer (DEP-05 §Deposed operator).
-        {
-            let ledgers = self.handler.ledgers.lock().unwrap();
-            if let Some(arc) = ledgers.get(&request.ledger_id) {
-                if let Some(why) = crate::node::cosign_policy::refusal_for(
-                    &ledgers,
-                    &request.ledger_id,
-                    &arc.read().unwrap(),
-                    &self.node_id_hex,
-                ) {
-                    return (
-                        false,
-                        None,
-                        Some(format!(
-                            "Ledger operator is deposed ({why}) - cannot co-sign invoices"
-                        )),
-                    );
-                }
-            }
+        // As for an offer (DEP-23 §5): no signature for an operator we hold grounds to remove.
+        if crate::node::one_vault::removal_grounds(&request.ledger_id).is_some() {
+            return (
+                false,
+                None,
+                Some(format!(
+                    "Ledger {}...: we hold grounds for a removal of its operator",
+                    &request.ledger_id[..16.min(request.ledger_id.len())],
+                )),
+            );
         }
 
         // Extract parameters

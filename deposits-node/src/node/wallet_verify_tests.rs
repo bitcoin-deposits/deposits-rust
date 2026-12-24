@@ -1731,75 +1731,6 @@ async fn a_relay_that_is_away_is_not_one_with_nothing_new() {
     assert_eq!(view.unanswered, None);
 }
 
-/// A rotation is judged by the custody rows of a log longer than memory, of the ledger's own chain:
-/// what the whole log gives, without reading it all at each request. (A member took 79 s over a log
-/// of 3.3 GB, its operator waited 30.) So for a custodian with its quorum, and for one that has
-/// yet to seat it.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_long_ledgers_rotation_is_judged_by_its_custody_rows() {
-    use deposits_core::custody::Custody;
-    use deposits_core::rotation_order::rotating_quorum_begin_seq;
-    let net = TestNet::new(1200).await;
-    let acquired = acquired_chain();
-    let ops = super::test_net::ops(&acquired);
-    let pos = |f: fn(&LedgerOperation) -> bool| ops.iter().position(f).unwrap();
-    let fork = pos(|o| matches!(o, LedgerOperation::DisputeEnter { .. }));
-    let begin = pos(|o| matches!(o, LedgerOperation::QuorumBegin { .. }));
-    let members = members();
-    let winner = members.iter().find(|m| m.public_key() == acquired[fork].operator_id).unwrap();
-    for seated in [false, true] {
-        let mut c = funded(&net);
-        c.id = acquired[0].ledger_id;
-        // its deposed operator rotated on: rows the log of a replica that followed it also holds
-        c.updates = acquired[..fork].to_vec();
-        for seed in 50..66 {
-            c.push(&kp(OP), open(seed), 400, &[]);
-        }
-        c.push(&kp(OP), ops[begin].clone(), 400, &[]);
-        let dead = c.updates.split_off(fork);
-        c.updates = acquired.clone();
-        if seated {
-            let l = deposits_core::chain::verified_ledger(&acquired, &hex::encode(c.id)).unwrap();
-            let staged = |k: &Keypair| {
-                l.state.next_quorum_members.iter().any(|m| m.pubkey == k.public_key())
-            };
-            let seats: Vec<Keypair> = (1..=250).map(kp).filter(staged).collect();
-            assert!(!seats.is_empty());
-            let seats: Vec<&Keypair> = seats.iter().collect();
-            c.push(winner, ops[begin].clone(), 1150, &seats);
-            // whom it seated, of those staged
-            let l = deposits_core::chain::verified_ledger(&c.updates, &hex::encode(c.id)).unwrap();
-            let seated = |k: &&Keypair| l.state.quorum_members.iter().any(|m| m.pubkey == k.public_key());
-            let seats: Vec<&Keypair> = seats.into_iter().filter(seated).collect();
-            c.push(winner, open(70), 1150, &seats);
-        }
-        let m = net.node(40 + u8::from(seated)).await;
-        m.hold(&c);
-        let id = hex::encode(c.id);
-        let h = &m.node.handler;
-        crate::handler::DepositsHandler::archive_append_updates_at(&m.node.data_dir, &id, &dead)
-            .unwrap();
-        m.keep_only_the_newest(&id);
-        let held = m.ledger(&id).history.clone();
-        let rows = h.custody_history(&id, held.clone());
-        let seen = |us: &[SignedLedgerUpdate]| -> Vec<(u64, u8, String)> {
-            let one = |u: &SignedLedgerUpdate| {
-                (u.sequence_number, u.message[2], hex::encode(&u.chain_hash()[..4]))
-            };
-            us.iter().map(one).collect()
-        };
-        let kept = |u: &&SignedLedgerUpdate| matches!(u.message[2], 1 | 12 | 54..=57 | 106) || **u == held[0];
-        let ours: Vec<_> = c.updates.iter().filter(kept).cloned().collect();
-        assert_eq!(seen(&rows), seen(&ours), "seated {seated}");
-        let of = |us: &[SignedLedgerUpdate]| {
-            let gov = rotating_quorum_begin_seq(us);
-            assert_eq!(gov.is_some(), seated);
-            gov.map(|g| (Custody::of(us).unwrap().operator_before(g), super::vault_watch::current_vault(us)))
-        };
-        assert_eq!(of(&rows), of(&c.updates));
-    }
-}
-
 /// The height a wallet signs at is the chain's and its operator's, never a stranger's. It was the
 /// newest price event's, which anyone can publish: the expiry came from it, or was "for ever".
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -3522,36 +3453,6 @@ async fn copies_of_a_ledgers_updates_cost_a_reader_nothing() {
     }
     assert_eq!((r.judged, r.goes_on()), (judged, None));
     same(&r);
-}
-
-/// A relay that holds a ledger's `LedgerOpen` only as its parity copy (anyone makes one and can have
-/// a relay hold it in the update's place): a wallet still reads the ledger (it said "verified
-/// through seq 0", on merge9 and on this branch before the view restored what it takes), and what a
-/// judge reads of it still has its origin and its operator (on merge9 it had none). cl-deposits' "a reader given only parity copies, the
-/// LedgerOpen's among them, reads the ledger".
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_reader_given_only_the_copy_of_the_ledger_open_reads_the_ledger() {
-    let net = TestNet::new(100).await;
-    let c = ledger(&net, &members(), 2);
-    let mut copy = c.updates[0].clone();
-    let mut k = copy.operator_id.serialize();
-    k[0] ^= 1;
-    copy.operator_id = bitcoin::secp256k1::PublicKey::from_slice(&k).unwrap();
-    assert!(copy.verify_authentic().is_ok() && copy.chain_hash() == c.updates[0].chain_hash());
-    let mut held = vec![copy];
-    held.extend(c.updates[1..].iter().cloned());
-    publish_old(&net, &held).await;
-    let last = c.updates.last().unwrap().sequence_number;
-    let w = publisher(&net).await;
-    let view = LedgerView::read(&w, &id(&c), None).await;
-    let wallet = view.verified().map(|l| l.state.sequence);
-    let judge = net.node(77).await;
-    let ups = judge.node.fetch_settled_updates(&id(&c)).await;
-    let operator = deposits_core::custody::Custody::of(&ups).map(|c| c.operator());
-    println!("ORIGIN wallet reads to {wallet:?} of {last}; a judge reads {} updates, operator {operator:?}", ups.len());
-    println!("ORIGIN the wallet says: {}", view.standing());
-    assert_eq!(wallet, Some(last), "the wallet reads the ledger");
-    assert_eq!(operator, Some(kp(OP).public_key()), "the judge's read has its origin");
 }
 
 /// A disputant the ledger seats nowhere, with an odd key, that wins: its `DisputeAcquire` names it

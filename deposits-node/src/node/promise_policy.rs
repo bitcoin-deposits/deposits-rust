@@ -324,10 +324,6 @@ impl Node {
     ) -> Option<String> {
         // Gathered before the ledger is read: the offers' lock is never taken under a ledger's.
         let open = self.open_promises(ledger_id);
-        let residue = match self.residue_held(ledger_id) {
-            Ok(msats) => msats,
-            Err(why) => return Some(format!("{what} refused: {why}")),
-        };
         let ledger_arc = self.handler.ledgers.lock().unwrap().get(ledger_id)?.clone();
         let ledger = ledger_arc.read().unwrap();
         let state = &ledger.state;
@@ -344,7 +340,7 @@ impl Node {
             });
         }
         let owed = super::operations::ledger_obligation_msats(state);
-        let accepted = self.accepted_msats(state).saturating_add(residue);
+        let accepted = self.accepted_msats(state);
         // The slack stays free: the reserves a promise may count on are that much less. The
         // share left to unbacked promises is of the whole free room, as the shared vector has it.
         let slack = if blocks_valid.is_some_and(|n| n > MAX_OFFER_BLOCKS) {
@@ -414,7 +410,6 @@ impl Node {
             Some(l) => l,
             None => return Ok(None),
         };
-        let residue = self.residue_held(&key)?;
         let Some(ledger_arc) = self.handler.ledgers.lock().unwrap().get(&key).cloned() else {
             return Ok(None);
         };
@@ -431,7 +426,7 @@ impl Node {
         let promised = open
             .iter()
             .fold(
-                self.accepted_msats(state).saturating_add(residue),
+                self.accepted_msats(state),
                 |a, p| a.saturating_add(p.amount),
             )
             .saturating_sub(own);
@@ -452,10 +447,6 @@ impl Node {
     /// An operator's own credit (an admin command) must leave room for what it has promised.
     pub(crate) fn check_direct_credit_room(&self, ledger_id: &str, amount: u64) -> Option<String> {
         let open = self.open_promises(ledger_id);
-        let residue = match self.residue_held(ledger_id) {
-            Ok(msats) => msats,
-            Err(why) => return Some(format!("credit refused: {why}")),
-        };
         let ledger_arc = self.handler.ledgers.lock().unwrap().get(ledger_id)?.clone();
         let ledger = ledger_arc.read().unwrap();
         let state = &ledger.state;
@@ -465,7 +456,7 @@ impl Node {
             return None;
         }
         let promised = open.iter().fold(
-            self.accepted_msats(state).saturating_add(residue),
+            self.accepted_msats(state),
             |a, p| a.saturating_add(p.amount),
         );
         refuse_promise(

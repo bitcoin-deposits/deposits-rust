@@ -10,7 +10,7 @@ use deposits_core::messages::{encode_manifest, LedgerOperation, ManifestEntry, Q
 use deposits_core::types::SignedLedgerUpdate;
 use deposits_core::{TlvDecode, TlvEncode};
 
-use super::acquisition_rules::VaultSpec;
+use super::acquisition_tests::VaultSpec;
 use super::acquisition_tests::{add, begin, kp, with_vault};
 use super::test_net::{Chain, FakeChain, TestNet, TestNode};
 use crate::chain_backend::ChainBackend as _;

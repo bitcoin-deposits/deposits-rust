@@ -294,7 +294,7 @@ impl Node {
             // for (its vault spent since or not). A rung in the mempool can be evicted or
             // replaced, one in a shallow block reorganised out: until then the chain is asked
             // each time, and a rotation it no longer knows is unexecuted again.
-            let settled = self.acquisition_confs().max(1);
+            let settled = self.quorum_begin_confs().max(1);
             if rungs().any(|t| self.tx_confs(t) >= settled) {
                 self.handler
                     .executed_rotations
@@ -411,7 +411,7 @@ impl Node {
             .map(|a| a.script_pubkey())
             .ok_or_else(|| other("reserves_id does not parse".into()))?;
         // The vault the rungs spend: the governing ladder's unspent rung, as a member finds it.
-        let recorded = crate::node::vault_watch::current_vault(&history).map(|(o, _)| o);
+        let recorded = crate::node::carried::current_vault(&history).map(|(o, _)| o);
         let rung_outpoints: Vec<bitcoin::OutPoint> =
             deposits_core::vault_spend::quorum_begin_rungs(&gov)
                 .iter()
@@ -710,7 +710,7 @@ mod tests {
         let LedgerOperation::QuorumBegin { amount, .. } = &gov else {
             panic!("the governing update is a QuorumBegin")
         };
-        let (vault, _) = crate::node::vault_watch::current_vault(history).unwrap();
+        let (vault, _) = crate::node::carried::current_vault(history).unwrap();
         let sats = f.tx(&vault.txid).output[vault.vout as usize].value.to_sat();
         assert!(*amount > 0);
         let reserves_script = state

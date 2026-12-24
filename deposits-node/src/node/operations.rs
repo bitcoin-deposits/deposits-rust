@@ -208,10 +208,6 @@ impl Node {
                 &o.operator_signature,
             )
         })?;
-        // What was paid before we took custody is the residue's, whose own credits come first.
-        if self.older_than_custody(ledger_id, first) {
-            return None;
-        }
         let limit =
             |terms| (first + deposits_core::fraud::credit_terms(terms, self.deposit_depth())) - 1;
         if height <= limit(0) {
