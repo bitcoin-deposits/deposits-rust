@@ -38,9 +38,12 @@ fn ruleset_gating_matches_cl() {
             "ruleset" => {
                 counts[0] += 1;
                 let name = w[1];
-                assert!(
+                // The node's registry holds DEP-23's ruleset alone; the gates below are the
+                // protocol crate's, which still reads the older names in old ledgers.
+                assert_eq!(
                     deposits_core::ruleset::lookup(name).is_some(),
-                    "{name} is registered"
+                    name == deposits_core::ruleset::CURRENT,
+                    "{name}: registered only if current"
                 );
                 assert_eq!(reserves_family(name), w[3], "{name}: family");
                 let mut want: Vec<&str> = if w[5] == "-" {

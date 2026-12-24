@@ -56,23 +56,18 @@ pub struct Ruleset {
 /// ruleset this software doesn't know how to enforce).
 pub fn lookup(name: &str) -> Option<&'static Ruleset> {
     match name {
-        "cltv-offset-v2" => Some(&CLTV_OFFSET_V2),
-        "fee-cap-v3" => Some(&FEE_CAP_V3),
-        "balance-commit-v4" => Some(&BALANCE_COMMIT_V4),
-        "anchor-ladder-v5" => Some(&ANCHOR_LADDER_V5),
-        "balance-anchor-v6" => Some(&BALANCE_ANCHOR_V6),
-        "grounded-arms-v7" => Some(&GROUNDED_ARMS_V7),
-        "strict-lottery-v8" => Some(&STRICT_LOTTERY_V8),
-        "yield-evidence-v9" => Some(&YIELD_EVIDENCE_V9),
+        "one-vault-v10" => Some(&ONE_VAULT_V10),
         _ => None,
     }
 }
 
-/// The ruleset new ledgers and rotations commit to when every member supports it.
-pub const CURRENT: &str = "yield-evidence-v9";
+/// The ruleset new ledgers and rotations commit to: DEP-23's, and the only one this node
+/// enforces. The lottery/tier rulesets before it are not accepted.
+pub const CURRENT: &str = "one-vault-v10";
 
-/// What [`CURRENT`] named before 2026-12-16: the default for records written while it did that
-/// carry no ruleset name (a ledger wallet's vault entries, a sweep file). Not a policy.
+/// What `CURRENT` named before 2026-12-16: the default for records written while it did that
+/// carry no ruleset name (a ledger wallet's vault entries, a sweep file). Not a policy, and not
+/// a ruleset this node enforces.
 pub const CURRENT_BEFORE_V9: &str = "strict-lottery-v8";
 
 /// Resolve a name to a ruleset, falling back to [`CURRENT`] for a missing or
@@ -80,24 +75,14 @@ pub const CURRENT_BEFORE_V9: &str = "strict-lottery-v8";
 /// (a `QuorumBegin` without `protocol_version` is refused at apply), so the
 /// fallback only covers display and pre-`QuorumBegin` state.
 pub fn resolve_or_current(name: Option<&str>) -> &'static Ruleset {
-    name.and_then(lookup).unwrap_or(&YIELD_EVIDENCE_V9)
+    name.and_then(lookup).unwrap_or(&ONE_VAULT_V10)
 }
 
-/// All ruleset names this binary knows how to enforce. Order is the
-/// registry order. Quorum members publish this in their signed
-/// `QuorumMemberResponse` so an operator can pick a `protocol_version`
-/// at `quorum begin` time that every member can validate.
+/// All ruleset names this binary knows how to enforce. Quorum members publish this in
+/// their signed `QuorumMemberResponse` (DEP-18 §version negotiation): every key a
+/// one-vault `QuorumBegin` seats must have declared its ruleset.
 pub fn all_supported_names() -> Vec<&'static str> {
-    vec![
-        CLTV_OFFSET_V2.name,
-        FEE_CAP_V3.name,
-        BALANCE_COMMIT_V4.name,
-        ANCHOR_LADDER_V5.name,
-        BALANCE_ANCHOR_V6.name,
-        GROUNDED_ARMS_V7.name,
-        STRICT_LOTTERY_V8.name,
-        YIELD_EVIDENCE_V9.name,
-    ]
+    vec![ONE_VAULT_V10.name]
 }
 
 /// Decide whether a candidate member's declared `supported_rulesets`
@@ -116,18 +101,14 @@ mod gating_tests {
 
     #[test]
     fn empty_list_supports_nothing() {
-        assert!(!member_supports(&[], "cltv-offset-v2"));
         assert!(!member_supports(&[], CURRENT));
     }
 
     #[test]
     fn list_with_multiple_entries() {
-        let both = vec![
-            "cltv-offset-v2".to_string(),
-            "balance-commit-v4".to_string(),
-        ];
-        assert!(member_supports(&both, "cltv-offset-v2"));
-        assert!(member_supports(&both, "balance-commit-v4"));
+        let both = vec!["strict-lottery-v8".to_string(), CURRENT.to_string()];
+        assert!(member_supports(&both, CURRENT));
+        assert!(member_supports(&both, "strict-lottery-v8"));
         assert!(!member_supports(&both, "unknown"));
     }
 }
@@ -136,83 +117,11 @@ mod gating_tests {
 // Registry entries
 // ============================================================================
 
-/// Post-redesign cascade: `OP_CLTV <quorum_expiry + offset>`. The
-/// post-expiry tiers re-pin to the new deadline on every rotation, so
-/// the security model survives long-lived UTXOs. Operator demoted to
-/// last in the cascade. See DEP-03 §"Spending Tiers".
-///
-pub static CLTV_OFFSET_V2: Ruleset = Ruleset {
-    name: "cltv-offset-v2",
-    tier_config_factory: cltv_offset_v2_tier_config,
-};
-
-/// Same on-chain reserves cascade as [`CLTV_OFFSET_V2`] — byte-identical UTXO
-/// scripts, i.e. the same reserves-cascade family — plus the off-chain
-/// ledger-op conformance rule from DEP-07: cosigners reject a `FeeCollect`
-/// exceeding one assessment period (`FeeExceedsAssessment`). Because the
-/// reserves shape is unchanged, a ledger adopts this via a cheap `QuorumUpgrade`
-/// (DEP-18) instead of an on-chain rotation. The op-rule is gated in
-/// deposits-protocol (`ruleset_enforces_fee_cap`); this entry exists so reserves
-/// reconstruction and quorum-member support resolve `fee-cap-v3` to the v2
-/// cascade.
-pub static FEE_CAP_V3: Ruleset = Ruleset {
-    name: "fee-cap-v3",
-    tier_config_factory: cltv_offset_v2_tier_config,
-};
-
-/// Same on-chain reserves cascade as [`CLTV_OFFSET_V2`] / [`FEE_CAP_V3`] —
-/// byte-identical UTXO scripts, same reserves-cascade family — plus, on top of
-/// `fee-cap-v3`'s rules, the DEP-02 §Balance Commitments requirement: every
-/// balance-touching op MUST carry its post-op `(balance, locked_balance)`
-/// declaration, and any declaration present under any ruleset must match the
-/// replayed state. Adopted via a cheap `QuorumUpgrade` (DEP-18), no reserves
-/// rotation. The op-rules are gated in deposits-protocol
-/// (`ruleset_requires_balance_commitments` / `ruleset_enforces_fee_cap`); this
-/// entry exists so reserves reconstruction and member-support resolve
-/// `balance-commit-v4` to the v2 cascade.
-pub static BALANCE_COMMIT_V4: Ruleset = Ruleset {
-    name: "balance-commit-v4",
-    tier_config_factory: cltv_offset_v2_tier_config,
-};
-
-/// DEP-18 §anchor-ladder-v5: the `cltv-offset-v2` reserves cascade (same family,
-/// reachable by `QuorumUpgrade`), plus October 2026's convicting rules, gated in
-/// deposits-protocol: the signed header, born expired, the collateral floor, and
-/// vault-spend proofs (`ruleset_requires_signed_header` and friends). It does not
-/// carry `balance-commit-v4`'s `MissingBalanceCommitment`.
-pub static ANCHOR_LADDER_V5: Ruleset = Ruleset {
-    name: "anchor-ladder-v5",
-    tier_config_factory: cltv_offset_v2_tier_config,
-};
-
-/// DEP-18 §balance-anchor-v6: the `cltv-offset-v2` reserves cascade, with
-/// `anchor-ladder-v5`'s rules plus `balance-commit-v4`'s `MissingBalanceCommitment`
-/// (gated in deposits-protocol), so a ledger moving from either loses nothing.
-pub static BALANCE_ANCHOR_V6: Ruleset = Ruleset {
-    name: "balance-anchor-v6",
-    tier_config_factory: cltv_offset_v2_tier_config,
-};
-
-/// DEP-18 §grounded-arms-v7: the `cltv-offset-v2` reserves cascade, with `balance-anchor-v6`'s
-/// rules plus grounded arms (DEP-03 §Grounded arms, gated in deposits-protocol).
-pub static GROUNDED_ARMS_V7: Ruleset = Ruleset {
-    name: "grounded-arms-v7",
-    tier_config_factory: cltv_offset_v2_tier_config,
-};
-
-/// DEP-18 §strict-lottery-v8: the `cltv-offset-v2` reserves cascade, with `grounded-arms-v7`'s
-/// rules plus the strict lottery (DEP-03 §The accused never win, gated in deposits-protocol): a
-/// confiscation whose lottery includes a key the dispute's own grounds convict is not authorised.
-pub static STRICT_LOTTERY_V8: Ruleset = Ruleset {
-    name: "strict-lottery-v8",
-    tier_config_factory: cltv_offset_v2_tier_config,
-};
-
-/// DEP-18 §yield-evidence-v9: the `cltv-offset-v2` reserves cascade, with `strict-lottery-v8`'s
-/// rules plus evidence-carrying yields (DEP-06 "What a yield must say", gated in
-/// deposits-protocol's `ruleset_yield_evidence`).
-pub static YIELD_EVIDENCE_V9: Ruleset = Ruleset {
-    name: "yield-evidence-v9",
+/// DEP-23 `one-vault-v10` (reserves family `one-vault-v1`): one multisig of the quorum's
+/// keys with no timelock, built by `deposits_protocol::onevault::Vault`. The tier factory
+/// is not its vault's: it remains only for the pre-DEP-23 wallet code not yet removed.
+pub static ONE_VAULT_V10: Ruleset = Ruleset {
+    name: "one-vault-v10",
     tier_config_factory: cltv_offset_v2_tier_config,
 };
 
@@ -284,30 +193,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn lookup_known_names() {
-        assert!(lookup("legacy").is_none());
-        assert!(lookup("cltv-offset-literal").is_none());
-        assert!(lookup("cltv-offset-v2").is_some());
+    fn only_one_vault_is_known() {
+        assert_eq!(CURRENT, "one-vault-v10");
         assert!(lookup(CURRENT).is_some());
-        assert!(lookup("nope").is_none());
-        assert!(lookup("").is_none());
+        for old in ["legacy", "cltv-offset-v2", "grounded-arms-v7", "strict-lottery-v8", ""] {
+            assert!(lookup(old).is_none(), "{old}");
+        }
+        assert_eq!(all_supported_names(), vec![CURRENT]);
     }
 
     #[test]
     fn resolve_falls_back_to_current() {
         assert_eq!(resolve_or_current(None).name, CURRENT);
-        assert_eq!(resolve_or_current(Some("future-version")).name, CURRENT);
-        assert_eq!(
-            resolve_or_current(Some("cltv-offset-v2")).name,
-            "cltv-offset-v2"
-        );
+        assert_eq!(resolve_or_current(Some("strict-lottery-v8")).name, CURRENT);
     }
 
     #[test]
     fn tier1_minority_is_n_minus_majority() {
         for (n, want) in [(3, 1), (4, 1), (5, 2), (6, 2), (7, 3), (8, 3), (9, 4)] {
             assert_eq!(recovery_minority(n), want, "n={n}");
-            let cfg = (CLTV_OFFSET_V2.tier_config_factory)(n, 800_000);
+            let cfg = cltv_offset_v2_tier_config(n, 800_000);
             assert_eq!(cfg.tiers[1].threshold, want);
             assert_eq!(cfg.tiers[1].timelock_blocks, 800_720);
         }
@@ -316,7 +221,7 @@ mod tests {
     #[test]
     fn cltv_offset_v2_anchors_to_quorum_expiry() {
         // n=3, quorum_expiry=800_000 → tier 1 CLTV target = 800_720
-        let cfg = (CLTV_OFFSET_V2.tier_config_factory)(3, 800_000);
+        let cfg = cltv_offset_v2_tier_config(3, 800_000);
         assert_eq!(cfg.tiers.len(), 4);
         assert_eq!(cfg.tiers[0].timelock_blocks, 0);
         assert_eq!(cfg.tiers[1].timelock_blocks, 800_720);
@@ -326,7 +231,7 @@ mod tests {
 
     #[test]
     fn cltv_offset_v2_n_le_2_collapses_to_3_tiers() {
-        let cfg = (CLTV_OFFSET_V2.tier_config_factory)(2, 800_000);
+        let cfg = cltv_offset_v2_tier_config(2, 800_000);
         assert_eq!(cfg.tiers.len(), 3);
         assert_eq!(cfg.tiers[0].timelock_blocks, 0);
         assert_eq!(cfg.tiers[1].timelock_blocks, 800_720);

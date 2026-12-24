@@ -79,15 +79,24 @@ impl BitcoindRpcBackend {
     }
 
     fn http_client(timeout: Duration) -> Result<reqwest::blocking::Client, Error> {
-        reqwest::blocking::Client::builder()
-            .timeout(timeout)
-            // Keep connections alive and reuse them, and drop an idle one before
-            // bitcoind's -rpcservertimeout (30 s) does. A fresh connection per call
-            // (thousands a minute in a block walk) piles up TIME_WAIT sockets until
-            // connects to the RPC port stall and requests time out unsent.
-            .pool_idle_timeout(Duration::from_secs(20))
-            .build()
-            .map_err(|e| Error::Wallet(format!("build bitcoind http client: {}", e)))
+        // Built on a thread of its own: the blocking client starts a runtime while it is
+        // built, and doing that on a thread that is inside one panics (the daemon's first
+        // height read at startup is such a thread).
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                reqwest::blocking::Client::builder()
+                    .timeout(timeout)
+                    // Keep connections alive and reuse them, and drop an idle one before
+                    // bitcoind's -rpcservertimeout (30 s) does. A fresh connection per call
+                    // (thousands a minute in a block walk) piles up TIME_WAIT sockets until
+                    // connects to the RPC port stall and requests time out unsent.
+                    .pool_idle_timeout(Duration::from_secs(20))
+                    .build()
+            })
+            .join()
+        })
+        .map_err(|_| Error::Wallet("build bitcoind http client: builder thread died".to_string()))?
+        .map_err(|e| Error::Wallet(format!("build bitcoind http client: {}", e)))
     }
 
     /// Build from explicit config. See [`Self::from_env`] for env-driven
