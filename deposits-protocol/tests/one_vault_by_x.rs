@@ -1,0 +1,189 @@
+//! DEP-23 §4, §5 and §8.3 where they follow DEP-02 "Keys are compared by x" and DEP-06 §Proof
+//! Construction: who recorded a `QuorumRemoval` or an `OperatorSeat` is a party, whatever parity
+//! byte its header key carries; a removal's proofs are read as any proof is. On the ledgers of
+//! the shared vectors (`removal_fraud.json`, `operator_seat.json`).
+
+use bitcoin::secp256k1::PublicKey;
+use deposits_protocol::fraud::FraudProof;
+use deposits_protocol::tlv::{TlvDecode, TlvEncode};
+use deposits_protocol::types::{LedgerState, SignedLedgerUpdate};
+use deposits_protocol::{AllowAll, DepositsError, LedgerOperation};
+use serde_json::Value;
+
+fn update(v: &Value) -> SignedLedgerUpdate {
+    SignedLedgerUpdate::tlv_decode(&hex::decode(v.as_str().unwrap()).unwrap()).unwrap()
+}
+
+fn op(u: &SignedLedgerUpdate) -> LedgerOperation {
+    LedgerOperation::tlv_decode(&u.message).unwrap()
+}
+
+/// `k` with its parity byte flipped: the same party.
+fn other(k: &PublicKey) -> PublicKey {
+    let mut b = k.serialize();
+    b[0] ^= 1;
+    PublicKey::from_slice(&b).unwrap()
+}
+
+/// The vector's ledger as a replica follows it (`apply_signed`), and its last record.
+fn ledger(text: &str, record: &str) -> (LedgerState, SignedLedgerUpdate) {
+    let v: Value = serde_json::from_str(text).unwrap();
+    let history: Vec<_> = v["ledger"].as_array().unwrap().iter().map(update).collect();
+    let LedgerOperation::LedgerOpen {
+        operator_id,
+        reserves_id,
+        genesis_block,
+        ..
+    } = op(&history[0])
+    else {
+        panic!("a ledger starts with its LedgerOpen");
+    };
+    let mut state = LedgerState::new(operator_id, reserves_id, genesis_block);
+    for u in &history {
+        state = state.apply_signed(u, &AllowAll).unwrap();
+    }
+    (state, update(&v[record]))
+}
+
+fn rule(e: DepositsError) -> String {
+    match e {
+        DepositsError::ProtocolViolation {
+            violation_type,
+            details,
+        } => format!("{violation_type}: {details}"),
+        e => e.to_string(),
+    }
+}
+
+/// The fold alone on `l`, with `r`'s operation replaced by `with`.
+fn folded(l: &LedgerState, r: &SignedLedgerUpdate, with: &LedgerOperation) -> Result<(), String> {
+    let mut u = r.clone();
+    u.message = with.tlv_encode();
+    l.clone().apply_update_in_place(&u).map(|_| ()).map_err(rule)
+}
+
+/// §4, §5: the removal's recorder under its other parity byte is the same key of the vault.
+/// Its signature is by x and the byte is under no hash, so the copy is the record: a replica
+/// that refused it would stop where another went on.
+#[test]
+fn a_removals_recorder_is_a_party() {
+    let (l, r) = ledger(include_str!("vectors/removal_fraud.json"), "removal");
+    let mut copy = r.clone();
+    copy.operator_id = other(&r.operator_id);
+    assert!(!l.vault_keys().contains(&copy.operator_id), "not by its 33 bytes");
+    assert_eq!(copy.chain_hash(), r.chain_hash(), "one update");
+    let after = l.apply_signed(&copy, &AllowAll).map_err(rule).unwrap();
+    assert!(after.vacant.is_some());
+    // and nobody else's key is
+    let mut strangers = r.clone();
+    strangers.operator_id = l.operator_key;
+    assert!(l.apply_signed(&strangers, &AllowAll).is_err());
+}
+
+/// §8.3: an `OperatorSeat`'s recorder is compared with the winner by x, and a key drawn once
+/// is out of the next round whichever form the seat's header gave it.
+#[test]
+fn a_seats_recorder_is_a_party() {
+    let (l, seat) = ledger(include_str!("vectors/operator_seat.json"), "operator_seat");
+    let winner = seat.operator_id;
+    let mut copy = seat.clone();
+    copy.operator_id = other(&winner);
+    let after = l.apply_signed(&copy, &AllowAll).map_err(rule).unwrap();
+    let seated = after.seated_operator().unwrap();
+    assert_eq!(seated.x_only_public_key().0, winner.x_only_public_key().0);
+    // the draw scores the key as the vault's record wrote it, never as a header gave it
+    let (first, _) = l.succession_candidates(&[]);
+    assert!(first.contains(&winner) && !first.contains(&other(&winner)));
+    let (next, _) = l.succession_candidates(&[other(&winner)]);
+    assert!(!next.contains(&winner), "drawn, by x");
+    assert_eq!(next.len() + 1, first.len());
+}
+
+fn removal_with(r: &SignedLedgerUpdate, proofs: String, twice: bool) -> LedgerOperation {
+    let mut o = op(r);
+    let LedgerOperation::QuorumRemoval {
+        removal_proofs,
+        uncredited,
+        ..
+    } = &mut o
+    else {
+        panic!("not a removal")
+    };
+    *removal_proofs = Some(proofs);
+    if twice {
+        *uncredited = vec![([7; 16], 1_000), ([7; 16], 1_000)];
+    }
+    o
+}
+
+fn proofs_of(r: &SignedLedgerUpdate) -> Vec<Value> {
+    let LedgerOperation::QuorumRemoval {
+        removal_proofs: Some(text),
+        ..
+    } = op(r)
+    else {
+        panic!("a removal for fraud carries proofs")
+    };
+    serde_json::from_str(&text).unwrap()
+}
+
+/// §5: "a proof with an upper-case hex digit is no proof" (DEP-06 §Proof Construction). The fold
+/// lower-cased the accused and went on.
+#[test]
+fn upper_case_hex_is_no_proof_in_a_removal() {
+    let (l, r) = ledger(include_str!("vectors/removal_fraud.json"), "removal");
+    let proofs = proofs_of(&r);
+    let as_made = serde_json::to_string(&proofs).unwrap();
+    folded(&l, &r, &removal_with(&r, as_made, false)).unwrap();
+    let mut shouted = proofs.clone();
+    let accused = shouted[0]["accused"].as_str().unwrap().to_uppercase();
+    assert_ne!(accused, proofs[0]["accused"].as_str().unwrap(), "a letter among its digits");
+    shouted[0]["accused"] = accused.into();
+    let why = folded(&l, &r, &removal_with(&r, serde_json::to_string(&shouted).unwrap(), false))
+        .unwrap_err();
+    assert!(why.starts_with("removal_proofs: ") && why.contains("lower-case"), "{why}");
+}
+
+/// §5: the operator a removal for fraud accuses is found by x, as every accused is.
+#[test]
+fn the_accused_operator_is_found_by_x() {
+    let (l, r) = ledger(include_str!("vectors/removal_fraud.json"), "removal");
+    let mut proofs = proofs_of(&r);
+    let operator = hex::encode(l.operator_key.serialize());
+    let hit = proofs
+        .iter_mut()
+        .find(|p| p["accused"] == operator.as_str())
+        .expect("a proof accusing the operator");
+    hit["accused"] = hex::encode(other(&l.operator_key).serialize()).into();
+    folded(&l, &r, &removal_with(&r, serde_json::to_string(&proofs).unwrap(), false)).unwrap();
+}
+
+/// §5: "two forms of one proof (one `same_fault`) are one proof and show a payment once". A
+/// second payment was credited from the stake on the same proof written with the accused's
+/// other parity byte.
+#[test]
+fn two_forms_of_a_proof_show_a_payment_once() {
+    let (l, r) = ledger(include_str!("vectors/removal_fraud.json"), "removal");
+    let proofs = proofs_of(&r);
+    let mut paid = proofs[0].clone();
+    paid["proof_type"] = "UncreditedLightningPayment".into();
+    let mut again = paid.clone();
+    let accused: PublicKey = paid["accused"].as_str().unwrap().parse().unwrap();
+    again["accused"] = hex::encode(other(&accused).serialize()).into();
+    let read = |p: &Value| serde_json::from_value::<FraudProof>(p.clone()).unwrap();
+    assert_ne!(read(&paid).proof_hash(), read(&again).proof_hash());
+    assert_eq!(read(&paid).same_fault(), read(&again).same_fault());
+    let with = |extra: &[&Value]| {
+        let mut all = proofs.clone();
+        all.extend(extra.iter().map(|p| (*p).clone()));
+        folded(&l, &r, &removal_with(&r, serde_json::to_string(&all).unwrap(), true))
+    };
+    let why = with(&[&paid, &again]).unwrap_err();
+    assert!(why.contains("a proof shows a payment once"), "{why}");
+    // a second fault shows a second payment: what stops the removal then is not its proofs
+    let mut second = paid.clone();
+    second["ledger_id"] = "ab".repeat(32).into();
+    assert_ne!(read(&paid).same_fault(), read(&second).same_fault());
+    let why = with(&[&paid, &second]).unwrap_err();
+    assert!(!why.starts_with("removal_proofs"), "{why}");
+}

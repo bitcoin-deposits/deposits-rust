@@ -15,7 +15,7 @@
 //! no reason to reject it.
 
 use crate::fraud::{
-    replay_canonical, verify_equivocation, FraudBroadcast, FraudEvidence, FraudProof,
+    replay_canonical, same_x, verify_equivocation, FraudBroadcast, FraudEvidence, FraudProof,
     FraudProofType, DEFAULT_DISPUTE_RESPONSE_BLOCKS,
 };
 use crate::messages::LedgerOperation;
@@ -115,10 +115,10 @@ enum Signed {
 }
 
 fn signed_by(u: &SignedLedgerUpdate, key: &PublicKey) -> Option<Signed> {
-    if u.operator_id == *key && u.verify_operator_signature().is_ok() {
+    if same_x(&u.operator_id, key) && u.verify_operator_signature().is_ok() {
         return Some(Signed::AsOperator);
     }
-    let c = u.cosignatures.iter().find(|c| c.cosigner_pubkey == *key)?;
+    let c = (u.cosignatures.iter()).find(|c| same_x(&c.cosigner_pubkey, key))?;
     cosignature_verifies(u, c).then_some(Signed::AsCosigner)
 }
 
@@ -146,7 +146,7 @@ fn causal_step(
         .iter()
         .any(|c| {
             c.member_ledger_hash == cited
-                && by.map_or(true, |k| c.cosigner_pubkey == *k)
+                && by.map_or(true, |k| same_x(&c.cosigner_pubkey, k))
                 && cosignature_verifies(b, c)
         })
         .then_some(Step::Cites)
@@ -334,9 +334,9 @@ pub fn verify_vault_signature_refusal(
     };
     let vault = ledger.vault_keys();
     let recorder_ok = if begins {
-        ledger.seated_operator() == Some(r.operator_id)
+        (ledger.seated_operator()).is_some_and(|o| same_x(&o, &r.operator_id))
     } else {
-        vault.contains(&r.operator_id)
+        vault.iter().any(|k| same_x(k, &r.operator_id))
     };
     if !recorder_ok {
         return no(
@@ -346,8 +346,9 @@ pub fn verify_vault_signature_refusal(
     let need = ledger.cosign_requirement(&r_op, r.block_height);
     let mut seen: Vec<PublicKey> = Vec::new();
     for c in &r.cosignatures {
-        if seen.contains(&c.cosigner_pubkey)
-            || !need.signers.contains(&c.cosigner_pubkey)
+        // one party once, and only the set the record is judged against: by x (DEP-23 §4)
+        if seen.iter().any(|k| same_x(k, &c.cosigner_pubkey))
+            || !need.signers.iter().any(|k| same_x(k, &c.cosigner_pubkey))
             || !cosignature_verifies(&r, c)
         {
             return no("the record is not final: a cosignature on it does not count");
@@ -372,7 +373,7 @@ pub fn verify_vault_signature_refusal(
         return no(&format!("the record's move is not one a key signs: {why}"));
     }
     // 2. the accused holds a key of the vault the record's move spends
-    if !vault.contains(&mk) {
+    if !vault.iter().any(|k| same_x(k, &mk)) {
         return no("the accused holds no key of the vault the record's move spends");
     }
     // 3. visibility: an update the accused signed, whose causal chain reaches R

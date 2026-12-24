@@ -6,7 +6,7 @@
 //! `NonConformingUpdate` unless it breaks a rule; one by a stranger is nobody's fault but the
 //! stranger's. As cl-deposits' `accept-update`.
 
-use crate::types::{DisputeState, LedgerState};
+use crate::types::{DisputeState, LedgerState, QuorumMember};
 use crate::SignedLedgerUpdate;
 use bitcoin::secp256k1::PublicKey;
 use deposits_protocol::cosign_threshold::cosign_requirement;
@@ -56,7 +56,20 @@ fn authored(
                 "its fork's author",
             )
         }
-        _ => (same_party(&by, &state.parent_pubkey), "its operator"),
+        // DEP-23 §5, §8.4: a key of the vault records a QuorumRemoval or an OperatorSeat, and a
+        // vacant ledger has no operator
+        LedgerOperation::QuorumRemoval { .. } | LedgerOperation::OperatorSeat { .. }
+            if state.is_one_vault() =>
+        {
+            (
+                state.vault_keys().iter().any(|k| same_party(k, &by)),
+                "a key of its vault",
+            )
+        }
+        _ => (
+            same_party(&by, &state.parent_pubkey) && !(state.is_one_vault() && state.vacant.is_some()),
+            "its operator",
+        ),
     };
     if ok {
         return Ok(());
@@ -96,7 +109,18 @@ pub fn cosigned(
             need.reason
         ));
     }
+    // DEP-23 §4: under one vault the set is the one the requirement names: a record's is the
+    // vault's keys, standbys included
+    let one_vault: Vec<QuorumMember>;
     let quorum = match op {
+        _ if state.is_one_vault() && !state.quorum_members.is_empty() => {
+            let set = state.cosign_requirement(op, update.block_height).signers;
+            one_vault = (state.vault_key_members().into_iter())
+                .filter(|m| set.contains(&m.pubkey))
+                .cloned()
+                .collect();
+            &one_vault[..]
+        }
         _ if !state.quorum_members.is_empty() => &state.quorum_members[..],
         LedgerOperation::QuorumBegin { .. } => &state.next_quorum_members[..],
         _ => &[],
@@ -223,6 +247,7 @@ pub fn parity_copy_among(known: &[PublicKey], update: &SignedLedgerUpdate) -> bo
 pub fn seated_keys(state: &LedgerState) -> Vec<PublicKey> {
     let mut keys = vec![state.operator_key, state.parent_pubkey];
     keys.extend(state.quorum_members.iter().map(|m| m.pubkey));
+    keys.extend(state.quorum_standbys.iter().map(|m| m.pubkey));
     keys.extend(state.next_quorum_members.iter().map(|m| m.pubkey));
     keys
 }
@@ -270,10 +295,12 @@ fn seating_keys(o: &LedgerOperation) -> Vec<PublicKey> {
         | LedgerOperation::QuorumRemoveMember { quorum_member, .. } => vec![*quorum_member],
         LedgerOperation::QuorumBegin {
             quorum_members,
+            quorum_standbys,
             migration_receiver,
             ..
         } => quorum_members
             .iter()
+            .chain(quorum_standbys)
             .map(|m| m.pubkey)
             .chain(*migration_receiver)
             .collect(),

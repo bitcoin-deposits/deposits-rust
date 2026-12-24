@@ -4,10 +4,17 @@
 use super::core::{collateral_floor_bps, QuorumMember};
 use super::ledger_state::{apply_ctx, ruleset_one_vault, LedgerState};
 use crate::messages::{LedgerOperation, QuorumMemberRef};
+use crate::fraud::same_x;
 use crate::onevault::{self, RemovalCase};
 use crate::{DepositsError, DepositsResult};
 use bitcoin::secp256k1::PublicKey;
 use serde::{Deserialize, Serialize};
+
+/// Whether `keys` has `key`'s party: by x (DEP-23 §4; DEP-02 "Keys are compared by x"). A header
+/// key's parity byte is under no hash, so who recorded or signed is never asked of 33 bytes.
+fn holds(keys: &[PublicKey], key: &PublicKey) -> bool {
+    keys.iter().any(|k| same_x(k, key))
+}
 
 /// An `OperatorSeat` whose first rotation is not yet recorded (DEP-23 §8.4).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -124,7 +131,7 @@ impl LedgerState {
             .iter()
             .chain(quorum_standbys)
             .map(|m| m.pubkey)
-            .filter(|k| !have.contains(k))
+            .filter(|k| !have.iter().any(|h| same_x(h, k)))
             .collect()
     }
 
@@ -384,7 +391,7 @@ impl LedgerState {
         }
         if !ctx
             .operator
-            .is_some_and(|r| keys.contains(&r) && !removed_keys.contains(&r))
+            .is_some_and(|r| holds(&keys, &r) && !holds(removed_keys, &r))
         {
             return fail(
                 "removal_recorder",
@@ -394,7 +401,7 @@ impl LedgerState {
         let distinct = removed_keys
             .iter()
             .enumerate()
-            .all(|(i, k)| !removed_keys[..i].contains(k));
+            .all(|(i, k)| !holds(&removed_keys[..i], k));
         if !(distinct && removed_keys.iter().all(|k| keys.contains(k))) {
             return fail(
                 "removed_keys",
@@ -585,6 +592,10 @@ impl LedgerState {
                 "removal_proofs holds something that is not a proof",
             );
         }
+        // DEP-23 §5, DEP-06 §Proof Construction: a proof with an upper-case hex digit is no proof
+        if proofs.iter().any(crate::fraud::has_upper_case_hex) {
+            return fail("removal_proofs", crate::fraud::UPPER_CASE_HEX);
+        }
         // a proof names its accused by its 33-byte key; a key is convicted by its x-only key.
         // Its evidence convicts more: the signers of a faulty update, the keys that signed both
         // of an equivocation's updates.
@@ -613,10 +624,13 @@ impl LedgerState {
             }
         }
         if operator_accused {
-            let operator = hex::encode(self.operator_key.serialize());
+            // the accused is found by x (DEP-06 "The accused is a party, not 33 bytes")
+            let operator = hex::encode(self.operator_key.x_only_public_key().0.serialize());
             let id = self.ledger_id_hex();
             let hit = proofs.iter().any(|p| {
-                field(p, "accused") == operator
+                let a = field(p, "accused");
+                a.len() == 66
+                    && a[2..] == operator
                     && (field(p, "proof_type") == "vaultsignaturerefusal"
                         || field(p, "ledger_id") == id)
             });
@@ -624,15 +638,37 @@ impl LedgerState {
                 return fail("removal_proofs", "no proof accuses the operator");
             }
         }
-        if !uncredited.is_empty()
-            && !proofs.iter().any(|p| {
-                matches!(
-                    field(p, "proof_type").as_str(),
-                    "uncreditedonchainpayment" | "uncreditedlightningpayment"
-                )
-            })
-        {
+        // Two forms of one proof (one `same_fault`) are one proof, and show a payment once.
+        let mut shown: Vec<[u8; 32]> = Vec::new();
+        for p in proofs.iter().filter(|p| {
+            matches!(
+                field(p, "proof_type").as_str(),
+                "uncreditedonchainpayment" | "uncreditedlightningpayment"
+            )
+        }) {
+            let fault = match serde_json::from_value::<crate::fraud::FraudProof>(p.clone()) {
+                Ok(f) => f.same_fault(),
+                Err(_) => {
+                    use sha2::{Digest, Sha256};
+                    Sha256::digest(p.to_string().as_bytes()).into()
+                }
+            };
+            if !shown.contains(&fault) {
+                shown.push(fault);
+            }
+        }
+        if !uncredited.is_empty() && shown.is_empty() {
             return fail("removal_proofs", "uncredited payments, and no proof of one");
+        }
+        if uncredited.len() > shown.len() {
+            return fail(
+                "removal_proofs",
+                format!(
+                    "{} uncredited payments, and {} proofs of one: a proof shows a payment once",
+                    uncredited.len(),
+                    shown.len()
+                ),
+            );
         }
         Ok(())
     }
@@ -652,7 +688,7 @@ impl LedgerState {
         if self.vacant.is_none() && self.seated.is_none() {
             return fail("not_vacant", "the ledger has an operator");
         }
-        let Some(recorder) = ctx.operator.filter(|r| self.vault_keys().contains(r)) else {
+        let Some(recorder) = ctx.operator.filter(|r| holds(&self.vault_keys(), r)) else {
             return fail(
                 "seat_not_a_vault_key",
                 "the seat goes to a key of the vault",
@@ -677,7 +713,7 @@ impl LedgerState {
         });
         self.vacant = None;
         self.next_quorum_members.clear();
-        if !self.drawn.contains(&recorder) {
+        if !holds(&self.drawn, &recorder) {
             self.drawn.push(recorder);
         }
         Ok(())
@@ -710,11 +746,11 @@ impl LedgerState {
             .filter(|m| m.pubkey != *key)
             .count()
             + usize::from(added_role.is_some());
-        let has_winner = (added_role.is_some() && *key == seated.key)
+        let has_winner = (added_role.is_some() && same_x(key, &seated.key))
             || self
                 .next_quorum_members
                 .iter()
-                .any(|m| m.pubkey != *key && m.pubkey == seated.key);
+                .any(|m| m.pubkey != *key && same_x(&m.pubkey, &seated.key));
         onevault::is_shape(total - standbys, standbys) && !has_winner
     }
 

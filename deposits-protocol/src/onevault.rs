@@ -24,6 +24,7 @@ use bitcoin::{
     Address, Amount, Network, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Txid,
     Witness,
 };
+use crate::fraud::same_x;
 use sha2::{Digest, Sha256};
 
 /// The only ruleset of DEP-23 (DEP-18 §one-vault-v10).
@@ -427,7 +428,7 @@ pub fn succession_candidates(
     let pick = |drawn: &[PublicKey]| -> Vec<PublicKey> {
         let able = |ks: &[PublicKey]| -> Vec<PublicKey> {
             ks.iter()
-                .filter(|k| !drawn.contains(k) && cap(k) >= floor_msats)
+                .filter(|k| !drawn.iter().any(|d| same_x(d, k)) && cap(k) >= floor_msats)
                 .copied()
                 .collect()
         };

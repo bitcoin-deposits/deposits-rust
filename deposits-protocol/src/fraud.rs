@@ -52,7 +52,7 @@ pub const UPPER_CASE_HEX: &str = "hex in a proof is lower-case";
 /// Whether a string of `v`, at any depth, is hex digits and nothing else, not empty, and has a
 /// digit in upper case. By what the string holds, not by the field it is in: both programs refuse
 /// the same set.
-fn has_upper_case_hex(v: &serde_json::Value) -> bool {
+pub(crate) fn has_upper_case_hex(v: &serde_json::Value) -> bool {
     match v {
         serde_json::Value::String(s) => {
             !s.is_empty()
