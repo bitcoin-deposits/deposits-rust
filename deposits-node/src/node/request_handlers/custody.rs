@@ -733,37 +733,19 @@ impl Node {
         (true, Some(result.to_string()), None)
     }
 
-    /// Sign a proposed quorum rotation transaction.
-    ///
-    /// Rotation TX shape (deterministic, built via
-    /// `ReservesSpendBuilder::build_spend_transaction`):
-    ///   - 1 input: the current reserves UTXO (Taproot, tier-0 majority leaf)
-    ///   - 1 output: a new Taproot reserves UTXO whose voter set is derived
-    ///     from the rotating operator + the ledger's `next_quorum_members`
-    ///
-    /// Cosigner verification (refuse on any failure):
-    ///   - We are a current quorum member for the ledger (i.e. we hold a
-    ///     `QuorumJoin` record and our pubkey is in the active set).
-    ///   - The ledger is healthy: `QuorumState::Active`, not past expiry,
-    ///     dispute_state == Normal.
-    ///   - The proposed TX's single input matches the on-chain reserves
-    ///     UTXO (via esplora lookup of the latest QuorumBegin's
-    ///     `reserves_id`).
-    ///   - The proposed TX's single output is the *expected* rotated
-    ///     Taproot script_pubkey, computed by replaying the ledger and
-    ///     building `TapscriptReservesBuilder` against `next_quorum_members`
-    ///     (or the current active set if `next_quorum_members` is empty —
-    ///     e.g. a ruleset-only rotation with no membership change).
-    ///   - Recomputed sighash matches the one in the request (proves the
-    ///     operator didn't lie about what they want us to sign).
+    /// DEP-23 §4 `rotation_sign`: sign the rungs of the move a FINAL record names, and no other
+    /// spend of the vault. The record (carried in `quorum_begin`) is a `QuorumBegin`, signed by
+    /// the ledger's operator, or a `QuorumRemoval`, signed by a key of the vault; it must carry
+    /// the signatures §4 asks, extend our replica, and name the move we build ourselves from
+    /// the replica as it stood before it. One signature per rung, and one more per rung for a
+    /// splice-in that sits at the vault's own script. Mirrors cl-deposits'
+    /// `handle-rotation-sign` and `handle-removal-sign`.
     pub(crate) async fn process_rotation_sign_request(
         &self,
         request: &crate::nostr::LedgerRequest,
     ) -> (bool, Option<String>, Option<String>) {
-        use deposits_core::tapscript_reserves::{
-            ReservesSpendBuilder, TapscriptReservesBuilder, VoterSet,
-        };
-        use deposits_core::{LedgerOperation, QuorumState, TlvDecode};
+        use crate::node::one_vault;
+        use deposits_core::{LedgerOperation, TlvDecode};
         use deposits_signer_api::{SigPurpose, SignContext};
 
         let ledger_prefix = &request.ledger_id[..16.min(request.ledger_id.len())];
@@ -771,8 +753,7 @@ impl Node {
             tracing::info!("[rotation_sign] refused for {}: {}", ledger_prefix, m);
             (false, None, Some(m))
         };
-        // DEP-03 §Rotation ordering: the final QuorumBegin naming the rungs, and the rungs.
-        let Some(qb) = request
+        let Some(rec) = request
             .params
             .get("quorum_begin")
             .and_then(|v| v.as_str())
@@ -781,106 +762,79 @@ impl Node {
             })
             .and_then(|b| deposits_core::types::SignedLedgerUpdate::tlv_decode(&b).ok())
         else {
-            return refuse(
-                "no quorum_begin: a member signs only rungs a final QuorumBegin names".into(),
-            );
+            return refuse("no record: a key signs only rungs a final record names".into());
         };
-        let rungs: Vec<bitcoin::Transaction> = request
-            .params
-            .get("unsigned_rungs")
-            .and_then(|v| v.as_array())
-            .map(|a| {
-                a.iter()
-                    .filter_map(|v| v.as_str())
-                    .filter_map(|h| hex::decode(h).ok())
-                    .filter_map(|b| bitcoin::consensus::deserialize(&b).ok())
-                    .collect()
-            })
-            .unwrap_or_default();
-        if rungs.is_empty() {
-            return refuse("no unsigned_rungs".into());
-        }
-        let tier_index = request
-            .params
-            .get("tier_index")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0) as usize;
         // as every update that enters singly (cl-deposits restores here too): a copy is the update
-        let qb = self.restored_at_the_door(&request.ledger_id, qb);
-        let Ok(op @ LedgerOperation::QuorumBegin { .. }) = LedgerOperation::tlv_decode(&qb.message)
-        else {
-            return refuse("quorum_begin is not a QuorumBegin".into());
+        let rec = self.restored_at_the_door(&request.ledger_id, rec);
+        let Ok(op) = LedgerOperation::tlv_decode(&rec.message) else {
+            return refuse("the record does not decode".into());
+        };
+        let removal = match &op {
+            LedgerOperation::QuorumBegin { .. } => false,
+            LedgerOperation::QuorumRemoval { .. } => true,
+            _ => return refuse("the record is neither a QuorumBegin nor a QuorumRemoval".into()),
         };
 
-        // Our replica as it stood before the QuorumBegin.
-        let (upto, live, applied, snapshot) = {
+        // Our replica as it stood before the record. A removal extends the ledger's last
+        // conforming update (DEP-23 §5), which may lie below our tip: what we hold from its
+        // sequence on is then no part of what we judge.
+        let (pre, live, applied, snapshot, holds) = {
             let ledgers = self.handler.ledgers.lock().unwrap();
             let Some(arc) = ledgers.get(&request.ledger_id) else {
                 return refuse("ledger not locally held".into());
             };
             let l = arc.read().unwrap();
-            if let Some(why) = crate::node::cosign_policy::refusal_for(
-                &ledgers,
-                &request.ledger_id,
-                &l,
-                &self.node_id_hex,
-            ) {
-                return refuse(format!("operator deposed: {why}"));
-            }
-            if qb.ledger_id != l.state.ledger_id || qb.operator_id != l.state.operator_key {
-                return refuse("the QuorumBegin is not this ledger's operator's".into());
+            if rec.ledger_id != l.state.ledger_id {
+                return refuse("the record is not this ledger's".into());
             }
             let applied = l
                 .history
                 .last()
-                .is_some_and(|u| u.sequence_number >= qb.sequence_number);
-            let upto: Vec<deposits_core::types::SignedLedgerUpdate> = l
+                .is_some_and(|u| u.sequence_number >= rec.sequence_number);
+            // Our replica already took this very record. Its parent may then be another
+            // cosignature variant of the same update than the one the record's previous_hash
+            // names (the content hash covers the cosignatures): the chain was judged when we
+            // applied it.
+            let holds = l.history.iter().rev().any(|u| {
+                u.sequence_number == rec.sequence_number
+                    && u.operator_signature == rec.operator_signature
+                    && u.message == rec.message
+            });
+            let pre: Vec<deposits_core::types::SignedLedgerUpdate> = l
                 .history
                 .iter()
-                .filter(|u| u.sequence_number <= qb.sequence_number)
+                .filter(|u| u.sequence_number < rec.sequence_number)
                 .cloned()
                 .collect();
             let snapshot = l
                 .pre_quorum_begin
                 .as_ref()
-                .filter(|(seq, _)| *seq == qb.sequence_number)
+                .filter(|(seq, _)| *seq == rec.sequence_number && holds)
                 .map(|(_, st)| st.clone());
-            (upto, l.state.clone(), applied, snapshot)
+            (pre, l.state.clone(), applied, snapshot, holds)
         };
-        // Disk reads below, outside the ledgers lock. The genesis and the governing QuorumBegin
-        // may have left the capped in-memory history, and so may this QuorumBegin and everything
-        // below it (signet, 2026-12-16: refs that held B, H and J refused their rungs as "empty
-        // replica").
-        let mut history =
+        // Disk reads below, outside the ledgers lock: the genesis and the record that made the
+        // vault may have left the capped in-memory history, and so may this record and
+        // everything below it (signet, 2026-12-16: refs refused their rungs as "empty replica").
+        let history =
             self.handler
-                .complete_history_below(&request.ledger_id, qb.sequence_number + 1, upto);
-        // Our replica already took this very QuorumBegin (same operator-signed message).
-        // Its parent may then be another cosignature variant of the same update than the
-        // one the QuorumBegin's previous_hash names (the content hash covers the
-        // cosignatures): the chain was judged when we applied it, not something to judge
-        // again from our copy's hash (signet soak, 2026-10-28: K's rungs refused for good).
-        let holds_qb = history.iter().rev().any(|u| {
-            u.sequence_number == qb.sequence_number
-                && u.operator_signature == qb.operator_signature
-                && u.message == qb.message
-        });
-        history.retain(|u| u.sequence_number < qb.sequence_number);
+                .complete_history_below(&request.ledger_id, rec.sequence_number, pre);
         let state = if !applied {
             live
         } else if let Some(st) = snapshot.or_else(|| {
             self.handler
-                .persisted_state_before(&request.ledger_id, qb.sequence_number)
+                .persisted_state_before(&request.ledger_id, rec.sequence_number)
         }) {
             st
         } else {
             let mut st = deposits_core::LedgerState::new(
-                live.operator_key,
+                history.first().map_or(live.operator_key, |u| u.operator_id),
                 live.reserves_key.clone(),
                 live.genesis_block,
             );
             for u in &history {
                 if let Err(e) = st.apply_update_in_place(u) {
-                    return refuse(format!("replay before the QuorumBegin: {e}"));
+                    return refuse(format!("replay before the record: {e}"));
                 }
             }
             st
@@ -888,212 +842,129 @@ impl Node {
         let Some(tip) = history.last() else {
             return refuse("empty replica".into());
         };
-        // A replica behind the QuorumBegin is a gap, not a mismatch: queue it for the background
-        // gap-fill (off the run loop) and answer "not yet"; the operator asks again for a recorded
-        // rotation, and by then we judge it on the caught-up replica (signet soak, 2026-10-28:
-        // members refused K's rungs for good while their replicas lagged).
-        if tip.sequence_number + 1 < qb.sequence_number {
+        // A replica behind the record is a gap, not a mismatch: queue it for the background
+        // gap-fill and answer "not yet"; whoever gathers the signatures asks again.
+        if tip.sequence_number + 1 < rec.sequence_number {
             self.stale_joined_ledgers
                 .lock()
                 .unwrap()
                 .insert(request.ledger_id.clone());
             return refuse(format!(
-                "not yet: our replica is at seq {}, behind the QuorumBegin at {}; catching up, retry",
-                tip.sequence_number, qb.sequence_number
+                "not yet: our replica is at seq {}, behind the record at {}; catching up, retry",
+                tip.sequence_number, rec.sequence_number
             ));
         }
-        if tip.sequence_number + 1 != qb.sequence_number
-            || (state.chain_tip_hash != qb.previous_hash && !holds_qb)
+        if tip.sequence_number + 1 != rec.sequence_number
+            || (state.chain_tip_hash != rec.previous_hash && !holds)
         {
             return refuse(format!(
-                "the QuorumBegin does not extend our replica: it is seq {} on {}, our tip before it \
-                 is seq {} at {} ({})",
-                qb.sequence_number,
-                hex::encode(&qb.previous_hash[..8]),
+                "the record does not extend our replica: it is seq {} on {}, our tip before it \
+                 is seq {} at {}",
+                rec.sequence_number,
+                hex::encode(&rec.previous_hash[..8]),
                 tip.sequence_number,
                 hex::encode(&state.chain_tip_hash[..8]),
-                if applied { "rebuilt" } else { "live" }
             ));
         }
-        if qb.verify_operator_signature().is_err() {
-            return refuse("the QuorumBegin's operator signature does not verify".into());
+        // Who recorded it (DEP-23 §4, §5).
+        let vault_keys = state.vault_keys();
+        if removal {
+            let LedgerOperation::QuorumRemoval { removed_keys, .. } = &op else {
+                unreachable!()
+            };
+            if !vault_keys.contains(&rec.operator_id) || removed_keys.contains(&rec.operator_id) {
+                return refuse(
+                    "the QuorumRemoval is not recorded by a key of the vault it leaves in".into(),
+                );
+            }
+        } else if state.seated_operator() != Some(rec.operator_id) {
+            return refuse("the QuorumBegin is not this ledger's operator's".into());
         }
-        if state.quorum_state != QuorumState::Active
-            || state.dispute_state != deposits_core::types::DisputeState::Normal
-        {
-            return refuse("the ledger is not active and undisputed".into());
+        if rec.verify_operator_signature().is_err() {
+            return refuse("the record's signature by its recorder does not verify".into());
         }
-        let current: Vec<bitcoin::secp256k1::PublicKey> =
-            state.quorum_members.iter().map(|m| m.pubkey).collect();
-        if !current.iter().any(|k| self.is_me(k)) {
-            return refuse("not a member of the spent vault".into());
+        if !vault_keys.iter().any(|k| self.is_me(k)) {
+            return refuse("we hold no key of the spent vault".into());
         }
-        // Member policy (REVIEW 11): the opt-out covers the rungs too, judged against the spent
-        // vault's quorum (the state before the QuorumBegin), never the new one, or our signature
-        // could still carry a rotation we declined over its threshold.
-        if !deposits_core::types::rung_sign_policy_allows(
-            qb.block_height,
-            state.quorum_expiry,
-            deposits_core::types::cosign_post_expiry_policy(),
-        ) {
-            return refuse(format!(
-                "member policy: we do not sign the rungs of a rotation past quorum_expiry {:?}",
-                state.quorum_expiry
-            ));
+        // Final: signed by the keys §4 names, to the number it asks.
+        let need = state.cosign_requirement(&op, rec.block_height);
+        if let Err(e) = rec.verify_cosign_signatures(&need.signers, need.required) {
+            return refuse(format!("the record is not final: {e}"));
         }
-        // The new vault is the one the declared quorum can spend (DEP-05 §QuorumBegin): the rungs
-        // pay `reserves_id`, and cosignatures gathered by an earlier build did not check it.
-        if let Err(e) = crate::node::acquisition_rules::declared_vault_script(
-            &op,
-            &state.operator_key,
-            self.wallet.network(),
-        ) {
-            return refuse(e);
+        // The ledger's own rules, on the replica it extends (a QuorumBegin's were judged when
+        // it was cosigned and applied; a removal may never reach our replica by the relay).
+        if removal {
+            let ctx = deposits_core::types::ApplyCtx {
+                height: rec.block_height,
+                seq: rec.sequence_number,
+                hash: [0u8; 32],
+                operator: Some(rec.operator_id),
+            };
+            let violations = deposits_core::types::with_apply_ctx(ctx, || {
+                state.check_speculative_at(
+                    &op,
+                    &deposits_core::dep16::Dep16Authorizer::new(),
+                    rec.block_height,
+                    rec.block_height,
+                )
+            });
+            if !violations.is_empty() {
+                return refuse(format!(
+                    "the QuorumRemoval does not conform: {violations:?}"
+                ));
+            }
         }
-        // Final: cosigned by the quorum that governs it (its establishment threshold).
-        let required =
-            deposits_core::cosign_threshold::cosign_requirement(&state, &op, qb.block_height)
-                .required_sigs;
-        if let Err(e) = qb.verify_cosign_signatures(&current, required) {
-            return refuse(format!("the QuorumBegin is not final: {e}"));
-        }
-        let splice_prevout = match &op {
-            LedgerOperation::QuorumBegin {
-                splice_in_outpoint: Some((stxid, svout)),
-                ..
-            } => match self.wallet.splice_prevout(*stxid, *svout, 1) {
-                Ok(p) => Some(p),
-                Err(e) => return refuse(e),
-            },
-            _ => None,
-        };
-        let recorded = crate::node::vault_watch::current_vault(&history).map(|(o, _)| o);
-        let gov_op = deposits_core::rotation_order::rotating_quorum_begin_seq(&history)
-            .and_then(|g| history.iter().find(|u| u.sequence_number == g))
-            .and_then(|u| LedgerOperation::tlv_decode(&u.message).ok());
-        let Some(LedgerOperation::QuorumBegin {
-            ledger_hash: gov_hash,
-            quorum_expiry: gov_expiry,
-            quorum_members: gov_members,
-            protocol_version: gov_ruleset,
-            ..
-        }) = gov_op.clone()
-        else {
-            return refuse("no vault to rotate".into());
-        };
-        let reserves_script = match state
-            .reserves_key
-            .parse::<bitcoin::Address<bitcoin::address::NetworkUnchecked>>()
-            .ok()
-            .and_then(|a| a.require_network(self.wallet.network()).ok())
-        {
-            Some(a) => a.script_pubkey(),
-            None => return refuse("reserves_id does not parse".into()),
-        };
-        let rungs_gov = gov_op
-            .as_ref()
-            .map(deposits_core::vault_spend::quorum_begin_rungs)
-            .unwrap_or_default();
-        let rung_outpoints: Vec<bitcoin::OutPoint> = rungs_gov
-            .iter()
-            .map(|t| {
-                bitcoin::OutPoint::new(
-                    bitcoin::Txid::from_byte_array(*t),
-                    recorded.map_or(0, |o| o.vout),
+
+        // The move, rebuilt.
+        let chain = self.chain();
+        let built = if removal {
+            one_vault::check_removal_move(&*chain, &history, &state, &op, rec.previous_hash)
+        } else {
+            let proposed: Result<Vec<crate::vault_chain::MoveTx>, String> = request
+                .params
+                .get("unsigned_rungs")
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| "no unsigned_rungs".to_string())
+                .and_then(|a| {
+                    a.iter()
+                        .map(|v| {
+                            let b = v
+                                .as_str()
+                                .and_then(|h| hex::decode(h).ok())
+                                .ok_or("unsigned_rungs is not hex")?;
+                            chain.parse_tx(&b)
+                        })
+                        .collect()
+                });
+            proposed.and_then(|proposed| {
+                one_vault::check_signed_rotation(
+                    &*chain,
+                    &history,
+                    &state,
+                    &op,
+                    &proposed,
+                    rec.block_height,
+                    rec.previous_hash,
                 )
             })
-            .collect();
-        let (vault_outpoint, vault_sats) = match self
-            .wallet
-            .vault_utxo_rungs(&rung_outpoints, &reserves_script)
-        {
-            Ok(Some(u)) => u,
-            Ok(None) => return refuse("vault outpoint is spent or unknown".into()),
-            Err(e) => return refuse(format!("vault lookup: {e}")),
         };
-        let vault_override = (Some(vault_outpoint) != rung_outpoints.first().copied())
-            .then_some((vault_outpoint, vault_sats));
-        if let Err(e) = deposits_core::rotation_order::verify_rotation_rungs(
-            &history,
-            &state,
-            qb.block_height,
-            &op,
-            &rungs,
-            self.wallet.network(),
-            splice_prevout.clone(),
-            vault_override,
-            qb.previous_hash,
-        ) {
-            return refuse(format!(
-                "the rungs are not the ladder the QuorumBegin names: {e}"
-            ));
-        }
-        // The spent vault's tier leaf, for the sighashes.
-        let voter_set = VoterSet::new(
-            state.operator_key,
-            gov_members
-                .iter()
-                .map(|m| m.pubkey)
-                .filter(|pk| *pk != state.operator_key)
-                .collect(),
-        );
-        let ruleset = deposits_core::ruleset::resolve_or_current(gov_ruleset.as_deref());
-        let config = (ruleset.tier_config_factory)(voter_set.all_voters().len(), gov_expiry);
-        let Some(tier) = config.tiers.get(tier_index).cloned() else {
-            return refuse(format!("tier_index {tier_index} out of range"));
-        };
-        if rungs[0].lock_time.to_consensus_u32() != tier.timelock_blocks {
-            return refuse("tier_index is not the rungs' tier".into());
-        }
-        let builder =
-            TapscriptReservesBuilder::new(voter_set, config, self.wallet.network(), gov_hash);
-        // DEP-06: this QuorumBegin is the only answer to a challenge of these rungs. Final under
-        // DEP-05 is not enough when the spent tier's floor is higher (a rotation planned at tier 0
-        // and recorded after tier 1 opened carries the minority DEP-05 then asks): signet C,
-        // 2026-11-16, was signed by five over a QuorumBegin no judge accepts, and all five were
-        // proved. Mirrors cl-deposits' HANDLE-ROTATION-SIGN; vector rotation_answer_floor.json.
-        match deposits_core::vault_spend::answer_cosign_need(&builder, &tier, &state.operator_key) {
-            Some((keys, need)) => {
-                let have = deposits_core::vault_spend::tier_cosignatures(&qb, &keys);
-                if have < need {
-                    return refuse(format!(
-                        "the QuorumBegin carries {have} of the {need} cosignatures by the spent \
-                         vault's tier that answer its rungs (DEP-06): signing would be a spend no \
-                         judge can answer"
-                    ));
-                }
-            }
-            None => return refuse("the spent tier's answer floor cannot be computed".into()),
-        }
-        let leaf = match builder.build_threshold_leaf(&tier) {
+        let ladder = match built {
             Ok(l) => l,
-            Err(e) => return refuse(format!("tier leaf: {e:?}")),
+            Err(e) => {
+                return refuse(format!(
+                    "the rungs are not the move the record names: {e}"
+                ))
+            }
         };
-        let more: Vec<bitcoin::TxOut> = splice_prevout.iter().cloned().collect();
-        let splice_vault = splice_prevout
-            .as_ref()
-            .is_some_and(|p| p.script_pubkey == reserves_script);
+        let signer = |h: &[u8; 32]| self.sign_on_chain(h);
         let sign_input = |i: usize| -> Result<Vec<String>, String> {
-            rungs
+            ladder
+                .rungs
                 .iter()
-                .map(|r| {
-                    let h = ReservesSpendBuilder::compute_sighash_with(
-                        r,
-                        i,
-                        vault_sats,
-                        &reserves_script,
-                        &leaf,
-                        &more,
-                    )
-                    .map_err(|e| format!("sighash: {e:?}"))?;
-                    self.handler
-                        .signer
-                        .bip340_sign(
-                            &SignContext::no_ledger(SigPurpose::OnchainSighash),
-                            h.as_ref(),
-                        )
+                .map(|tx| {
+                    chain
+                        .sign_rung(tx, i, &ladder.spent, &ladder.current.vault, &signer)
                         .map(hex::encode)
-                        .map_err(|e| format!("sign: {e}"))
                 })
                 .collect()
         };
@@ -1101,6 +972,12 @@ impl Node {
             Ok(s) => s,
             Err(e) => return refuse(e),
         };
+        // DEP-03: a splice-in at the vault's own script is signed through the same leaf.
+        let splice_vault = !removal
+            && ladder
+                .splice
+                .as_ref()
+                .is_some_and(|s| s.destination == ladder.current.vault.destination);
         let splice_signatures = if splice_vault {
             match sign_input(1) {
                 Ok(s) => Some(s),
@@ -1110,17 +987,19 @@ impl Node {
             None
         };
         tracing::info!(
-            "[rotation_sign] signed the {} rungs of {}'s rotation (QuorumBegin seq {}) at tier {}",
-            rungs.len(),
+            "[rotation_sign] signed the {} rungs of the {} on {} (seq {})",
+            ladder.rungs.len(),
+            if removal { "removal" } else { "rotation" },
             ledger_prefix,
-            qb.sequence_number,
-            tier_index
+            rec.sequence_number,
         );
-        let result = serde_json::json!({
+        let mut result = serde_json::json!({
             "signer": hex::encode(self.key_on(&request.ledger_id).serialize()),
             "signatures": signatures,
-            "splice_signatures": splice_signatures,
         });
+        if let Some(s) = splice_signatures {
+            result["splice_signatures"] = serde_json::json!(s);
+        }
         (true, Some(result.to_string()), None)
     }
 

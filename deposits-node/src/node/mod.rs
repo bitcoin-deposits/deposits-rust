@@ -1017,6 +1017,7 @@ pub mod ledger_queries;
 pub mod ledger_repair;
 pub mod lottery_recovery;
 pub mod main_loop;
+pub mod one_vault;
 pub mod operations;
 pub(crate) mod promise_policy;
 pub(crate) mod ln_settle;

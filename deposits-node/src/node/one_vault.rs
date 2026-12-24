@@ -1,0 +1,735 @@
+//! DEP-23 between nodes: what a key of a vault checks before it signs a record or a move.
+//!
+//! Every check here is made on the replica as it stood before the record (`history`, `state`)
+//! and on this node's own chain, through [`Chain`]: the moves are rebuilt, never taken from the
+//! request. Mirrors cl-deposits' `expected-ladder`, `check-rotation-rungs`,
+//! `check-reserves-outpoint`, `removal-ladder` and `check-removal-move`.
+
+use bitcoin::secp256k1::PublicKey;
+use deposits_core::messages::LedgerOperation;
+use deposits_core::onevault::RemovalCase;
+use deposits_core::types::{LedgerState, SignedLedgerUpdate};
+use deposits_core::TlvDecode;
+
+use crate::vault_chain::{
+    Chain, ChainVault, Destination, MoveTx, Outpoint, RemovalSpec, RotationSpec, Seats,
+    SpentOutput, Splice,
+};
+
+/// The vault a ledger names: the one its latest record made.
+pub struct NamedVault {
+    pub vault: ChainVault,
+    pub outpoint: Outpoint,
+    /// What it holds, in the chain's base unit.
+    pub amount: u64,
+    /// The sequence of the record that made it.
+    pub record_seq: u64,
+}
+
+/// A move as its signers rebuild it.
+pub struct Ladder {
+    pub rungs: Vec<MoveTx>,
+    /// What every rung's signatures commit to of what it spends.
+    pub spent: Vec<SpentOutput>,
+    pub current: NamedVault,
+    pub splice: Option<Splice>,
+    pub next: ChainVault,
+}
+
+/// The fields of a record that make a vault, whichever record it is.
+struct VaultRecord {
+    members: Vec<PublicKey>,
+    standbys: Vec<PublicKey>,
+    ledger_hash: [u8; 32],
+    new_outpoint_txid: [u8; 32],
+    new_outpoint_vout: u32,
+    amount: u64,
+    collateral_amount: u64,
+    rungs: Vec<[u8; 32]>,
+}
+
+fn vault_record(op: &LedgerOperation) -> Option<VaultRecord> {
+    match op {
+        LedgerOperation::QuorumBegin {
+            quorum_members,
+            quorum_standbys,
+            ledger_hash,
+            new_outpoint_txid,
+            new_outpoint_vout,
+            amount,
+            collateral_amount,
+            rotation_rungs,
+            ..
+        }
+        | LedgerOperation::QuorumRemoval {
+            quorum_members,
+            quorum_standbys,
+            ledger_hash,
+            new_outpoint_txid,
+            new_outpoint_vout,
+            amount,
+            collateral_amount,
+            rotation_rungs,
+            ..
+        } => Some(VaultRecord {
+            members: quorum_members.iter().map(|m| m.pubkey).collect(),
+            standbys: quorum_standbys.iter().map(|m| m.pubkey).collect(),
+            ledger_hash: *ledger_hash,
+            new_outpoint_txid: *new_outpoint_txid,
+            new_outpoint_vout: *new_outpoint_vout,
+            amount: *amount,
+            collateral_amount: *collateral_amount,
+            rungs: if rotation_rungs.is_empty() {
+                vec![*new_outpoint_txid]
+            } else {
+                rotation_rungs.clone()
+            },
+        }),
+        _ => None,
+    }
+}
+
+/// The rungs a record names (DEP-03 §Fee ladder), rung 0 first.
+pub fn record_rungs(op: &LedgerOperation) -> Vec<[u8; 32]> {
+    vault_record(op).map(|r| r.rungs).unwrap_or_default()
+}
+
+/// The newest update of `history` that made a vault: a `QuorumBegin` or a `QuorumRemoval`.
+pub fn latest_vault_record(
+    history: &[SignedLedgerUpdate],
+) -> Option<(&SignedLedgerUpdate, LedgerOperation)> {
+    history
+        .iter()
+        .filter_map(|u| {
+            let op = LedgerOperation::tlv_decode(&u.message).ok()?;
+            vault_record(&op).map(|_| (u, op))
+        })
+        .max_by_key(|(u, _)| u.sequence_number)
+}
+
+fn hex8(b: &[u8]) -> String {
+    hex::encode(&b[..b.len().min(8)])
+}
+
+/// The vault `history` names, whether or not the move that made it has confirmed: its keys
+/// from its record, its outpoint the rung of that record our chain holds (DEP-03 §Fee ladder),
+/// rung 0 at the recorded amounts when it shows none.
+pub fn named_vault(chain: &dyn Chain, history: &[SignedLedgerUpdate]) -> Result<NamedVault, String> {
+    let (u, op) = latest_vault_record(history).ok_or("no vault: the ledger has no QuorumBegin")?;
+    let r = vault_record(&op).expect("a vault record");
+    let vault = chain.make_vault(&Seats {
+        members: &r.members,
+        standbys: &r.standbys,
+        ledger_hash: r.ledger_hash,
+    })?;
+    let recorded = (r.amount + r.collateral_amount) / 1000;
+    let mut found = None;
+    if r.rungs.len() > 1 {
+        for (i, txid) in r.rungs.iter().enumerate() {
+            let o = Outpoint {
+                txid: *txid,
+                vout: r.new_outpoint_vout,
+            };
+            if let Some(info) = chain.unspent_output(&o)? {
+                // rung 0 holds the recorded amounts; a higher rung, what the chain says
+                found = Some((o, if i == 0 { recorded } else { info.amount }));
+                break;
+            }
+        }
+    }
+    let (outpoint, amount) = found.unwrap_or((
+        Outpoint {
+            txid: r.rungs[0],
+            vout: r.new_outpoint_vout,
+        },
+        recorded,
+    ));
+    Ok(NamedVault {
+        vault,
+        outpoint,
+        amount,
+        record_seq: u.sequence_number,
+    })
+}
+
+/// A splice-in a record names, looked up on our chain: confirmed, unspent, and holding what
+/// the record says (DEP-20 §4).
+fn splice_in(
+    chain: &dyn Chain,
+    outpoint: &Option<([u8; 32], u32)>,
+    amount_msats: &Option<u64>,
+) -> Result<Option<Splice>, String> {
+    let Some((txid, vout)) = outpoint else {
+        return if amount_msats.is_some() {
+            Err("splice_in_amount_msats without a splice_in_outpoint".into())
+        } else {
+            Ok(None)
+        };
+    };
+    let o = Outpoint {
+        txid: *txid,
+        vout: *vout,
+    };
+    let info = chain
+        .unspent_output(&o)?
+        .ok_or_else(|| format!("splice-in outpoint {}:{vout} is spent or unknown", hex8(txid)))?;
+    if info.confirmations < 1 {
+        return Err("splice-in outpoint is unconfirmed".into());
+    }
+    if *amount_msats != Some(info.amount * 1000) {
+        return Err("splice_in_amount_msats is not the outpoint's value".into());
+    }
+    Ok(Some(Splice {
+        outpoint: o,
+        amount: info.amount,
+        destination: info.destination,
+    }))
+}
+
+fn ids(chain: &dyn Chain, rungs: &[MoveTx]) -> Result<Vec<[u8; 32]>, String> {
+    rungs.iter().map(|t| chain.tx_id(t)).collect()
+}
+
+fn same_rungs(chain: &dyn Chain, ours: &[MoveTx], theirs: &[MoveTx]) -> Result<bool, String> {
+    if ours.len() != theirs.len() {
+        return Ok(false);
+    }
+    for (a, b) in ours.iter().zip(theirs) {
+        if chain.tx_unsigned_bytes(a)? != chain.tx_unsigned_bytes(b)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// DEP-03: the rungs of the rotation the `QuorumBegin` `op` (signed at `height`, extending the
+/// update whose chain hash is `anchor`) records, built from the replica as it stood before it.
+/// The new vault is the one `op`'s own keys and `ledger_hash` give, which must be its
+/// `reserves_id`.
+pub fn rotation_ladder(
+    chain: &dyn Chain,
+    history: &[SignedLedgerUpdate],
+    state: &LedgerState,
+    op: &LedgerOperation,
+    height: u32,
+    anchor: [u8; 32],
+) -> Result<Ladder, String> {
+    let LedgerOperation::QuorumBegin {
+        reserves_id,
+        collateral_amount,
+        exit_cutoff_height,
+        splice_in_outpoint,
+        splice_in_amount,
+        migration_manifest,
+        ..
+    } = op
+    else {
+        return Err("not a QuorumBegin".into());
+    };
+    let current = named_vault(chain, history)?;
+    let splice = splice_in(chain, splice_in_outpoint, splice_in_amount)?;
+    let r = vault_record(op).expect("a QuorumBegin");
+    let next = chain.make_vault(&Seats {
+        members: &r.members,
+        standbys: &r.standbys,
+        ledger_hash: r.ledger_hash,
+    })?;
+    if !chain.vault_named(&next, reserves_id) {
+        return Err("reserves_id is not the vault of the quorum the QuorumBegin declares".into());
+    }
+    let extras: Vec<(Destination, u64)> =
+        deposits_core::rotation_order::settlement_outputs(state, height, *exit_cutoff_height)
+            .0
+            .into_iter()
+            .map(|(spk, sats)| (spk.to_bytes(), sats))
+            .collect();
+    let rungs = chain.rotation_rungs(&RotationSpec {
+        vault: current.outpoint,
+        vault_amount: current.amount,
+        voters: current.vault.keys.len(),
+        feerate: state.rotation_feerate(),
+        new_vault: &next,
+        extras: &extras,
+        splice: splice.as_ref(),
+        anchor,
+        collateral_msats: *collateral_amount,
+        max_rungs: if migration_manifest.is_empty() {
+            chain.max_rungs()
+        } else {
+            1
+        },
+    })?;
+    let spent = chain.spent_outputs(
+        &current.vault,
+        &current.outpoint.txid,
+        current.amount,
+        splice.as_ref(),
+    )?;
+    Ok(Ladder {
+        rungs,
+        spent,
+        current,
+        splice,
+        next,
+    })
+}
+
+/// DEP-03 Rotation ordering, step 2: `proposed` (unsigned rungs, rung order) is, byte for
+/// byte, the ladder we build for the `QuorumBegin` `op` extending our tip; their ids are
+/// `op`'s `rotation_rungs` (rung 0's its new outpoint); every output relays; and rung 0's
+/// amounts are `op`'s. Nothing is signed on chain yet, so there is no witness to check.
+pub fn check_rotation_rungs(
+    chain: &dyn Chain,
+    history: &[SignedLedgerUpdate],
+    state: &LedgerState,
+    op: &LedgerOperation,
+    proposed: &[MoveTx],
+    height: u32,
+    anchor: [u8; 32],
+) -> Result<Ladder, String> {
+    let LedgerOperation::QuorumBegin {
+        spending_txid,
+        new_outpoint_txid,
+        new_outpoint_vout,
+        amount,
+        collateral_amount,
+        exit_cutoff_height,
+        quorum_members,
+        ..
+    } = op
+    else {
+        return Err("not a QuorumBegin".into());
+    };
+    let first = proposed
+        .first()
+        .ok_or("a rotating QuorumBegin must carry rotation_rungs_tx")?;
+    if chain.tx_id(first)? != *new_outpoint_txid || spending_txid != new_outpoint_txid {
+        return Err("rung 0 is not the QuorumBegin's new outpoint".into());
+    }
+    let ladder = rotation_ladder(chain, history, state, op, height, anchor)?;
+    if ladder.rungs.is_empty() || !same_rungs(chain, &ladder.rungs, proposed)? {
+        return Err(format!(
+            "rotation_rungs_tx differ from the DEP-03 ladder we build ({} rungs against {})",
+            ladder.rungs.len(),
+            proposed.len()
+        ));
+    }
+    if *new_outpoint_vout != chain.vault_vout(&ladder.rungs[0], &ladder.next)? {
+        return Err("rung 0 is not the QuorumBegin's new outpoint".into());
+    }
+    if ids(chain, &ladder.rungs)? != record_rungs(op) {
+        return Err("rotation_rungs is not the ladder's txids".into());
+    }
+    for tx in proposed {
+        if let Some(why) = chain.unrelayable(tx) {
+            return Err(why);
+        }
+    }
+    let new = chain.vault_value(&ladder.rungs[0], &ladder.next)?;
+    if new != (amount + collateral_amount) / 1000 {
+        return Err("QuorumBegin amounts do not sum to the rotation's new vault".into());
+    }
+    // DEP-20 §3-4, DEP-23 §11.2: collateral bears the vault's part of the fee and what a higher
+    // rung of the last rotation took; reserves fall only by the exits paid out of them.
+    let (extras, exits_cost, dorm_cost) =
+        deposits_core::rotation_order::settlement_outputs(state, height, *exit_cutoff_height);
+    let extras_sum: u64 = extras.iter().map(|(_, a)| a).sum();
+    let added = ladder.splice.as_ref().map_or(0, |s| s.amount);
+    let vault_sats = ladder.current.amount;
+    let fee = (vault_sats + added)
+        .saturating_sub(extras_sum)
+        .saturating_sub(new)
+        .saturating_sub(exits_cost)
+        .saturating_sub(dorm_cost);
+    let cutoff = exit_cutoff_height
+        .unwrap_or(height.saturating_sub(deposits_core::types::EXIT_CUTOFF_MARGIN_BLOCKS));
+    let premium = deposits_core::rotation_order::migration_premium_sats(state, cutoff, height);
+    let c0 = if state.reserves_amount + state.collateral_amount > 0 {
+        1000 * (vault_sats as i128 - fee as i128) - state.reserves_amount as i128
+    } else {
+        0
+    } - 1000 * (dorm_cost + premium) as i128;
+    // Where the fee leaves collateral under the floor the seated members ask for (DEP-05),
+    // reserves nobody is owed may make it up.
+    let seated: Vec<_> = state
+        .next_quorum_members
+        .iter()
+        .filter(|m| quorum_members.iter().any(|q| q.pubkey == m.pubkey))
+        .collect();
+    let total = 1000 * new as i128;
+    let need = (deposits_core::types::collateral_floor_bps(seated.into_iter()) as i128 * total
+        + 9999)
+        / 10000;
+    let paid: i128 = deposits_core::rotation_order::due_exit_entries(state, height, cutoff)
+        .iter()
+        .map(|e| e.amount as i128)
+        .sum::<i128>()
+        + deposits_core::rotation_order::dormancy_entries(state, cutoff, 0)
+            .iter()
+            .map(|e| e.amount as i128)
+            .sum::<i128>()
+        + deposits_core::rotation_order::migration_entries(state, cutoff, height, 0, 0)
+            .0
+            .iter()
+            .map(|e| e.amount as i128)
+            .sum::<i128>();
+    let spare = total - (state.total_deposit_balance() as i128 - paid);
+    let most = (c0 + 1000 * added as i128).max(need.min(spare));
+    let c = *collateral_amount as i128;
+    if c < c0 || c > most {
+        return Err(format!(
+            "QuorumBegin collateral {c} is outside DEP-20 §3-4's [{c0}, {most}]"
+        ));
+    }
+    Ok(ladder)
+}
+
+/// DEP-03 Rotation ordering, step 3, what a key checks of a FINAL `QuorumBegin`'s move before
+/// it signs: `proposed` is, byte for byte, the ladder we build from the replica as it stood
+/// before the record; its ids are the record's rungs; every rung relays; and the vault it
+/// spends is there to spend. The record's amounts were judged when it was cosigned.
+pub fn check_signed_rotation(
+    chain: &dyn Chain,
+    history: &[SignedLedgerUpdate],
+    state: &LedgerState,
+    op: &LedgerOperation,
+    proposed: &[MoveTx],
+    height: u32,
+    anchor: [u8; 32],
+) -> Result<Ladder, String> {
+    let ladder = rotation_ladder(chain, history, state, op, height, anchor)?;
+    if ladder.rungs.is_empty()
+        || !same_rungs(chain, &ladder.rungs, proposed)?
+        || ids(chain, &ladder.rungs)? != record_rungs(op)
+    {
+        return Err("not the ladder the QuorumBegin names".into());
+    }
+    if chain.unspent_output(&ladder.current.outpoint)?.is_none() {
+        return Err("the vault outpoint is spent or unknown".into());
+    }
+    for tx in &ladder.rungs {
+        if let Some(why) = chain.unrelayable(tx) {
+            return Err(why);
+        }
+    }
+    Ok(ladder)
+}
+
+/// DEP-05 §QuorumBegin, a `QuorumBegin` with no vault to rotate (a ledger's first): its
+/// `reserves_id` is the vault of the quorum it declares, and its outpoint, on our chain, is
+/// that vault's, confirmed, unspent and worth reserves + collateral.
+pub fn check_first_vault(
+    chain: &dyn Chain,
+    op: &LedgerOperation,
+    min_confirmations: u32,
+) -> Result<(), String> {
+    let LedgerOperation::QuorumBegin { reserves_id, .. } = op else {
+        return Err("not a QuorumBegin".into());
+    };
+    let r = vault_record(op).expect("a QuorumBegin");
+    let vault = chain.make_vault(&Seats {
+        members: &r.members,
+        standbys: &r.standbys,
+        ledger_hash: r.ledger_hash,
+    })?;
+    if !chain.vault_named(&vault, reserves_id) {
+        return Err(format!(
+            "reserves_id {reserves_id} is not the vault of the quorum the QuorumBegin declares"
+        ));
+    }
+    let o = Outpoint {
+        txid: r.new_outpoint_txid,
+        vout: r.new_outpoint_vout,
+    };
+    let info = chain
+        .unspent_output(&o)?
+        .ok_or("reserves outpoint not found or spent")?;
+    if info.destination != vault.destination {
+        return Err(format!(
+            "reserves outpoint does not pay reserves_id {reserves_id}"
+        ));
+    }
+    let want = (r.amount + r.collateral_amount) / 1000;
+    if info.amount != want {
+        return Err(format!(
+            "reserves outpoint value {} != {want}",
+            info.amount
+        ));
+    }
+    let min_confirmations = chain.funding_depth(min_confirmations);
+    if info.confirmations < min_confirmations {
+        return Err(format!(
+            "reserves outpoint has {} confirmations, need {min_confirmations}",
+            info.confirmations
+        ));
+    }
+    Ok(())
+}
+
+/// A `QuorumBegin` checked against the chain before a key signs it (DEP-23 §3, "the vault is
+/// the declared quorum's"): one that rotates a vault against the unsigned rungs the request
+/// carries, a first one against its funded outpoint. A vault already spent on chain cannot be
+/// rotated: its rungs are signed only after the record is final, so a confirmed spend of it is
+/// another's.
+#[allow(clippy::too_many_arguments)]
+pub fn check_quorum_begin(
+    chain: &dyn Chain,
+    history: &[SignedLedgerUpdate],
+    state: &LedgerState,
+    op: &LedgerOperation,
+    proposed: &[MoveTx],
+    height: u32,
+    anchor: [u8; 32],
+    min_confirmations: u32,
+) -> Result<(), String> {
+    if let LedgerOperation::QuorumBegin {
+        reference_feerate: Some(f),
+        ..
+    } = op
+    {
+        if let Some(m) = chain.median_feerate(height) {
+            let (lo, hi) = deposits_core::rotation_order::feerate_bounds(m);
+            if (*f as u64) < lo || (*f as u64) > hi {
+                return Err(format!(
+                    "reference feerate {f} outside [{lo}, {hi}] (median {m})"
+                ));
+            }
+        }
+    }
+    if latest_vault_record(history).is_none() {
+        return check_first_vault(chain, op, min_confirmations);
+    }
+    let named = named_vault(chain, history)?;
+    if chain.spent_confirmed(&named.outpoint, &named.vault.destination)? {
+        return Err("the vault was spent on chain: no rotation of it can be spent".into());
+    }
+    check_rotation_rungs(chain, history, state, op, proposed, height, anchor).map(|_| ())
+}
+
+/// The `uncredited` amounts of a removal, in recorded order.
+fn uncredited_msats(op: &LedgerOperation) -> Vec<u64> {
+    match op {
+        LedgerOperation::QuorumRemoval { uncredited, .. } => {
+            uncredited.iter().map(|(_, a)| *a).collect()
+        }
+        _ => vec![],
+    }
+}
+
+/// Where an absent operator's stake returns: the `collateral_return` its last `QuorumBegin`
+/// named, or its own key.
+fn return_destination(
+    chain: &dyn Chain,
+    history: &[SignedLedgerUpdate],
+    state: &LedgerState,
+) -> Result<Destination, String> {
+    let named = history
+        .iter()
+        .rev()
+        .filter_map(|u| LedgerOperation::tlv_decode(&u.message).ok())
+        .find_map(|op| match op {
+            LedgerOperation::QuorumBegin {
+                collateral_return, ..
+            } => Some(collateral_return),
+            _ => None,
+        })
+        .flatten();
+    match named {
+        Some(d) => Ok(d),
+        None => chain.pay_to_key(
+            &state
+                .seated_operator()
+                .ok_or("no operator to return a stake to")?,
+        ),
+    }
+}
+
+/// DEP-23 §6: the rungs of the move the `QuorumRemoval` `op` records, unsigned, built from the
+/// replica as it stood before `op` and anchored at `anchor` (the chain hash `op` extends).
+pub fn removal_ladder(
+    chain: &dyn Chain,
+    history: &[SignedLedgerUpdate],
+    state: &LedgerState,
+    op: &LedgerOperation,
+    anchor: [u8; 32],
+) -> Result<Ladder, String> {
+    let LedgerOperation::QuorumRemoval {
+        removed_keys,
+        vacate_reason,
+        splice_in_outpoint,
+        splice_in_amount,
+        ..
+    } = op
+    else {
+        return Err("not a QuorumRemoval".into());
+    };
+    let current = named_vault(chain, history)?;
+    let case = state.removal_case(*vacate_reason);
+    let left: Vec<PublicKey> = state
+        .vault_keys()
+        .into_iter()
+        .filter(|k| !removed_keys.contains(k))
+        .collect();
+    // A vault made by a higher rung holds less than its record says; §6's amounts start from
+    // the record. Refused, as cl-deposits refuses it, rather than build a move that cannot be
+    // mined.
+    let books = (state.reserves_amount + state.collateral_amount) / 1000;
+    if current.amount != books {
+        return Err(format!(
+            "the vault holds {} sats and the ledger says {books} (a bumped rung?): removal from it is not implemented",
+            current.amount
+        ));
+    }
+    let splice = splice_in(chain, splice_in_outpoint, splice_in_amount)?;
+    let return_to = match case {
+        RemovalCase::Absent => Some(return_destination(chain, history, state)?),
+        _ => None,
+    };
+    let plan = chain.removal_plan(
+        state,
+        case,
+        &uncredited_msats(op),
+        left.len(),
+        splice.as_ref().map_or(0, |s| s.amount * 1000),
+        return_to.as_ref(),
+        splice.as_ref().map(|s| &s.outpoint),
+    )?;
+    let r = vault_record(op).expect("a QuorumRemoval");
+    let next = chain.make_vault(&Seats {
+        members: &r.members,
+        standbys: &r.standbys,
+        ledger_hash: r.ledger_hash,
+    })?;
+    let stakes: Vec<Destination> = match case {
+        // §6: the shares in the order of the keys on chain
+        RemovalCase::Fraud => {
+            let mut keys = left.clone();
+            keys.sort_by_key(|k| chain.chain_key(k));
+            keys.iter()
+                .map(|k| chain.pay_to_key(k))
+                .collect::<Result<_, _>>()?
+        }
+        RemovalCase::Absent => return_to.into_iter().collect(),
+        _ => vec![],
+    };
+    let rungs = chain.removal_rungs(&RemovalSpec {
+        plan: &plan,
+        vault: current.outpoint,
+        next: &next,
+        stakes: &stakes,
+        anchor,
+        splice: splice.as_ref(),
+    })?;
+    let spent = chain.spent_outputs(
+        &current.vault,
+        &current.outpoint.txid,
+        current.amount,
+        splice.as_ref(),
+    )?;
+    Ok(Ladder {
+        rungs,
+        spent,
+        current,
+        splice,
+        next,
+    })
+}
+
+/// What a key checks of the move before it signs the `QuorumRemoval` `op` onto the update
+/// whose chain hash is `tip`: the move `op` names is, id for id, the one §6 builds; its vault
+/// is the vault of the keys left; and the vault it spends is there to spend.
+pub fn check_removal_move(
+    chain: &dyn Chain,
+    history: &[SignedLedgerUpdate],
+    state: &LedgerState,
+    op: &LedgerOperation,
+    tip: [u8; 32],
+) -> Result<Ladder, String> {
+    let LedgerOperation::QuorumRemoval {
+        reserves_id,
+        ledger_hash,
+        spending_txid,
+        new_outpoint_txid,
+        new_outpoint_vout,
+        ..
+    } = op
+    else {
+        return Err("not a QuorumRemoval".into());
+    };
+    if *ledger_hash != tip {
+        return Err("a removal's ledger_hash is the chain hash it extends".into());
+    }
+    let ladder = removal_ladder(chain, history, state, op, tip)?;
+    if ladder.rungs.is_empty() {
+        return Err("the removal leaves nothing to build".into());
+    }
+    if ids(chain, &ladder.rungs)? != record_rungs(op) {
+        return Err("rotation_rungs is not the move DEP-23 §6 builds".into());
+    }
+    if *new_outpoint_txid != chain.tx_id(&ladder.rungs[0])?
+        || *new_outpoint_vout != chain.vault_vout(&ladder.rungs[0], &ladder.next)?
+        || spending_txid != new_outpoint_txid
+    {
+        return Err("rung 0 is not the removal's new outpoint".into());
+    }
+    if !chain.vault_named(&ladder.next, reserves_id) {
+        return Err("reserves_id is not the vault of the keys left".into());
+    }
+    for tx in &ladder.rungs {
+        if let Some(why) = chain.unrelayable(tx) {
+            return Err(why);
+        }
+    }
+    if chain.unspent_output(&ladder.current.outpoint)?.is_none() {
+        return Err("the vault is spent or unknown".into());
+    }
+    Ok(ladder)
+}
+
+/// DEP-23 §5 "the recorder": our place among the keys that may record a removal of `removed`
+/// on the tip whose chain hash is `tip`. 0 records now; each later place waits two blocks
+/// more. Every node orders the keys alike from the tip they share: by SHA256(tip ‖ key).
+pub fn removal_turn(
+    state: &LedgerState,
+    tip: &[u8; 32],
+    removed: &[PublicKey],
+    us: &PublicKey,
+) -> Option<usize> {
+    use bitcoin::hashes::{sha256, Hash};
+    let mut keys: Vec<PublicKey> = state
+        .vault_keys()
+        .into_iter()
+        .filter(|k| !removed.contains(k))
+        .collect();
+    keys.sort_by_key(|k| {
+        let mut b = tip.to_vec();
+        b.extend_from_slice(&k.serialize());
+        sha256::Hash::hash(&b).to_byte_array()
+    });
+    keys.iter().position(|k| k == us)
+}
+
+/// Blocks each vault key waits on the key before it before it records a removal itself.
+pub const REMOVAL_TURN_BLOCKS: u32 = 2;
+
+impl super::Node {
+    /// The chain this node's ledgers keep their vaults on. The one place the node names it:
+    /// everything DEP-23 asks of a chain goes through the [`Chain`] it returns.
+    pub(crate) fn chain(&self) -> std::sync::Arc<dyn Chain> {
+        std::sync::Arc::new(crate::vault_chain::BitcoinChain::new(
+            self.wallet.network(),
+            self.wallet.chain_backend(),
+        ))
+    }
+
+    /// What signs a move with our key: the node's signer, by a BIP-340 signature of the ledger
+    /// key.
+    pub(crate) fn sign_on_chain(&self, digest: &[u8; 32]) -> Result<Vec<u8>, String> {
+        use deposits_signer_api::{SigPurpose, SignContext};
+        self.handler
+            .signer
+            .bip340_sign(&SignContext::no_ledger(SigPurpose::OnchainSighash), digest)
+            .map(|s| s.to_vec())
+            .map_err(|e| format!("sign: {e}"))
+    }
+}

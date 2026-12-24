@@ -889,6 +889,36 @@ impl Node {
                     } else {
                         operator_ledger_arc.as_ref()
                     };
+                    // DEP-23 §4: who signs what. A record is signed by the keys of the vault,
+                    // standbys included; any other update by the members; past quorum_expiry
+                    // only an establishment is. We sign nothing we are not asked for by the
+                    // ledger itself, and nothing under a ruleset we do not enforce.
+                    if let Some(arc) = operator_ledger_arc.as_ref() {
+                        let ledger = arc.read().unwrap();
+                        let rs = &ledger.state.active_ruleset_name;
+                        if !rs.is_empty() && deposits_core::ruleset::lookup(rs).is_none() {
+                            let msg = format!("the ledger's ruleset {rs} is not one we enforce");
+                            tracing::warn!("Refusing cosign: {}", msg);
+                            return (false, None, Some(msg));
+                        }
+                        let need = ledger
+                            .state
+                            .cosign_requirement(&operation, fields.block_height);
+                        if !need.allowed {
+                            let msg = "not cosignable at this height: past quorum_expiry only an establishment is"
+                                .to_string();
+                            tracing::info!("Cosign declined: {}", msg);
+                            return (false, None, Some(msg));
+                        }
+                        if !need.signers.contains(&self.node_id) {
+                            let msg = format!(
+                                "we are not among the {} keys that sign this update (DEP-23 §4)",
+                                need.signers.len()
+                            );
+                            tracing::debug!("Cosign declined: {}", msg);
+                            return (false, None, Some(msg));
+                        }
+                    }
                     if let Some(arc) = validate_against {
                         let ledger = arc.read().unwrap();
                         // Cosigner-edge expiry check (DEP-05 §Lifecycle):
@@ -1212,10 +1242,13 @@ impl Node {
                             }
                         }
                     }
-                    let rotating_history: Option<(
-                        Vec<deposits_core::SignedLedgerUpdate>,
-                        deposits_core::LedgerState,
-                    )> = if matches!(operation, LedgerOperation::QuorumBegin { .. }) {
+                    // DEP-23 §3, "the vault is the declared quorum's": a QuorumBegin is checked
+                    // against our own chain before we sign it. One that rotates a vault carries
+                    // its unsigned rungs, which we rebuild byte for byte (DEP-03 §Rotation
+                    // ordering); a ledger's first names a funded outpoint.
+                    if matches!(operation, LedgerOperation::QuorumBegin { .. })
+                        && !already_committed
+                    {
                         let snap = {
                             let ledgers = self.handler.ledgers.lock().unwrap();
                             ledgers.get(&request.ledger_id).map(|arc| {
@@ -1223,260 +1256,51 @@ impl Node {
                                 (l.history.clone(), l.state.clone())
                             })
                         };
-                        // The governing QuorumBegin is often older than the in-memory history
-                        // (capped at `history_retain`): decide on the whole chain, or a rotating
-                        // QuorumBegin is judged as a fresh one whose new outpoint must already be
-                        // on chain (signet soak, 2026-11-14: every reference rotation refused).
-                        // Only the custody rows of the part on disk: a rotation is judged by
-                        // nothing else, and whoever asks has 30 s.
-                        snap.and_then(|(history, state)| {
-                            let history = if deposits_core::rotation_order::rotating_quorum_begin_seq(
-                                &history,
-                            )
-                            .is_some()
-                            {
-                                history
-                            } else {
-                                self.handler.custody_history(&request.ledger_id, history)
-                            };
-                            deposits_core::rotation_order::rotating_quorum_begin_seq(&history)
-                                .map(|_| (history, state))
-                        })
-                    } else {
-                        None
-                    };
-                    if let Some((history, pre_state)) = rotating_history {
-                        // DEP-05 §QuorumBegin: the rungs pay `reserves_id`, so it must be the
-                        // vault of the quorum this declares, not any address of the operator's.
-                        if let Err(msg) = crate::node::acquisition_rules::declared_vault_script(
-                            &operation,
-                            &pre_state.operator_key,
-                            self.wallet.network(),
-                        ) {
-                            tracing::warn!("Refusing cosign: {}", msg);
-                            return (false, None, Some(msg));
-                        }
-                        let history = self.handler.custody_history(&request.ledger_id, history);
-                        // DEP-03 §Rotation ordering: the unsigned rungs, rebuilt byte for byte.
-                        let rungs: Vec<bitcoin::Transaction> = request
-                            .params
-                            .get("rotation_rungs_tx")
-                            .and_then(|v| v.as_array())
-                            .map(|a| {
-                                a.iter()
-                                    .filter_map(|v| v.as_str())
-                                    .filter_map(|h| hex::decode(h).ok())
-                                    .filter_map(|b| bitcoin::consensus::deserialize(&b).ok())
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-                        if rungs.is_empty() {
-                            let msg =
-                                "a rotating QuorumBegin must carry rotation_rungs_tx".to_string();
-                            tracing::warn!("Refusing cosign: {}", msg);
-                            return (false, None, Some(msg));
-                        }
-                        let splice_prevout = match &operation {
-                            LedgerOperation::QuorumBegin {
-                                splice_in_outpoint: Some((stxid, svout)),
-                                ..
-                            } => match self
-                                .wallet
-                                .splice_prevout(*stxid, *svout, self.deposit_depth()) {
-                                Ok(p) => Some(p),
-                                Err(e) => {
-                                    tracing::warn!("Refusing cosign: {}", e);
-                                    return (false, None, Some(e));
-                                }
-                            },
-                            _ => None,
-                        };
-                        // DEP-03 §Fee ladder: the vault is output 0 of the governing ladder's
-                        // confirmed rung (rung 0, at its recorded amounts, by default).
-                        let vault = {
-                            let gov =
-                                deposits_core::rotation_order::rotating_quorum_begin_seq(&history);
-                            let rungs_gov: Vec<[u8; 32]> = history
-                                .iter()
-                                .filter(|u| Some(u.sequence_number) == gov)
-                                .find_map(|u| LedgerOperation::tlv_decode(&u.message).ok())
-                                .map(|op| deposits_core::vault_spend::quorum_begin_rungs(&op))
-                                .unwrap_or_default();
-                            rungs_gov.iter().enumerate().skip(1).find_map(|(_, t)| {
-                                let txid = bitcoin::Txid::from_byte_array(*t);
-                                match self.wallet.get_outpoint_value_and_confs(txid, 0) {
-                                    Ok(Some((sats, _))) => {
-                                        Some((bitcoin::OutPoint::new(txid, 0), sats))
-                                    }
-                                    _ => None,
-                                }
-                            })
-                        };
-                        // DEP-06 §Race: a confiscation that confirmed first decided it; no
-                        // rotation of that vault can be spent, so we never record one. Read from
-                        // the chain, not from the relay's dispute events, which lag the block
-                        // (regtest 2026-11-15: a QuorumBegin was cosigned over a vault confiscated
-                        // a block earlier). The rotation's own rungs are signed only after it is
-                        // final, so any confirmed spend of the vault is another's; a mempool-only
-                        // spend is no confirmed spend (the race is still open).
-                        let governing_vault = vault.map(|(o, _)| o).or_else(|| {
-                            crate::node::vault_watch::current_vault(&history).map(|(o, _)| o)
-                        });
-                        let reserves_spk = pre_state
-                            .reserves_key
-                            .parse::<bitcoin::Address<bitcoin::address::NetworkUnchecked>>()
-                            .ok()
-                            .and_then(|a| a.require_network(self.wallet.network()).ok())
-                            .map(|a| a.script_pubkey());
-                        if let (Some(o), Some(spk)) = (governing_vault, reserves_spk) {
-                            // Whether, not where: the request is anyone's to send, so it must
-                            // not set off a search of the chain for the spend.
-                            let spend = self.wallet.chain_backend().spent_in_a_block(&o, &spk);
-                            // A vault in no block was never created: the rotation recorded to
-                            // create it never executed. Refused as before, but not as a
-                            // confiscation (P1 decides which vault such a ledger names).
-                            if matches!(spend, Ok(crate::chain_backend::ConfirmedSpend::Unknown)) {
-                                let msg = format!(
-                                    "the vault {} the ledger names is not on chain (the rotation \
-                                     recorded to create it never executed): no rotation of it can \
-                                     be spent",
-                                    o
-                                );
-                                tracing::warn!(
-                                    "Refusing cosign: {} (ledger {})",
-                                    msg,
-                                    &request.ledger_id[..16]
-                                );
-                                return (false, None, Some(msg));
-                            }
-                            if matches!(
-                                spend,
-                                Ok(crate::chain_backend::ConfirmedSpend::SpentAt(_))
-                                    | Ok(crate::chain_backend::ConfirmedSpend::SpentBefore(_))
-                            ) {
-                                let msg = "the vault's confiscation confirmed: no rotation of it can be spent"
-                                    .to_string();
-                                tracing::warn!(
-                                    "Refusing cosign: {} ({} for ledger {})",
-                                    msg,
-                                    o,
-                                    &request.ledger_id[..16]
-                                );
-                                return (false, None, Some(msg));
-                            }
-                        }
-                        if let Err(e) = deposits_core::rotation_order::verify_rotation_rungs(
-                            &history,
-                            &pre_state,
-                            fields.block_height,
-                            &operation,
-                            &rungs,
-                            self.wallet.network(),
-                            splice_prevout,
-                            vault,
-                            fields.previous_hash,
-                        ) {
-                            tracing::warn!("Refusing cosign: {}", e);
-                            return (false, None, Some(e));
-                        }
-                    } else if let LedgerOperation::QuorumBegin {
-                        new_outpoint_txid,
-                        new_outpoint_vout,
-                        amount: reserves_amount_msats,
-                        collateral_amount: collateral_amount_msats,
-                        ..
-                    } = &operation
-                    {
-                        // DEP-05 §QuorumBegin, DEP-06 §Phase 4: the vault is the declared
-                        // quorum's, funded (after an acquire) by the claim, whole.
-                        let held = {
-                            let ledgers = self.handler.ledgers.lock().unwrap();
-                            ledgers.get(&request.ledger_id).map(|arc| {
-                                let l = arc.read().unwrap();
-                                (l.history.clone(), l.state.clone())
-                            })
-                        };
-                        let judged = match held {
-                            Some((history, state)) => {
-                                self.check_new_vault_of(
-                                    &request.ledger_id,
+                        if let Some((history, pre_state)) = snap {
+                            // The record that made the vault is often older than the in-memory
+                            // history: decide on the whole chain.
+                            let history =
+                                self.handler.complete_history(&request.ledger_id, history);
+                            let chain = self.chain();
+                            let rungs: Result<Vec<crate::vault_chain::MoveTx>, String> = request
+                                .params
+                                .get("rotation_rungs_tx")
+                                .and_then(|v| v.as_array())
+                                .map(|a| {
+                                    a.iter()
+                                        .map(|v| {
+                                            let b = v
+                                                .as_str()
+                                                .and_then(|h| hex::decode(h).ok())
+                                                .ok_or("rotation_rungs_tx is not hex")?;
+                                            chain.parse_tx(&b)
+                                        })
+                                        .collect()
+                                })
+                                .unwrap_or_else(|| Ok(vec![]));
+                            let checked = rungs.and_then(|rungs| {
+                                crate::node::one_vault::check_quorum_begin(
+                                    &*chain,
+                                    &history,
+                                    &pre_state,
                                     &operation,
-                                    &state,
-                                    history,
-                                )
-                            }
-                            None => Err("not yet: no replica of this ledger".into()),
-                        };
-                        if let Err(msg) = judged {
-                            tracing::warn!("Refusing cosign: {}", msg);
-                            return (false, None, Some(msg));
-                        }
-                        let required_confs =
-                            deposits_core::quorum_policy::default_quorum_begin_confs(
-                                self.wallet.network(),
-                            );
-                        let expected_sats =
-                            reserves_amount_msats.saturating_add(*collateral_amount_msats) / 1000;
-                        let txid = bitcoin::Txid::from_raw_hash(
-                            bitcoin::hashes::sha256d::Hash::from_byte_array(*new_outpoint_txid),
-                        );
-                        match self
-                            .wallet
-                            .get_outpoint_value_and_confs(txid, *new_outpoint_vout)
-                        {
-                            Ok(Some((value_sats, confs))) => {
-                                if value_sats != expected_sats {
-                                    let msg = format!(
-                                        "QuorumBegin UTXO value mismatch: \
-                                         outpoint {}:{} has {} sats, op declares {} sats \
-                                         (reserves {} msats + collateral {} msats)",
-                                        txid,
-                                        new_outpoint_vout,
-                                        value_sats,
-                                        expected_sats,
-                                        reserves_amount_msats,
-                                        collateral_amount_msats,
-                                    );
-                                    tracing::warn!("Refusing cosign: {}", msg);
-                                    return (false, None, Some(msg));
-                                }
-                                if confs < required_confs {
-                                    let msg = format!(
-                                        "QuorumBegin UTXO under-confirmed: \
-                                         outpoint {}:{} has {} confs, need {} on network {:?}",
-                                        txid,
-                                        new_outpoint_vout,
-                                        confs,
-                                        required_confs,
+                                    &rungs,
+                                    fields.block_height,
+                                    fields.previous_hash,
+                                    deposits_core::quorum_policy::default_quorum_begin_confs(
                                         self.wallet.network(),
-                                    );
-                                    tracing::warn!("Refusing cosign: {}", msg);
-                                    return (false, None, Some(msg));
-                                }
-                                tracing::debug!(
-                                    "QuorumBegin UTXO verified: {}:{} = {} sats, {} confs",
-                                    txid,
-                                    new_outpoint_vout,
-                                    value_sats,
-                                    confs
-                                );
+                                    ),
+                                )
+                            });
+                            if let Err(e) = checked {
+                                tracing::warn!("Refusing cosign: {}", e);
+                                return (false, None, Some(e));
                             }
-                            Ok(None) => {
-                                let msg = format!(
-                                    "QuorumBegin UTXO not found or already spent: {}:{}",
-                                    txid, new_outpoint_vout
-                                );
-                                tracing::warn!("Refusing cosign: {}", msg);
-                                return (false, None, Some(msg));
-                            }
-                            Err(e) => {
-                                let msg = format!(
-                                    "QuorumBegin UTXO lookup failed for {}:{}: {}",
-                                    txid, new_outpoint_vout, e
-                                );
-                                tracing::warn!("Refusing cosign: {}", msg);
-                                return (false, None, Some(msg));
-                            }
+                            tracing::info!(
+                                "[cosign] QuorumBegin at seq {} of {}: its vault is the declared quorum's on our chain",
+                                sequence_number,
+                                &request.ledger_id[..16.min(request.ledger_id.len())],
+                            );
                         }
                     }
                 }

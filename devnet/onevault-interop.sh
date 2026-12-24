@@ -29,6 +29,7 @@ CL_KEYS=(m1 m2 m3 s1); CHECKS=0; FAILS=0
 step()  { printf '\n== %s\n' "$*"; }
 check() { CHECKS=$((CHECKS+1)); local d=$1; shift; if "$@" >/dev/null 2>&1; then echo "ok    $d"; else FAILS=$((FAILS+1)); echo "FAIL  $d"; fi; }
 eq()    { [ "$1" = "$2" ]; }
+mute() { local n; for n in $MUTE; do cld_ctl "$n" "(:adversary :set :mute t)" >/dev/null 2>&1; done; }
 unmute() { local n; for n in $MUTE; do cld_ctl "$n" "(:adversary :set :mute nil)" >/dev/null 2>&1; done; }
 stop_rust() { local p; p=$(cat "$RDIR/rust.pid" 2>/dev/null) && [ -n "$p" ] && kill "$p" 2>/dev/null; rm -f "$RDIR/rust.pid"; }
 finish() { unmute; [ "${KEEP:-0}" = 1 ] || stop_rust; echo; echo "$CHECKS checks, $FAILS failures"; [ "$FAILS" -eq 0 ]; exit; }
@@ -57,6 +58,8 @@ pay_in() {   # pay_in WALLET DEPOSIT SATS — a funding offer, an on-chain payme
 # --- the Rust node ------------------------------------------------------------------------------
 RENV=(LIGHTNING_BACKEND=none CHAIN_BACKEND=bitcoind "BITCOIND_RPC_URL=http://127.0.0.1:$BITCOIN_RPC_PORT" "BITCOIND_COOKIE_FILE=$BITCOIN_DATADIR/regtest/.cookie")
 rust_cli() { env "${RENV[@]}" RUST_LOG=error "$BIN" "$@" --network regtest --esplora "$ESPLORA_URL" --relay "$RELAY_URL" --data-dir "$RDIR" 2>&1 | sed 's/\x1b\[[0-9;]*m//g'; }
+# the Rust node's replica of ledger L is a file, one update a line: it holds sequence N
+rust_follows() { [ "$(grep -c '^{"type":"Update"' "$RDIR/wallet/ledgers/$L.jsonl" 2>/dev/null || echo 0)" -gt "$1" ]; }
 rust_log() { sed 's/\x1b\[[0-9;]*m//g' "$RDIR/node.log"; }
 rust_running() { local p; p=$(cat "$RDIR/rust.pid" 2>/dev/null) && [ -n "$p" ] && kill -0 "$p" 2>/dev/null; }
 start_rust() {
@@ -135,4 +138,42 @@ check "by three keys, the muted two not among them" eq "$(cosigners "$U" | wc -l
 check "the QuorumBegin on the relay carries the Rust key's cosignature" cosigned_by "$U" "$RPK"
 check "the vault is unspent on chain" eq "$(bcli gettxout "$FTX" "$FV" | jq_ "print(t['scriptPubKey']['address'])")" "$VAULT"
 check "on op the quorum is active with 3 members and 2 standbys" eq "$(lf op :QUORUM) $(lf op :MEMBERS) $(lf op :STANDBYS)" ":ACTIVE 3 2"
+
+step "b  a deposit is credited and an exit requested (ordinary updates: the members' business)"
+D1=$(sx "$("$W" "w1-$RUN" "$L" open)" ":DEPOSIT"); D2=$(sx "$("$W" "w2-$RUN" "$L" open)" ":DEPOSIT")
+check "two wallets open deposits" [ -n "$D1" -a -n "$D2" ]
+check "w1 pays 500000 sats to a funding offer's address and is credited" pay_in "w1-$RUN" "$D1" 500000
+T=$("$W" "w1-$RUN" "$L" transfer "$D1" "$D2" 200000000 "$(bcli getblockcount)")
+check "w1 moves 200000000 msat to w2" okp "$("$W" "w1-$RUN" "$L" complete "$(sx "$T" ":TRANSFER")" "$(sx "$T" ":PREIMAGE")")"
+EXIT_ADDR=$(wcli getnewaddress)
+check "w2 asks to exit 50000 sats on chain" [ -n "$(sx "$("$W" "w2-$RUN" "$L" exit "$D2" 50000000 "$EXIT_ADDR" "$(bcli getblockcount)")" ":EXIT-REQUEST")" ]
+SEQB=$(lf op :SEQ)
+check "the Rust node follows the ledger from the relay to op's sequence $SEQB" wait_for 60 rust_follows "$SEQB"
+
+step "c  a rotation: the vault's keys sign the rungs, the Rust key among them"
+unmute   # a muted key answers no consent_request either
+for n in m1 m2 m3; do stage "${PK[$n]}" "${OWN[$n]}" 0 || true; done; stage "${PK[s1]}" "${OWN[s1]}" 1 || true
+mute
+check "op stages the Rust key again (a second consent)" stage "$RPK" "$RL" 1
+check "op has five staged" eq "$(lf op :STAGED)" 5
+check "op plans the rotation" okp "$(cld_ctl op "(:rotate-vault :ledger \"$L\")")"
+QB=$(CLD_CTL_TIMEOUT=240 cld_ctl op "(:begin-quorum :ledger \"$L\")"); R0=$(sx "$QB" ":TXID"); QSEQ=$(sx "$QB" ":SEQ")
+check "op records its QuorumBegin and the rungs are signed" [ -n "$R0" -a "$R0" != NIL ]
+need "$([ "$R0" != NIL ] && echo "$R0")" "rung 0: $QB"
+U=$(relay_update "$QSEQ")
+check "the rotating QuorumBegin carries the Rust key's cosignature" cosigned_by "$U" "$RPK"
+check "rung 0 is in the mempool" eq "$(spender "$FTX" "$FV")" "$R0"
+RX=$(python3 -c "import sys; print(bytes.fromhex('$RPK')[1:].hex())")
+# the witness of a vault spend: a signature or an empty item per key, k_{N-1} down to k_0, then script and control block
+witness_signers() { txj "$1" | jq_ "
+import re
+w=t['vin'][0]['txinwitness']; keys=re.findall('20([0-9a-f]{64})a[cd]', w[-2])   # <k> OP_CHECKSIG / OP_CHECKSIGADD
+print(' '.join(k for k, s in zip(reversed(keys), w[:-2]) if s))"; }
+echo "   rung 0 signed by: $(witness_signers "$R0" | tr ' ' '\n' | cut -c1-8 | xargs)"
+check "rung 0's witness holds the Rust key's signature (bitcoind accepted it)" bash -c "echo '$(witness_signers "$R0")' | grep -q '$RX'"
+mine 1
+check "rung 0 confirms, spending the funded vault" eq "$(txj "$R0" | jq_ "print(t.get('confirmations'), t['vin'][0]['txid'], t['vin'][0]['vout'])")" "1 $FTX $FV"
+check "it pays w2's exit" [ "$(txj "$R0" | jq_ "print(sum(round(o['value']*1e8) for o in t['vout'] if o['scriptPubKey'].get('address')=='$EXIT_ADDR'))")" -gt 49000 ]
+VAULT2=$(txj "$R0" | jq_ "print(t['vout'][0]['scriptPubKey']['address'])")
+check "op names rung 0's first output as the vault" eq "$(lf op :RESERVES-ID)" "$VAULT2"
 finish
