@@ -1771,19 +1771,15 @@ impl Node {
             )));
         }
 
-        // A machine restored without its data dir: what we signed in this dispute is on the
-        // relays, and we take our fork from there before we sign anything.
-        self.adopt_own_dispute(ledger_id).await;
-
-        // Whoever asks (our sweep, a peer's entry, a QuorumExpired proof anyone can broadcast): an
-        // expiry dispute needs a quorum of the operator's own that lapsed (DEP-06 §Phase 4).
-        if anchor.is_some() && self.awaits_custodian_begin(ledger_id) {
-            return Err(Error::Protocol(format!(
-                "not disputing {}: its custodian has begun no quorum to lapse",
-                &ledger_id[..16.min(ledger_id.len())]
-            )));
+        // DEP-23 §5: there is no dispute fork. The grounds are held for the removal a key of
+        // the vault records on its turn, and signs when another asks.
+        {
+            let base = dispute_base(last_valid_seq, self.handler.first_non_conforming(ledger_id));
+            self.note_removal_grounds(ledger_id, base, fraud_proof_hash, reason);
+            let _ = (anchor, scan_retry);
+            return Ok(());
         }
-
+        #[allow(unreachable_code)]
         // Never fork past a known fault. The replica applies updates it
         // flags as non-conforming and follows the chain past them, so a
         // caller that took its base from the replica's tip (ref3 disputed

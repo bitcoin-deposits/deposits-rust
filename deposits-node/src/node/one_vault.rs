@@ -712,6 +712,112 @@ pub fn removal_turn(
 /// Blocks each vault key waits on the key before it before it records a removal itself.
 pub const REMOVAL_TURN_BLOCKS: u32 = 2;
 
+/// Our replica of a ledger as it stood before sequence `seq`: its updates below `seq` and the
+/// state they fold to. A removal extends the ledger's last conforming update (DEP-06 "What a
+/// removal extends"), which may lie below our tip. `Err` names a replica that has not reached
+/// `seq - 1` as "not yet".
+pub fn replica_before(
+    handler: &crate::handler::DepositsHandler,
+    ledger_id: &str,
+    seq: u64,
+) -> Result<(Vec<SignedLedgerUpdate>, LedgerState), String> {
+    let (pre, live, applied) = {
+        let ledgers = handler.ledgers.lock().unwrap();
+        let arc = ledgers.get(ledger_id).ok_or("ledger not locally held")?;
+        let l = arc.read().unwrap();
+        let applied = l.history.last().is_some_and(|u| u.sequence_number >= seq);
+        let pre: Vec<SignedLedgerUpdate> = l
+            .history
+            .iter()
+            .filter(|u| u.sequence_number < seq)
+            .cloned()
+            .collect();
+        (pre, l.state.clone(), applied)
+    };
+    let history = handler.complete_history(ledger_id, pre);
+    let tip = history.last().map_or(0, |u| u.sequence_number);
+    if history.is_empty() || tip + 1 < seq {
+        return Err(format!(
+            "not yet: our replica is at seq {tip}, behind seq {seq}; catching up, retry"
+        ));
+    }
+    let state = if !applied {
+        live
+    } else if let Some(st) = handler.persisted_state_before(ledger_id, seq) {
+        st
+    } else {
+        let mut st = LedgerState::new(
+            history[0].operator_id,
+            live.reserves_key.clone(),
+            live.genesis_block,
+        );
+        for u in &history {
+            st.apply_update_in_place(u)
+                .map_err(|e| format!("replay below seq {seq}: {e}"))?;
+        }
+        st
+    };
+    Ok((history, state))
+}
+
+/// DEP-23 §5, §8.4 on a replica: take a `QuorumRemoval` or an `OperatorSeat` the vault's keys
+/// signed. It is recorded by a key of the vault, carries the signatures §4 asks, and extends
+/// the replica as it stood before its sequence: what we held from that sequence on (the
+/// removed operator's faulty updates) leaves the replica. Returns the replica it makes, its
+/// history whole and its state, for the ledger's actor to install; `None` when we hold it.
+pub fn judge_vault_record(
+    handler: &crate::handler::DepositsHandler,
+    ledger_id: &str,
+    update: &SignedLedgerUpdate,
+) -> Result<Option<(Vec<SignedLedgerUpdate>, LedgerState)>, String> {
+    let op = LedgerOperation::tlv_decode(&update.message).map_err(|e| e.to_string())?;
+    if !matches!(
+        op,
+        LedgerOperation::QuorumRemoval { .. } | LedgerOperation::OperatorSeat { .. }
+    ) {
+        return Err("not a record a vault key records".into());
+    }
+    let arc = {
+        let ledgers = handler.ledgers.lock().unwrap();
+        ledgers.get(ledger_id).ok_or("ledger not locally held")?.clone()
+    };
+    if arc.read().unwrap().history.iter().any(|u| {
+        u.sequence_number == update.sequence_number
+            && u.message == update.message
+            && u.operator_signature == update.operator_signature
+    }) {
+        return Ok(None);
+    }
+    let (history, state) = replica_before(handler, ledger_id, update.sequence_number)?;
+    if state.chain_tip_hash != update.previous_hash {
+        return Err(format!(
+            "it follows {}, our replica holds {} below it",
+            hex8(&update.previous_hash),
+            hex8(&state.chain_tip_hash)
+        ));
+    }
+    if !state.is_one_vault() || !state.vault_keys().contains(&update.operator_id) {
+        return Err("its recorder holds no key of the vault".into());
+    }
+    if !update.verify_hash() || update.verify_operator_signature().is_err() {
+        return Err("its recorder's signature does not verify".into());
+    }
+    let need = state.cosign_requirement(&op, update.block_height);
+    if !need.allowed {
+        return Err("no such record is asked of the vault's keys now".into());
+    }
+    update
+        .verify_cosign_signatures(&need.signers, need.required)
+        .map_err(|e| format!("it is not final: {e}"))?;
+    let mut next = state;
+    next.apply_update_in_place(update)
+        .map_err(|e| format!("it does not conform: {e}"))?;
+    Ok(Some((
+        history.into_iter().chain([update.clone()]).collect(),
+        next,
+    )))
+}
+
 impl super::Node {
     /// The chain this node's ledgers keep their vaults on. The one place the node names it:
     /// everything DEP-23 asks of a chain goes through the [`Chain`] it returns.
@@ -735,56 +841,20 @@ impl super::Node {
 }
 
 impl super::Node {
-    /// Our replica of a ledger as it stood before sequence `seq`: its updates below `seq` and
-    /// the state they fold to. A removal extends the ledger's last conforming update (DEP-06
-    /// "What a removal extends"), which may lie below our tip. `Err` names a replica that has
-    /// not reached `seq - 1` yet as "not yet".
+    /// [`replica_before`], queueing a replica that is behind for the background gap-fill.
     pub(crate) fn replica_before(
         &self,
         ledger_id: &str,
         seq: u64,
     ) -> Result<(Vec<SignedLedgerUpdate>, LedgerState), String> {
-        let (pre, live, applied) = {
-            let ledgers = self.handler.ledgers.lock().unwrap();
-            let arc = ledgers.get(ledger_id).ok_or("ledger not locally held")?;
-            let l = arc.read().unwrap();
-            let applied = l.history.last().is_some_and(|u| u.sequence_number >= seq);
-            let pre: Vec<SignedLedgerUpdate> = l
-                .history
-                .iter()
-                .filter(|u| u.sequence_number < seq)
-                .cloned()
-                .collect();
-            (pre, l.state.clone(), applied)
-        };
-        let history = self.handler.complete_history(ledger_id, pre);
-        let tip = history.last().map_or(0, |u| u.sequence_number);
-        if history.is_empty() || tip + 1 < seq {
+        let r = replica_before(&self.handler, ledger_id, seq);
+        if r.as_ref().is_err_and(|e| e.starts_with("not yet")) {
             self.stale_joined_ledgers
                 .lock()
                 .unwrap()
                 .insert(ledger_id.to_string());
-            return Err(format!(
-                "not yet: our replica is at seq {tip}, behind seq {seq}; catching up, retry"
-            ));
         }
-        let state = if !applied {
-            live
-        } else if let Some(st) = self.handler.persisted_state_before(ledger_id, seq) {
-            st
-        } else {
-            let mut st = LedgerState::new(
-                history[0].operator_id,
-                live.reserves_key.clone(),
-                live.genesis_block,
-            );
-            for u in &history {
-                st.apply_update_in_place(u)
-                    .map_err(|e| format!("replay below seq {seq}: {e}"))?;
-            }
-            st
-        };
-        Ok((history, state))
+        r
     }
 
     /// DEP-23 §5 and §8.4: what a key of the vault verifies, on its own replica and chain,
@@ -946,5 +1016,79 @@ impl super::Node {
             _ => return Err("not a record a vault key records".into()),
         }
         Ok(())
+    }
+}
+
+/// Grounds this node holds for a removal on a ledger (DEP-23 §5): a fault it found or a proof
+/// it verified. Where the old design forked the ledger and armed a dispute, a key of the vault
+/// waits its turn and records, or signs, a `QuorumRemoval`.
+#[derive(Clone, Debug)]
+pub struct RemovalGrounds {
+    /// Our chain height when the first grounds were noted: turns are counted from it.
+    pub since: u32,
+    /// The ledger's last conforming sequence, as far as the grounds say.
+    pub last_valid_seq: u64,
+    /// The verified proofs, by proof hash.
+    pub proofs: Vec<[u8; 32]>,
+    /// A cause that is no proof (an expired quorum, an absent operator).
+    pub reason: Option<String>,
+}
+
+fn pending_removals() -> &'static std::sync::Mutex<std::collections::HashMap<String, RemovalGrounds>>
+{
+    static PENDING: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, RemovalGrounds>>,
+    > = std::sync::OnceLock::new();
+    PENDING.get_or_init(Default::default)
+}
+
+/// The grounds held for a removal on `ledger_id`.
+pub fn removal_grounds(ledger_id: &str) -> Option<RemovalGrounds> {
+    pending_removals().lock().unwrap().get(ledger_id).cloned()
+}
+
+/// Drop the grounds held on `ledger_id`: a removal was recorded.
+pub fn clear_removal_grounds(ledger_id: &str) {
+    pending_removals().lock().unwrap().remove(ledger_id);
+}
+
+impl super::Node {
+    /// Note grounds for a removal on `ledger_id`. Every path that entered a dispute ends here.
+    pub(crate) fn note_removal_grounds(
+        &self,
+        ledger_id: &str,
+        last_valid_seq: u64,
+        proof: Option<[u8; 32]>,
+        reason: Option<&str>,
+    ) {
+        let height = self.wallet.get_block_height().unwrap_or(0);
+        let mut pending = pending_removals().lock().unwrap();
+        let fresh = !pending.contains_key(ledger_id);
+        let g = pending
+            .entry(ledger_id.to_string())
+            .or_insert_with(|| RemovalGrounds {
+                since: height,
+                last_valid_seq,
+                proofs: Vec::new(),
+                reason: None,
+            });
+        g.last_valid_seq = g.last_valid_seq.min(last_valid_seq);
+        if let Some(p) = proof {
+            if !g.proofs.contains(&p) {
+                g.proofs.push(p);
+            }
+        }
+        if g.reason.is_none() {
+            g.reason = reason.map(str::to_string);
+        }
+        if fresh {
+            tracing::warn!(
+                "Grounds for a removal on {} (last conforming seq {}{}): no dispute fork under \
+                 DEP-23; a key of its vault records a QuorumRemoval",
+                &ledger_id[..16.min(ledger_id.len())],
+                last_valid_seq,
+                reason.map(|r| format!(", {r}")).unwrap_or_default(),
+            );
+        }
     }
 }

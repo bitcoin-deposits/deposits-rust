@@ -208,5 +208,9 @@ check "the move confirms, spending the rotated vault" eq "$(txj "$MOVE" | jq_ "p
 check "it pays the next vault, five stakes and the anchor" eq "$(txj "$MOVE" | jq_ "print(len(t['vout']), t['vout'][-1]['scriptPubKey']['type'])")" "7 nulldata"
 VAULT3=$(txj "$MOVE" | jq_ "print(t['vout'][0]['scriptPubKey']['address'])")
 check "m1 and m2 name the move's first output as the vault" eq "$(lf m1 :RESERVES-ID) $(lf m2 :RESERVES-ID)" "$VAULT3 $VAULT3"
-check "the Rust node takes the removal into its replica: the ledger has no operator there" wait_for 60 bash -c "$(declare -f rust_log); RDIR='$RDIR'; rust_log | grep -q 'removal .*${L:0:16}.*applied'"
+check "the Rust node held the proof as grounds for a removal, and forked no dispute" bash -c "$(declare -f rust_log); RDIR='$RDIR'; rust_log | grep -q 'Grounds for a removal on ${L:0:16}' && ! rust_log | grep -q 'Created dispute fork: ${L:0:16}'"
+check "the Rust node takes the removal into its replica in place of op's update at sequence $SEQ0" wait_for 60 bash -c "$(declare -f rust_log); RDIR='$RDIR'; rust_log | grep -q '${L:0:16}…\] took the vault.s record at seq $SEQ0'"
+# the Rust replica's tip: its sequence and who recorded it
+rust_tip() { tail -1 "$RDIR/wallet/ledgers/$L.jsonl" | jq_ "u=t.get('update', t); print(u.get('sequence_number'), bytes(u.get('operator_id')).hex())"; }
+check "its replica's tip is sequence $SEQ0, recorded by ${REC# } (a key of the vault), not by op" eq "$(rust_tip)" "$SEQ0 ${PK[${REC# }]}"
 finish

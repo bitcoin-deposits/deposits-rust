@@ -205,6 +205,51 @@ impl LedgerActor {
         // Take the write lock for the whole apply path (no awaits
         // inside this function) so the checks and the mutation see a
         // consistent view.
+        // DEP-23 §5, §8.4: a QuorumRemoval and an OperatorSeat are recorded by a key of the
+        // vault, and a removal may stand below our tip. They are taken on the replica as it
+        // stood before them.
+        if matches!(
+            LedgerOperation::tlv_decode(&update.message),
+            Ok(LedgerOperation::QuorumRemoval { .. } | LedgerOperation::OperatorSeat { .. })
+        ) {
+            match crate::node::one_vault::judge_vault_record(&self.handler, &self.ledger_id, &update)
+            {
+                Ok(Some((history, state))) => {
+                    {
+                        let mut l = self.ledger.write().unwrap();
+                        l.history = history;
+                        l.state = state;
+                        l.pre_quorum_begin = None;
+                    }
+                    // the chain on disk is replaced from the record's sequence on
+                    self.handler.forget_persisted(&self.ledger_id);
+                    if let Err(e) = self.handler.persist_ledger_to_disk(&self.ledger_id) {
+                        tracing::warn!(
+                            "LedgerActor[{}…] persist after a vault record at seq {} failed: {}",
+                            &self.ledger_id[..16.min(self.ledger_id.len())],
+                            update.sequence_number,
+                            e
+                        );
+                    }
+                    crate::node::one_vault::clear_removal_grounds(&self.ledger_id);
+                    tracing::info!(
+                        "LedgerActor[{}…] took the vault's record at seq {}: the replica follows it",
+                        &self.ledger_id[..16.min(self.ledger_id.len())],
+                        update.sequence_number
+                    );
+                    self.apply_wakeup.notify_waiters();
+                }
+                Ok(None) => {}
+                Err(e) => tracing::warn!(
+                    "LedgerActor[{}…] a vault record at seq {} is not taken: {}",
+                    &self.ledger_id[..16.min(self.ledger_id.len())],
+                    update.sequence_number,
+                    e
+                ),
+            }
+            return;
+        }
+
         let mut ledger = self.ledger.write().unwrap();
 
         // A ledger already in dispute doesn't accept further main-chain
@@ -223,7 +268,9 @@ impl LedgerActor {
         // operator and would extend a different chain. After
         // DisputeAcquire, parent_pubkey updates to the new custodian
         // — the filter adapts naturally.
-        if update.operator_id != ledger.state.parent_pubkey {
+        if update.operator_id != ledger.state.parent_pubkey
+            && ledger.state.seated_operator() != Some(update.operator_id)
+        {
             // Drop the lock so the fork helper can take its own.
             drop(ledger);
             self.handle_fork_branch_update(&update);
