@@ -19,6 +19,14 @@ pub struct HeldAdvert {
     /// The terms last published at the operator's word, or by the first automatic advert.
     #[serde(default)]
     pub ad: Option<LedgerAdvertisement>,
+    /// The republish took the advert down, on every relay, because the ledger's quorum is not
+    /// active: nothing to take down again. Ends when an advert is published.
+    #[serde(default)]
+    pub withdrawn: bool,
+    /// Counts the operator's words on this advert (advertise, retract): a republish that began
+    /// before the last of them does not go against it.
+    #[serde(default)]
+    pub word: u64,
 }
 
 impl super::Node {
@@ -54,20 +62,36 @@ impl super::Node {
     pub fn note_advertised(&self, ad: &LedgerAdvertisement) -> std::io::Result<()> {
         self.change_held_advert(&ad.ledger_id, |h| {
             h.retracted = false;
+            h.withdrawn = false;
+            h.word += 1;
             h.ad = Some(ad.clone());
         })
     }
 
-    /// The terms of a republish: kept, and nothing said about a retraction.
-    pub fn note_republished(&self, ad: &LedgerAdvertisement) -> std::io::Result<()> {
-        self.change_held_advert(&ad.ledger_id, |h| h.ad = Some(ad.clone()))
+    /// The terms of a republish begun at the operator's word `word`: kept, unless the operator has
+    /// spoken since. Nothing is said about a retraction.
+    pub fn note_republished(&self, ad: &LedgerAdvertisement, word: u64) -> std::io::Result<()> {
+        self.change_held_advert(&ad.ledger_id, |h| {
+            h.withdrawn = false;
+            if h.word == word {
+                h.ad = Some(ad.clone());
+            }
+        })
+    }
+
+    /// The advert of a ledger whose quorum is not active is gone from every relay.
+    pub fn note_withdrawn(&self, ledger_id: &str) -> std::io::Result<()> {
+        self.change_held_advert(ledger_id, |h| h.withdrawn = true)
     }
 
     /// The operator retracted `ledger_id`'s advert: nothing of ours publishes it again until the
     /// operator advertises or refreshes it. Kept before the deletion is sent, so that a node
     /// stopped between the two does not put the advert back.
     pub fn note_retracted(&self, ledger_id: &str) -> std::io::Result<()> {
-        self.change_held_advert(ledger_id, |h| h.retracted = true)
+        self.change_held_advert(ledger_id, |h| {
+            h.retracted = true;
+            h.word += 1;
+        })
     }
 
     /// Tell the transport, at start, which adverts are retracted: its mirror to the durable relay

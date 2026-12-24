@@ -1209,8 +1209,8 @@ pub async fn republish_ledger_advertisements(node: &Node) -> usize {
     let mut published = 0;
     // What the operator last said (node/advert_store.rs). Unreadable: nothing is republished, for
     // read as empty a retracted advert would go out again, and held terms would give way to defaults.
-    let held = match node.held_adverts() {
-        Ok(h) => h,
+    match node.held_adverts() {
+        Ok(_) => {}
         Err(e) => {
             tracing::warn!("adverts.json cannot be read ({e}): no advertisement is republished");
             return 0;
@@ -1218,8 +1218,13 @@ pub async fn republish_ledger_advertisements(node: &Node) -> usize {
     };
 
     for ledger_id in ledger_ids {
-        let ours = held.get(&ledger_id);
-        if ours.is_some_and(|h| h.retracted) {
+        // (read for each ledger, not once a pass: the operator speaks meanwhile)
+        let Ok(ours) = node.held_adverts().map(|mut h| h.remove(&ledger_id)) else {
+            continue;
+        };
+        let word = ours.as_ref().map_or(0, |h| h.word);
+        let withdrawn = ours.as_ref().is_some_and(|h| h.withdrawn);
+        if ours.as_ref().is_some_and(|h| h.retracted) {
             tracing::debug!(
                 "ledger {}: its advertisement was retracted by the operator; not republished",
                 &ledger_id[..16.min(ledger_id.len())]
@@ -1302,6 +1307,9 @@ pub async fn republish_ledger_advertisements(node: &Node) -> usize {
                 })
                 .unwrap_or(false)
         };
+        if !is_active && withdrawn {
+            continue;
+        }
         if !is_active {
             tracing::info!(
                 "Retracting advertisement for non-active ledger {}",
@@ -1318,7 +1326,11 @@ pub async fn republish_ledger_advertisements(node: &Node) -> usize {
                     &ledger_id[..16.min(ledger_id.len())],
                     r.reply(&ledger_id)
                 ),
-                Ok(_) => {}
+                Ok(_) => {
+                    if let Err(e) = node.note_withdrawn(&ledger_id) {
+                        tracing::warn!("that {} is taken down was not kept: {e}", &ledger_id[..16]);
+                    }
+                }
             }
             continue;
         }
@@ -1390,10 +1402,29 @@ pub async fn republish_ledger_advertisements(node: &Node) -> usize {
         }
         ad.max_deposit_balance_msats = node.max_deposit_balance_msats();
 
-        match node.nostr.publish_ledger_advertisement(&ad).await {
+        // The operator may have spoken since this ledger was begun, and may while the advert is on
+        // its way (review 2026-12-24: a retraction in that time left the advert up, and every later
+        // pass skipped it): before, nothing is sent; after, a retracted advert is taken down again,
+        // and other terms are put back over ours.
+        let now = || node.held_adverts().ok().map(|mut h| h.remove(&ledger_id).unwrap_or_default());
+        if now().is_none_or(|h| h.word != word) {
+            continue;
+        }
+        let sent = node.nostr.publish_ledger_advertisement(&ad).await;
+        if let Some(h) = now().filter(|h| h.word != word) {
+            let put_right = match h.ad.filter(|_| !h.retracted) {
+                Some(theirs) => node.nostr.publish_ledger_advertisement(&theirs).await.map(|_| ()),
+                None => node.nostr.delete_ledger_advertisement(&ledger_id).await.map(|_| ()),
+            };
+            if let Err(e) = put_right {
+                tracing::warn!("the operator's word on the advert of {} came during a republish and was not sent again: {e}", &ledger_id[..16]);
+            }
+            continue;
+        }
+        match sent {
             Ok(_) => {
                 published += 1;
-                if let Err(e) = node.note_republished(&ad) {
+                if let Err(e) = node.note_republished(&ad, word) {
                     tracing::warn!("the advertised terms of {} were not kept: {e}", &ledger_id[..16]);
                 }
                 tracing::debug!("Republished advertisement for {}", &ledger_id[..16]);

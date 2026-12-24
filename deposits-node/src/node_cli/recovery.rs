@@ -2116,7 +2116,8 @@ pub async fn recovery_rebuild_quorum_add(
     );
     let publishing_client = Client::new(publishing_keys.clone());
     publishing_client
-        .add_relay(&relay_url)
+        .pool()
+        .add_relay(&relay_url, deposits_nostr::relay_options())
         .await
         .map_err(|e| format!("Failed to add relay: {}", e))?;
     publishing_client.connect().await;
@@ -5867,7 +5868,7 @@ pub async fn recovery_publish_fraud_broadcast(
     let keys = Keys::new(nostr_sk);
 
     let client = Client::new(keys.clone());
-    client.add_relay(relay_url).await?;
+    client.pool().add_relay(relay_url, deposits_nostr::relay_options()).await?;
     client.connect().await;
 
     // Re-serialize through our own serializer (no extra fields, etc.).

@@ -25,7 +25,18 @@ fn every_client_adds_its_relays_with_the_fixed_retry() {
     for f in &files {
         let text = std::fs::read_to_string(f).unwrap();
         // what a file's tests do is theirs
-        let text = text.split("#[cfg(test)]").next().unwrap();
+        // (a test item ends at the next closing brace in the first column; what follows it is the program again)
+        let mut parts = text.split("\n#[cfg(test)]\n");
+        let mut kept = parts.next().unwrap().to_string();
+        for p in parts {
+            let ends = ["\n}\n", ";\n"].iter().filter_map(|e| p.find(e)).min();
+            kept.push_str(if p.trim_start().starts_with("mod ") && p.lines().next().unwrap().ends_with('{') {
+                p.split_once("\n}\n").map_or("", |x| x.1)
+            } else {
+                ends.map_or("", |at| &p[at..])
+            });
+        }
+        let text = kept.split("    #[cfg(test)]").next().unwrap().to_string();
         for (n, line) in text.lines().enumerate() {
             let line = line.trim();
             if line.starts_with("//") || !line.contains(".add_relay(") {
