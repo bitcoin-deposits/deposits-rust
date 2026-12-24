@@ -344,7 +344,7 @@ async fn an_operator_signs_nothing_on_its_ledger_before_it_has_read_it_back() {
     for members in [0, 3] {
         let [first, second, third] = asked_before_the_read(members).await;
         assert!(!first.0 && first.1.contains("has not read it back from its relays"), "{first:?}");
-        assert!(!second.0 && second.1.contains("its relays gave nothing of it"), "{second:?}");
+        assert!(!second.0 && second.1.contains("its relays could not be read"), "{second:?}");
         assert!(third.0, "{third:?}");
     }
 }
@@ -549,33 +549,47 @@ fn is_the_third(e: &nostr_sdk::Event) -> bool {
         .is_some_and(|u| u.sequence_number == 3)
 }
 
-/// A read cut short: the backup is at sequence 1, the ledger at 3, and the relay gives up to 2
-/// and never ends its answer. A prefix reads as a whole ledger: the node follows it to 2 and
-/// takes itself for read back.
-/// With the signer's mark (3) it signs nothing: the dir is behind the mark, whatever the relays
-/// say. Without a mark nothing it can read says 3 is used, it signs 3 again, and the pair is a
-/// valid Equivocation: what remains for a key held in the daemon's own process.
+/// The backup is at sequence 2 of 3. A relay that never ends its answer is no read: nothing is
+/// signed, with a mark or without. One that ends it and leaves out sequence 3 reads as a whole
+/// ledger: with a mark (3) the dir is behind it, whatever the relays say. Without one nothing the
+/// node can read says 3 is used, it signs 3 again, and the pair is a valid Equivocation: what
+/// remains for a key that has no mark.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_read_cut_short_is_caught_by_the_signers_mark_and_by_nothing_else() {
+async fn a_read_that_lacks_our_last_update_is_caught_by_the_mark_or_by_not_ending() {
     for kept in [Kept::Signer, Kept::Marks, Kept::Nothing] {
-        let signer = kept != Kept::Nothing;
-        let (net, op, id, full) = alone(kept == Kept::Signer).await;
-        super::test_net::stall(&net.relay, Some(is_the_third), false);
-        let (_net2, mut op2) = from_backup(&net, op, &id, &full, 2, kept).await;
-        op2.start_unread().await;
-        let _ = op2.node.catch_up_owned_ledger(&id).await;
-        assert_eq!(op2.ledger(&id).state.sequence, 2, "it followed the prefix");
-        let said = remove(&net, &op2, &id, 4, 12).await;
-        let twice = signed_twice(&id, &full, &op2.ledger(&id).history);
-        eprintln!("A READ CUT SHORT, kept {kept:?}: {said:?}; signed twice {twice:?}");
-        super::test_net::stall(&net.relay, None, false);
-        if signer {
-            // one behind the mark, and this data dir (a backup) does not hold the draft signed there
-            assert!(!said.0 && said.1.contains("is one behind its signed mark (seq 3)"), "{said:?}");
-            assert!(twice.is_empty(), "{twice:?}");
-        } else {
-            assert!(said.0, "{said:?}");
-            assert_eq!(twice, vec![(3, Ok(()))], "without a mark: a valid Equivocation");
+        for ends in [false, true] {
+            let (net, op, id, full) = alone(kept == Kept::Signer).await;
+            if ends {
+                super::test_net::lose(&net.relay, is_the_third);
+            } else {
+                super::test_net::stall(&net.relay, Some(is_the_third), false);
+            }
+            let (_net2, mut op2) = from_backup(&net, op, &id, &full, 2, kept).await;
+            op2.start_unread().await;
+            let _ = op2.node.catch_up_owned_ledger(&id).await;
+            assert_eq!(op2.ledger(&id).state.sequence, 2, "it holds the prefix");
+            let said = remove(&net, &op2, &id, 4, 12).await;
+            let twice = signed_twice(&id, &full, &op2.ledger(&id).history);
+            eprintln!("A READ WITHOUT SEQ 3, kept {kept:?}, ends {ends}: {said:?}; signed twice {twice:?}");
+            super::test_net::stall(&net.relay, None, false);
+            match (kept, ends) {
+                (Kept::Nothing, true) => {
+                    assert!(said.0, "{said:?}");
+                    assert_eq!(twice, vec![(3, Ok(()))], "without a mark: a valid Equivocation");
+                }
+                (Kept::Nothing, false) => {
+                    assert!(!said.0 && said.1.contains("its relays could not be read"), "{said:?}");
+                    assert!(twice.is_empty(), "{twice:?}");
+                }
+                // one behind the mark, and this data dir (a backup) does not hold the draft signed there
+                _ => {
+                    assert!(!said.0, "{said:?}");
+                    if ends {
+                        assert!(said.1.contains("is one behind its signed mark (seq 3)"), "{said:?}");
+                    }
+                    assert!(twice.is_empty(), "{twice:?}");
+                }
+            }
         }
     }
 }
