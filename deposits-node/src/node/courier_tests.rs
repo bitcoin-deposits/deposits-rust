@@ -578,6 +578,12 @@ async fn the_wallet_routes_through_a_courier_and_swaps_with_a_maker() {
     let customer = w.dir.join("wallet");
     let courier = w.courier();
     let mut sent = 0;
+    // DEP-23 §11 rule 3: what a transfer costs its sender leaves the sender's balance, so the
+    // wallet's deposit falls by the fees of its locks too
+    let mut fees = 0;
+    let fee_of = |amount: u64| {
+        (w.a.op.ledger(&w.a.id).state.deposits[&w.wallet_deposit].transfer_fees).calculate_fee(amount)
+    };
     let ptlc = Box::pin(route_transfer(&w.args(&customer, &["a", "b", "4000", "--ptlc"]))).await;
     assert!(ptlc.unwrap_err().to_string().contains("switched off"));
     for _ in 0..2 {
@@ -591,12 +597,13 @@ async fn the_wallet_routes_through_a_courier_and_swaps_with_a_maker() {
                 break;
             }
             // Not once something was paid: it would be paid again.
-            let paid = w.balance(&w.a, w.wallet_deposit) != (START - sent, 0);
+            let paid = w.balance(&w.a, w.wallet_deposit) != (START - sent - fees, 0);
             assert!(!paid, "{routed:?}");
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
         routed.unwrap();
         sent += X;
+        fees += fee_of(X);
         let got = w.balance(&w.b, w.wallet_deposit).0 - at_first;
         assert!(got > X * 99 / 100 && got < X, "{got}");
         until("the courier is paid", SLOW_DISK, || {
@@ -617,7 +624,7 @@ async fn the_wallet_routes_through_a_courier_and_swaps_with_a_maker() {
             }
         }
         assert!(why.contains("nothing was locked") || why.contains("nothing sent"), "{why}");
-        assert_eq!(w.balance(&w.a, w.wallet_deposit), (START - sent, 0));
+        assert_eq!(w.balance(&w.a, w.wallet_deposit), (START - sent - fees, 0));
     }
     drop(courier);
 
@@ -638,7 +645,7 @@ async fn the_wallet_routes_through_a_courier_and_swaps_with_a_maker() {
     assert!(nonces_of_payments(&customer) >= 3, "two routes and a swap");
     assert_eq!(w.balance(&w.a, w.wallet_deposit), (a0 + 2_000_000, 0));
     until("the maker is paid", SLOW_DISK, || {
-        w.balance(&w.b, w.wallet_deposit) == (b0 - 2_001_000, 0)
+        w.balance(&w.b, w.wallet_deposit) == (b0 - 2_001_000 - fee_of(2_001_000), 0)
     })
     .await;
 }
