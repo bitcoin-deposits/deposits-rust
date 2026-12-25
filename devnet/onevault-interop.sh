@@ -14,6 +14,10 @@
 #   DEPOSITS_NODE    the deposits-node binary (default: $CARGO_TARGET_DIR or target, debug)
 #   RUST_ADMIN_PORT  rust1's admin port (default 8997)        KEEP=1 leaves rust1 running
 #   MUTE="m3 s1"     the cl keys silenced for the run (MUTE="" for none)
+#   CHECK_ERR=FILE   what a failed check wrote to its standard error is appended to FILE
+#   ACT=1            the Rust key acts on its own: it is seated as a member (m3 a standby), and
+#                    after the rotation devnet/onevault-interop-act.sh runs in place of step d:
+#                    the Rust key records the removal, and takes the seat when it is drawn
 #
 # Every step is read back from the cl nodes' control sockets, from bitcoind, or from the relay's
 # store.  Ends "N checks, M failures".
@@ -25,9 +29,12 @@ BIN="${DEPOSITS_NODE:-${CARGO_TARGET_DIR:-$HERE/target}/debug/deposits-node}"
 [ -x "$BIN" ] || { echo "no deposits-node at $BIN: cargo build -p deposits-node, or set DEPOSITS_NODE" >&2; exit 2; }
 RDIR="$CLD_ROOT/rust1"; RPORT="${RUST_ADMIN_PORT:-8997}"; RUN=$(date +%s)
 MUTE="${MUTE-m3 s1}"
-CL_KEYS=(m1 m2 m3 s1); CHECKS=0; FAILS=0
+CL_KEYS=(m1 m2 m3 s1); CHECKS=0; FAILS=0; ACT="${ACT:-0}"
+# the seat each key is staged in: 0 a member, 1 a standby
+role()  { case "$ACT:$1" in 0:m[123]|1:m[12]|1:rust1) echo 0;; *) echo 1;; esac; }
+word()  { [ "$(role "$1")" = 0 ] && echo member || echo standby; }
 step()  { printf '\n== %s\n' "$*"; }
-check() { CHECKS=$((CHECKS+1)); local d=$1; shift; if "$@" >/dev/null 2>&1; then echo "ok    $d"; else FAILS=$((FAILS+1)); echo "FAIL  $d"; fi; }
+check() { CHECKS=$((CHECKS+1)); local d=$1; shift; if "$@" >/dev/null 2>>"${CHECK_ERR:-/dev/null}"; then echo "ok    $d"; else FAILS=$((FAILS+1)); echo "FAIL  $d"; fi; }
 eq()    { [ "$1" = "$2" ]; }
 mute() { local n; for n in $MUTE; do cld_ctl "$n" "(:adversary :set :mute t)" >/dev/null 2>&1; done; }
 unmute() { local n; for n in $MUTE; do cld_ctl "$n" "(:adversary :set :mute nil)" >/dev/null 2>&1; done; }
@@ -52,7 +59,9 @@ pay_in() {   # pay_in WALLET DEPOSIT SATS — a funding offer, an on-chain payme
   o=$("$W" "$1" "$L" offer $(( $3 * 2 ))); a=$(sx "$o" ":FUNDING-ADDRESS"); id=$(printf '%s' "$o" | grep -oE 'offer_id\\":\\"[0-9a-f]{64}' | grep -oE '[0-9a-f]{64}')
   [ -n "$a" ] && [ -n "$id" ] || { echo "      no offer: $o" >&2; return 1; }
   tx=$(wcli sendtoaddress "$a" "$(python3 -c "print('%.8f' % ($3/1e8))")") && mine 1 && v=$(vout_of "$tx" "$a") || return 1
-  okp "$("$W" "$1" "$L" complete-offer "$id" "$tx" "$v")"
+  # the operator may not have seen the block yet ("not yet: ... 0 of 1 confirmations"): ask again
+  local r i; for i in $(seq 1 20); do r=$("$W" "$1" "$L" complete-offer "$id" "$tx" "$v"); case "$r" in *"not yet"*) sleep 2;; *) break;; esac; done
+  okp "$r"
 }
 
 # --- the Rust node ------------------------------------------------------------------------------
@@ -123,9 +132,8 @@ step "a  op seats 3 members and 2 standbys, one of them the Rust key, on a funde
 for n in "${CL_KEYS[@]}"; do OWN[$n]=$(own_ledger "$n"); done
 L=$(sx "$(cld_ctl op "(:open-ledger :reserves-id \"genesis:interop:$RUN\" :reserves-msat 20000000000 :collateral-msat 30000000000)")" ":LEDGER")
 need "$L" "op opens the ledger"; echo "   ledger $L"
-for n in m1 m2 m3; do check "op stages $n as a member" stage "${PK[$n]}" "${OWN[$n]}" 0; done
-check "op stages s1 as a standby" stage "${PK[s1]}" "${OWN[s1]}" 1
-check "op stages the Rust key as a standby: it answered consent_request" stage "$RPK" "$RL" 1
+for n in "${CL_KEYS[@]}"; do check "op stages $n as a $(word "$n")" stage "${PK[$n]}" "${OWN[$n]}" "$(role "$n")"; done
+check "op stages the Rust key as a $(word rust1): it answered consent_request" stage "$RPK" "$RL" "$(role rust1)"
 check "the Rust node recorded a QuorumJoin (type 46) on its own ledger" bash -c "$(declare -f rust_log); RDIR='$RDIR'; rust_log | grep -q 'Consent granted: recorded QuorumJoin for operator ${PK[op]:0:16}'"
 PREP=$(cld_ctl op "(:prepare-quorum :ledger \"$L\")"); VAULT=$(sx "$PREP" ":ADDRESS"); need "$VAULT" "the vault's address: $PREP"
 FTX=$(wcli sendtoaddress "$VAULT" 0.5); mine 3; FV=$(vout_of "$FTX" "$VAULT"); need "$FV" "the funding output"
@@ -153,9 +161,9 @@ check "the Rust node follows the ledger from the relay to op's sequence $SEQB" w
 
 step "c  a rotation: the vault's keys sign the rungs, the Rust key among them"
 unmute   # a muted key answers no consent_request either
-for n in m1 m2 m3; do stage "${PK[$n]}" "${OWN[$n]}" 0 || true; done; stage "${PK[s1]}" "${OWN[s1]}" 1 || true
+for n in "${CL_KEYS[@]}"; do stage "${PK[$n]}" "${OWN[$n]}" "$(role "$n")" || true; done
 mute
-check "op stages the Rust key again (a second consent)" stage "$RPK" "$RL" 1
+check "op stages the Rust key again (a second consent)" stage "$RPK" "$RL" "$(role rust1)"
 check "op has five staged" eq "$(lf op :STAGED)" 5
 check "op plans the rotation" okp "$(cld_ctl op "(:rotate-vault :ledger \"$L\")")"
 QB=$(CLD_CTL_TIMEOUT=240 cld_ctl op "(:begin-quorum :ledger \"$L\")"); R0=$(sx "$QB" ":TXID"); QSEQ=$(sx "$QB" ":SEQ")
@@ -177,6 +185,8 @@ check "rung 0 confirms, spending the funded vault" eq "$(txj "$R0" | jq_ "print(
 check "it pays w2's exit" [ "$(txj "$R0" | jq_ "print(sum(round(o['value']*1e8) for o in t['vout'] if o['scriptPubKey'].get('address')=='$EXIT_ADDR'))")" -gt 49000 ]
 VAULT2=$(txj "$R0" | jq_ "print(t['vout'][0]['scriptPubKey']['address'])")
 check "op names rung 0's first output as the vault" eq "$(lf op :RESERVES-ID)" "$VAULT2"
+
+[ "$ACT" = 1 ] && { source "$HERE/devnet/onevault-interop-act.sh"; finish; }
 
 step "d  the operator equivocates: the vault's keys remove it, the Rust key among them"
 # m3 and s1 neither record nor sign a removal: three of the five keys are left, the Rust key one
