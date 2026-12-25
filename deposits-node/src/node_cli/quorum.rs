@@ -575,6 +575,21 @@ async fn quorum_add(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     if let Some(v) = membership_until {
         params["membership_until"] = v.into();
     }
+    // DEP-23 §2: the seat on a one-vault ledger, and what the key would take over (§8.2)
+    if let Some(w) = config_args.windows(2).find(|w| w[0] == "--role") {
+        params["role"] = match w[1].as_str() {
+            "member" | "0" => 0.into(),
+            "standby" | "1" => 1.into(),
+            other => return Err(format!("--role is member or standby, not {other}").into()),
+        };
+    }
+    if let Some(v) = config_args
+        .windows(2)
+        .find(|w| w[0] == "--succession-max-msats")
+        .and_then(|w| w[1].parse::<u64>().ok())
+    {
+        params["succession_max_msats"] = v.into();
+    }
 
     let result = send_daemon_request(&config, &ledger_id, "quorum_add", params).await?;
 

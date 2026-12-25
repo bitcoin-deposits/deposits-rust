@@ -157,6 +157,17 @@ impl Node {
                 .and_then(|v| u32::try_from(v).ok())
         };
         let dormancy = (blocks("dormancy_blocks"), blocks("dormancy_notice_blocks"));
+        // DEP-23 §2: "role" (0 a member, 1 a standby) and "succession_max_msats", the seat a
+        // one-vault ledger stages the key in and what the key would take over (§8.2).
+        let role = match request.params.get("role").map(|v| v.as_u64()) {
+            None => None,
+            Some(Some(r @ 0..=1)) => Some(r as u8),
+            Some(_) => return (false, None, Some("role is 0 (member) or 1 (standby)".to_string())),
+        };
+        let succession_max_msats = request
+            .params
+            .get("succession_max_msats")
+            .and_then(|v| v.as_u64());
 
         let proposed_terms = crate::node::coordination::ConsentProposedTerms {
             chosen_ruleset: &chosen_ruleset,
@@ -195,6 +206,7 @@ impl Node {
                 consent_result.member_response,
                 consent_result.member_signature,
                 dormancy,
+                (role, succession_max_msats),
             )
             .await
         {

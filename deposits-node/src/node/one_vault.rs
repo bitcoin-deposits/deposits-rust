@@ -277,6 +277,73 @@ pub fn rotation_ladder(
     })
 }
 
+/// DEP-20 §3-4, DEP-23 §11.2: the collateral a rotation into a new vault of `new` sats may
+/// declare, as `(least, most, floor)` in msats, for the `QuorumBegin` `op` signed at `height`
+/// whose rungs are `ladder`. The floor is what the members it seats ask for (DEP-05).
+pub fn rotation_collateral_bounds(
+    state: &LedgerState,
+    op: &LedgerOperation,
+    ladder: &Ladder,
+    height: u32,
+    new: u64,
+) -> (i128, i128, i128) {
+    let LedgerOperation::QuorumBegin {
+        exit_cutoff_height,
+        quorum_members,
+        ..
+    } = op
+    else {
+        return (0, 0, 0);
+    };
+    // DEP-20 §3-4, DEP-23 §11.2: collateral bears the vault's part of the fee and what a higher
+    // rung of the last rotation took; reserves fall only by the exits paid out of them.
+    let (extras, exits_cost, dorm_cost) =
+        deposits_core::rotation_order::settlement_outputs(state, height, *exit_cutoff_height);
+    let extras_sum: u64 = extras.iter().map(|(_, a)| a).sum();
+    let added = ladder.splice.as_ref().map_or(0, |s| s.amount);
+    let vault_sats = ladder.current.amount;
+    let fee = (vault_sats + added)
+        .saturating_sub(extras_sum)
+        .saturating_sub(new)
+        .saturating_sub(exits_cost)
+        .saturating_sub(dorm_cost);
+    let cutoff = exit_cutoff_height
+        .unwrap_or(height.saturating_sub(deposits_core::types::EXIT_CUTOFF_MARGIN_BLOCKS));
+    let premium = deposits_core::rotation_order::migration_premium_sats(state, cutoff, height);
+    let c0 = if state.reserves_amount + state.collateral_amount > 0 {
+        1000 * (vault_sats as i128 - fee as i128) - state.reserves_amount as i128
+    } else {
+        0
+    } - 1000 * (dorm_cost + premium) as i128;
+    // Where the fee leaves collateral under the floor the seated members ask for (DEP-05),
+    // reserves nobody is owed may make it up.
+    let seated: Vec<_> = state
+        .next_quorum_members
+        .iter()
+        .filter(|m| quorum_members.iter().any(|q| q.pubkey == m.pubkey))
+        .collect();
+    let total = 1000 * new as i128;
+    let need = (deposits_core::types::collateral_floor_bps(seated.into_iter()) as i128 * total
+        + 9999)
+        / 10000;
+    let paid: i128 = deposits_core::rotation_order::due_exit_entries(state, height, cutoff)
+        .iter()
+        .map(|e| e.amount as i128)
+        .sum::<i128>()
+        + deposits_core::rotation_order::dormancy_entries(state, cutoff, 0)
+            .iter()
+            .map(|e| e.amount as i128)
+            .sum::<i128>()
+        + deposits_core::rotation_order::migration_entries(state, cutoff, height, 0, 0)
+            .0
+            .iter()
+            .map(|e| e.amount as i128)
+            .sum::<i128>();
+    let spare = total - (state.total_deposit_balance() as i128 - paid);
+    let most = (c0 + 1000 * added as i128).max(need.min(spare));
+    (c0, most, need)
+}
+
 /// DEP-03 Rotation ordering, step 2: `proposed` (unsigned rungs, rung order) is, byte for
 /// byte, the ladder we build for the `QuorumBegin` `op` extending our tip; their ids are
 /// `op`'s `rotation_rungs` (rung 0's its new outpoint); every output relays; and rung 0's
@@ -332,52 +399,7 @@ pub fn check_rotation_rungs(
     if new != (amount + collateral_amount) / 1000 {
         return Err("QuorumBegin amounts do not sum to the rotation's new vault".into());
     }
-    // DEP-20 §3-4, DEP-23 §11.2: collateral bears the vault's part of the fee and what a higher
-    // rung of the last rotation took; reserves fall only by the exits paid out of them.
-    let (extras, exits_cost, dorm_cost) =
-        deposits_core::rotation_order::settlement_outputs(state, height, *exit_cutoff_height);
-    let extras_sum: u64 = extras.iter().map(|(_, a)| a).sum();
-    let added = ladder.splice.as_ref().map_or(0, |s| s.amount);
-    let vault_sats = ladder.current.amount;
-    let fee = (vault_sats + added)
-        .saturating_sub(extras_sum)
-        .saturating_sub(new)
-        .saturating_sub(exits_cost)
-        .saturating_sub(dorm_cost);
-    let cutoff = exit_cutoff_height
-        .unwrap_or(height.saturating_sub(deposits_core::types::EXIT_CUTOFF_MARGIN_BLOCKS));
-    let premium = deposits_core::rotation_order::migration_premium_sats(state, cutoff, height);
-    let c0 = if state.reserves_amount + state.collateral_amount > 0 {
-        1000 * (vault_sats as i128 - fee as i128) - state.reserves_amount as i128
-    } else {
-        0
-    } - 1000 * (dorm_cost + premium) as i128;
-    // Where the fee leaves collateral under the floor the seated members ask for (DEP-05),
-    // reserves nobody is owed may make it up.
-    let seated: Vec<_> = state
-        .next_quorum_members
-        .iter()
-        .filter(|m| quorum_members.iter().any(|q| q.pubkey == m.pubkey))
-        .collect();
-    let total = 1000 * new as i128;
-    let need = (deposits_core::types::collateral_floor_bps(seated.into_iter()) as i128 * total
-        + 9999)
-        / 10000;
-    let paid: i128 = deposits_core::rotation_order::due_exit_entries(state, height, cutoff)
-        .iter()
-        .map(|e| e.amount as i128)
-        .sum::<i128>()
-        + deposits_core::rotation_order::dormancy_entries(state, cutoff, 0)
-            .iter()
-            .map(|e| e.amount as i128)
-            .sum::<i128>()
-        + deposits_core::rotation_order::migration_entries(state, cutoff, height, 0, 0)
-            .0
-            .iter()
-            .map(|e| e.amount as i128)
-            .sum::<i128>();
-    let spare = total - (state.total_deposit_balance() as i128 - paid);
-    let most = (c0 + 1000 * added as i128).max(need.min(spare));
+    let (c0, most, _) = rotation_collateral_bounds(state, op, &ladder, height, new);
     let c = *collateral_amount as i128;
     if c < c0 || c > most {
         return Err(format!(

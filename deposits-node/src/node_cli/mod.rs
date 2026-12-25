@@ -131,6 +131,9 @@ QUORUM SUBCOMMANDS:
                       --min-fee-fixed <N>         Floor on the fixed fee component
                       --max-fee-period <N>        Cap on fee_period_blocks
                       --membership-until <N>      Block height the membership expires
+                    On a one-vault ledger (DEP-23):
+                      --role <member|standby>     The seat the key is staged in
+                      --succession-max-msats <N>  The reserves the key would take over
     quorum remove <ledger_id> <member_pubkey>
                     Remove a quorum member (records QuorumRemoveMember)
     quorum join <our_ledger_id> <target_operator> <target_ledger_id> <expires_block>

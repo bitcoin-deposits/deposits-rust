@@ -627,6 +627,12 @@ impl Node {
         // refuses value-moving ops outright. We translate operator-alone
         // (Tier 3) into `threshold = 0` so the wait loop returns
         // immediately without soliciting any cosignatures.
+        // DEP-23 §4: under one vault the requirement names its signers, and the recorder's own
+        // signature counts when its key is a vault key (a drawn operator's first rotation,
+        // §8.5, and the update that completes its staging, §8.4): ours is made here and the
+        // others are asked for one fewer.
+        let (vault_set, own) = self.vault_cosign_set(ledger_id, update)
+            .map_err(CosignFailure::Failed)?;
         let threshold = {
             use deposits_core::cosign_threshold::cosign_requirement;
             use deposits_core::tlv::TlvDecode;
@@ -650,6 +656,8 @@ impl Node {
                         l.state.next_quorum_members.len() / 2 + 1
                     } else if req.operator_alone {
                         0
+                    } else if own.is_some() {
+                        req.required_sigs.saturating_sub(1)
                     } else if req.required_sigs == 0 {
                         // Pre-quorum non-QuorumBegin or other early-state
                         // updates: ask for one cosig as a sanity check,
@@ -669,10 +677,10 @@ impl Node {
         // update is what carries the rotation.
         if threshold == 0 {
             tracing::info!(
-                "[COSIGN] seq={} Tier-3 operator-alone path: no cosignatures solicited",
+                "[COSIGN] seq={} no cosignatures solicited (operator alone, or ours is enough)",
                 update.sequence_number,
             );
-            return Ok(Vec::new());
+            return Ok(own.into_iter().collect());
         }
 
         // DEP-05 §Cosign rounds: a retry of the same update (same cosign_data)
@@ -699,7 +707,11 @@ impl Node {
                         deposits_core::LedgerOperation::tlv_decode(&update.message),
                         Ok(deposits_core::LedgerOperation::QuorumBegin { .. })
                     );
-                if judged {
+                if let Some(set) = &vault_set {
+                    // DEP-23 §4: the keys the requirement names, standbys included for a
+                    // record and for the update that completes a drawn operator's staging
+                    let _ = collector.eligible.set(set.clone());
+                } else if judged {
                     let _ = collector
                         .eligible
                         .set(who.iter().map(|m| m.pubkey).collect());
@@ -714,7 +726,7 @@ impl Node {
                 threshold
             );
             self.cosign_rounds.lock().unwrap().finish(&cosign_data);
-            return Ok(Self::cosign_entries(collector.results()));
+            return Ok(Self::cosign_entries_with(collector.results(), threshold, own));
         }
 
         // Send the multicast request to the ledger
@@ -822,7 +834,81 @@ impl Node {
         );
         self.cosign_rounds.lock().unwrap().finish(&cosign_data);
 
-        Ok(Self::cosign_entries(results))
+        Ok(Self::cosign_entries_with(results, threshold, own))
+    }
+
+    /// The cosignatures of a round with our own (DEP-23 §4) beside them: where ours counts,
+    /// the others are the number asked for and no more.
+    fn cosign_entries_with(
+        results: Vec<CoSignResult>,
+        threshold: usize,
+        own: Option<deposits_core::CosignEntry>,
+    ) -> Vec<deposits_core::CosignEntry> {
+        let mut entries = Self::cosign_entries(results);
+        if let Some(mine) = own {
+            entries.truncate(threshold);
+            entries.push(mine);
+        }
+        entries
+    }
+
+    /// DEP-23 §4 for `update`, a draft of ours on the one-vault ledger `ledger_id`: the keys
+    /// whose cosignatures count other than ours, and our own cosignature when our key is one
+    /// of the vault's and the update is one the vault's keys sign. `(None, None)` on any
+    /// other ledger.
+    fn vault_cosign_set(
+        &self,
+        ledger_id: &str,
+        update: &deposits_core::SignedLedgerUpdate,
+    ) -> Result<(Option<Vec<PublicKey>>, Option<deposits_core::CosignEntry>), String> {
+        use deposits_core::acceptance::same_party;
+        use deposits_core::TlvDecode;
+        use deposits_signer_api::{SigPurpose, SignContext};
+        let Some(arc) = self.handler.ledgers.lock().unwrap().get(ledger_id).cloned() else {
+            return Ok((None, None));
+        };
+        let (need, vault_signed, operator) = {
+            let l = arc.read().unwrap();
+            if !l.state.is_one_vault() || l.state.vault_keys().is_empty() {
+                return Ok((None, None));
+            }
+            let Ok(op) = deposits_core::LedgerOperation::tlv_decode(&update.message) else {
+                return Ok((None, None));
+            };
+            (
+                l.state.cosign_requirement(&op, update.block_height),
+                deposits_core::types::is_record(&op) || l.state.staging_completes(&op),
+                l.state.operator_key,
+            )
+        };
+        if need.required == 0 {
+            return Ok((None, None));
+        }
+        let me = need.signers.iter().copied().find(|k| self.is_me(k));
+        let others: Vec<PublicKey> =
+            (need.signers.iter().copied()).filter(|k| !self.is_me(k)).collect();
+        let Some(me) = me.filter(|_| vault_signed) else {
+            return Ok((Some(others), None));
+        };
+        let declared = self.declared_tip(ledger_id, &operator)?;
+        debug_assert!(same_party(&me, &self.node_id));
+        let digest = deposits_core::SignedLedgerUpdate::cosign_digest_for_data(
+            &update.cosign_data(),
+            &declared,
+        );
+        let signature = self
+            .handler
+            .signer
+            .bip340_sign(&SignContext::no_ledger(SigPurpose::Bip340Untagged), &digest)
+            .map_err(|e| format!("our own cosignature: {e}"))?;
+        Ok((
+            Some(others),
+            Some(deposits_core::CosignEntry {
+                cosigner_pubkey: me,
+                cosign_signature: signature,
+                member_ledger_hash: declared,
+            }),
+        ))
     }
 
     fn cosign_entries(results: Vec<CoSignResult>) -> Vec<deposits_core::CosignEntry> {

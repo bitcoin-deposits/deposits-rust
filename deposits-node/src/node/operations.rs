@@ -572,6 +572,7 @@ impl Node {
         member_response: Option<Vec<u8>>,
         member_signature: Option<[u8; 64]>,
         (dormancy_blocks, dormancy_notice_blocks): (Option<u32>, Option<u32>),
+        (role, succession_max_msats): (Option<u8>, Option<u64>),
     ) -> Result<String, Error> {
         // Pre-validate. QuorumAddMember is a *stage* — it appends to (or
         // updates an entry in) `next_quorum_members`, never touches the
@@ -622,8 +623,10 @@ impl Node {
             compensation_frequency_blocks: None,
             member_response,
             member_signature,
-            role: None,
-            succession_max_msats: None,
+            // DEP-23 §2: the seat the key is staged in (0 a member, 1 a standby), and what it
+            // would take over (§8.2)
+            role,
+            succession_max_msats,
         };
 
         self.commit_operation(ledger_id, operation).await
