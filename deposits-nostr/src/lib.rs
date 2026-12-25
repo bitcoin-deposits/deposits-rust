@@ -5206,36 +5206,6 @@ impl NostrTransport {
         Ok(event_id)
     }
 
-    /// DEP-06 §Spend challenge, decision 48 (c′): a Challenge Answer (Kind 9112) with the answer
-    /// record it came in (`record`: our `QuorumChallengeAnswer` update, final, base64 TLV), so a
-    /// judge can tell when the answer was made.
-    pub async fn publish_challenge_answer_record(
-        &self,
-        ledger_id: &str,
-        txid_hex: &str,
-        anchor_hex: &str,
-        updates_b64: &[String],
-        record_b64: &str,
-    ) -> Result<String, Error> {
-        let content = serde_json::json!({
-            "challenged_ledger_id": ledger_id,
-            "txid": txid_hex,
-            "anchor": anchor_hex,
-            "updates": updates_b64,
-            "record": record_b64,
-        });
-        let builder = EventBuilder::new(Kind::Custom(KIND_CHALLENGE_ANSWER), content.to_string())
-            .tag(Tag::custom(TagKind::SingleLetter(TAG_LEDGER_REQ), [ledger_id]))
-            .tag(Tag::custom(TagKind::SingleLetter(TAG_LEDGER_ID), [ledger_tag(ledger_id)]))
-            .tag(Tag::custom(TagKind::SingleLetter(TAG_SPEND), [txid_hex]));
-        let event = self.sign_as_operator(builder).await?;
-        let event_id = event.id.to_hex();
-        self.send_lasting(event, (ledger_id.into(), 0))
-            .await
-            .map_err(|e| Error::Nostr(format!("Failed to publish answer record: {}", e)))?;
-        Ok(event_id)
-    }
-
     /// DEP-03 §Arm manifests: a Challenge Answer (Kind 9112) carrying the arm set (`round`, `arms`
     /// [{armer, seq, digest}]) the spend `txid_hex` was built from, and no updates. Signed by the
     /// operator key, as every answer.

@@ -1434,9 +1434,6 @@ impl Node {
             Err(e) => return (false, None, Some(format!("cosign sign: {}", e))),
         };
 
-        self.publish_cosigned_challenge(&cosign_data).await;
-        self.publish_cosigned_answer(&cosign_data).await;
-
         tracing::debug!(
             "Co-signed update seq={} for ledger {}... (member_ledger_hash: {}...)",
             sequence_number,

@@ -830,28 +830,6 @@ impl Node {
 
     /// [`Self::reimport_joined_ledger`]; with `in_turn`, a deep walk waits its turn (the background
     /// catch-up: someone waits for every other caller's).
-    /// One cycle of the run loop's background gap-fill, for tests (a test node runs no run loop): the
-    /// stale ledgers drained and each caught up from the relay, as the loop does but without its
-    /// cooldown, and the parked fraud proofs judged again, as the loop does next.
-    #[cfg(test)]
-    pub(crate) async fn run_loop_gap_fill_cycle(&self) {
-        let stale: Vec<String> = self.stale_joined_ledgers.lock().unwrap().drain().collect();
-        for id in stale.iter().filter(|id| id.len() == 64) {
-            if self.catch_up_ledger_from_event_store(id) > 0 {
-                continue;
-            }
-            if let Err(e) = self.catch_up_joined_ledger(id, true).await {
-                tracing::info!("gap-fill cycle: {}...: {e}", &id[..16]);
-                // as the loop: a failed fetch, not a chain break, is tried again on a later cycle
-                let e = e.to_string();
-                if !(e.contains("wrong previous_hash") || e.contains("Chain break") || e.contains("unbridgeable")) {
-                    self.stale_joined_ledgers.lock().unwrap().insert(id.clone());
-                }
-            }
-        }
-        self.rejudge_parked_fraud_proofs().await;
-    }
-
     async fn catch_up_joined_ledger(&self, ledger_id: &str, in_turn: bool) -> Result<(), Error> {
         use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
         use deposits_core::messages::LedgerOperation;
