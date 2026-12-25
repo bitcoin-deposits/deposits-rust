@@ -41,6 +41,7 @@ mute() { local n; for n in $MUTE; do cld_ctl "$n" "(:adversary :set :mute t)" >/
 unmute() { local n; for n in $MUTE; do cld_ctl "$n" "(:adversary :set :mute nil)" >/dev/null 2>&1; done; }
 stop_rust() { local p; p=$(cat "$RDIR/rust.pid" 2>/dev/null) && [ -n "$p" ] && kill "$p" 2>/dev/null; rm -f "$RDIR/rust.pid"; }
 finish() { unmute; for n in $MUTE; do cld_ctl "$n" "(:adversary :set :hold-removals nil)" >/dev/null 2>&1; done; [ "${KEEP:-0}" = 1 ] || stop_rust; echo; echo "$CHECKS checks, $FAILS failures"; [ "$FAILS" -eq 0 ]; exit; }
+trap '[ "${KEEP:-0}" = 1 ] || stop_rust' EXIT   # however the run ends
 need()  { [ -n "$1" ] || { echo "FAIL  $2: cannot go on"; FAILS=$((FAILS+1)); CHECKS=$((CHECKS+1)); finish; }; }
 okp()   { case "$1" in *":STATUS :OK"*) return 0;; *) echo "      $1" >&2; return 1;; esac; }
 wait_for() { local secs=$1 t0=$SECONDS; shift; until "$@" >/dev/null 2>&1; do [ $((SECONDS-t0)) -ge "$secs" ] && return 1; sleep 1; done; }
@@ -76,6 +77,7 @@ rust_log() { sed 's/\x1b\[[0-9;]*m//g' "$RDIR/node.log"; }
 rust_running() { local p; p=$(cat "$RDIR/rust.pid" 2>/dev/null) && [ -n "$p" ] && kill -0 "$p" 2>/dev/null; }
 start_rust() {
   rust_running && return 0
+  (echo >/dev/tcp/127.0.0.1/$RPORT) 2>/dev/null && { echo "rust1's admin port $RPORT is taken" >&2; return 1; }
   mkdir -p "$RDIR"; [ -f "$RDIR/seed.hex" ] || head -c 32 /dev/urandom | xxd -p -c 64 >"$RDIR/seed.hex"
   ( cd "$RDIR" && env "${RENV[@]}" ${RUST_EXTRA_ENV:-} setsid -f bash -c 'echo $$ >"$0"; exec "$@"' "$RDIR/rust.pid" "$BIN" run --network regtest \
       --relay "$RELAY_URL" --esplora "$ESPLORA_URL" --data-dir "$RDIR" --seed-file "$RDIR/seed.hex" --name rust1 --admin-bind "127.0.0.1:$RPORT" >>"$RDIR/node.log" 2>&1 </dev/null )
