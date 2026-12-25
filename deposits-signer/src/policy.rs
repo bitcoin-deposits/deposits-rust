@@ -1,8 +1,10 @@
 //! Anti-equivocation policy on the signer.
 //!
 //! Tracks the highest seq we've signed as operator (per ledger) and as
-//! cosigner (per other-operator ledger), and refuses to sign a request
-//! that regresses or repeats that seq. This is the safety net that makes
+//! cosigner (per other-operator ledger). As operator it refuses to sign a
+//! request that regresses or repeats that seq; as cosigner, one that
+//! regresses it (a second draft at the highest sequence is cosigned: DEP-06
+//! §What a signature covers). This is the safety net that makes
 //! a hot-spare daemon configuration viable: even if two daemons share the
 //! same operator key and race into the same seq, only one of their sign
 //! requests gets through — the other comes back as `PolicyRefused`.
@@ -156,15 +158,27 @@ impl SeqPolicy {
                 seq,
                 ..
             } => {
+                // DEP-06 §What a signature covers, DEP-05 §Cosign Rounds: a member cosigns every
+                // draft that chains onto the tip of its copy, and an operator may ask for more
+                // than one at a sequence. Cosignatures on two updates that extend the same
+                // update convict nobody; what convicts is two at a sequence on different
+                // parents. The request names no parent (`SigRole::CosignUpdate` carries the
+                // ledger, the sequence and our own ledger's hash, and the digest does not open),
+                // so that rule is the node's to keep, as it is for a node that holds its own
+                // key. Kept here: the highest sequence cosigned is cosigned again, the same
+                // draft or another, and nothing below it is.
                 let key = hex::encode(operator_ledger_id);
                 if let Some(&prev) = guard.cosigner.get(&key) {
-                    if *seq <= prev {
+                    if *seq < prev {
                         return Err(PolicyError::SeqRegression {
                             role: "cosigner",
                             ledger: key,
                             requested: *seq,
                             last_signed: prev,
                         });
+                    }
+                    if *seq == prev {
+                        return Ok(());
                     }
                 }
                 guard.cosigner.insert(key, *seq);
@@ -369,15 +383,41 @@ mod tests {
             member_ledger_hash: [0; 32],
         })
         .unwrap();
-        // But cosigning at seq=1 again *is* blocked.
-        let dup = p
-            .check_and_record(&SigRole::CosignUpdate {
-                operator_ledger_id: lid,
-                seq: 1,
-                member_ledger_hash: [0; 32],
-            })
-            .unwrap_err();
-        assert!(matches!(dup, PolicyError::SeqRegression { .. }));
+        // Cosigning at seq=1 again is not blocked: another draft on the same update.
+        p.check_and_record(&SigRole::CosignUpdate {
+            operator_ledger_id: lid,
+            seq: 1,
+            member_ledger_hash: [1; 32],
+        })
+        .unwrap();
+
+        let _ = fs::remove_file(&path);
+    }
+
+    /// DEP-06 §What a signature covers: the highest sequence cosigned for a ledger is cosigned
+    /// again, whatever the draft; a sequence below it never is, and the mark does not move back.
+    #[test]
+    fn a_cosigner_signs_again_at_its_mark_and_never_below() {
+        let path = tmpfile();
+        let p = SeqPolicy::load(&path).unwrap();
+        let lid = [0x66; 32];
+        let at = |seq: u64, head: u8| SigRole::CosignUpdate {
+            operator_ledger_id: lid,
+            seq,
+            member_ledger_hash: [head; 32],
+        };
+        p.check_and_record(&at(7, 0)).unwrap();
+        p.check_and_record(&at(7, 0)).unwrap();
+        p.check_and_record(&at(7, 1)).unwrap();
+        let below = p.check_and_record(&at(6, 0)).unwrap_err();
+        assert!(matches!(below, PolicyError::SeqRegression { requested: 6, last_signed: 7, .. }));
+        assert_eq!(p.snapshot_for_test().cosigner.get(&hex::encode(lid)), Some(&7));
+        p.check_and_record(&at(8, 0)).unwrap();
+        p.check_and_record(&at(7, 0)).unwrap_err();
+        // and after a reload
+        let again = SeqPolicy::load(&path).unwrap();
+        again.check_and_record(&at(8, 2)).unwrap();
+        again.check_and_record(&at(7, 0)).unwrap_err();
 
         let _ = fs::remove_file(&path);
     }

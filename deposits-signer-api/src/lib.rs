@@ -61,9 +61,10 @@ pub enum SigRole {
     /// We are signing a cosignature on *another operator's* ledger at `seq`,
     /// committing to our own ledger head `member_ledger_hash`.
     ///
-    /// Anti-equivocation policy: refuse `seq <= last_cosign_seq[op_ledger_id]`,
-    /// and (later) refuse a `member_ledger_hash` that's older than our last
-    /// commitment.
+    /// Anti-equivocation policy: refuse `seq < last_cosign_seq[op_ledger_id]`
+    /// (another draft at the last sequence is cosigned: DEP-06 §What a
+    /// signature covers), and (later) refuse a `member_ledger_hash` that's
+    /// older than our last commitment.
     CosignUpdate {
         operator_ledger_id: [u8; 32],
         seq: u64,

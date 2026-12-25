@@ -575,21 +575,32 @@ async fn a_member_cosigns_every_draft_on_its_tip() {
     assert!(ok, "the update it holds there, again: {why:?}");
 }
 
-/// The same member with its key in a `deposits-signer` process: the signer's record keeps the
-/// highest sequence cosigned for a ledger and refuses that sequence again, whatever is asked
-/// there, the identical draft included. A second draft of one sequence (an operator that
-/// stamps its update with a later block and asks again, DEP-05 §Cosign Rounds) is never
-/// cosigned by this member. PINS WHAT IS, not what DEP-06 describes: see the test above.
+/// The same member with its key in a `deposits-signer` process does the same: the signer's
+/// record keeps the highest sequence cosigned for a ledger, signs there again whatever the
+/// draft (an operator that stamps its update with a later block and asks again, DEP-05 §Cosign
+/// Rounds), and refuses only a sequence below it. Which update a draft extends is the node's
+/// check, as above: the signer is told the sequence and no parent.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_signer_process_cosigns_one_draft_at_a_sequence() {
+async fn a_signer_process_cosigns_every_draft_at_its_last_sequence() {
     let net = TestNet::new(H).await;
     let me = net.node_with_signer(31).await;
     let w = seated(net, &me);
     let (first, second) = (on(&w.good, &w.op, 3, &[]), on(&w.good, &w.op, 9, &[]));
-    let (ok, _, why) = me.node.process_cosign_request(&draft(&first, &w.op)).await;
-    assert!(ok, "{why:?}");
-    for c in [&second, &first] {
+    for c in [&first, &second, &first] {
         let (ok, _, why) = me.node.process_cosign_request(&draft(c, &w.op)).await;
-        assert!(!ok && why.as_deref().is_some_and(|y| y.contains("seq regression")), "{why:?}");
+        assert!(ok, "{why:?}");
     }
+    // its copy takes the first: the node refuses the other there, and signs the one it holds
+    let taken = on(&w.good, &w.op, 3, &[&w.m[0], &w.m[1]]);
+    me.hold(&taken);
+    let (ok, _, why) = me.node.process_cosign_request(&draft(&second, &w.op)).await;
+    assert!(!ok, "{why:?}");
+    let (ok, _, why) = me.node.process_cosign_request(&draft(&first, &w.op)).await;
+    assert!(ok, "the update it holds there, again: {why:?}");
+    // the signer itself: nothing below the sequence it last cosigned
+    use deposits_signer_api::SignContext;
+    let id: [u8; 32] = hex::decode(super::verified_inbound_tests::id(&w.good)).unwrap().try_into().unwrap();
+    let signer = me.node.handler.signer.clone();
+    let below = signer.bip340_sign(&SignContext::cosign_update(id, w.n - 1, [0; 32]), &[7; 32]);
+    assert!(below.is_err_and(|e| e.to_string().contains("seq regression")));
 }
