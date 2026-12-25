@@ -34,6 +34,8 @@ pub struct Ladder {
     pub current: NamedVault,
     pub splice: Option<Splice>,
     pub next: ChainVault,
+    /// A removal's amounts (DEP-23 §6); `None` for a rotation.
+    pub plan: Option<deposits_core::onevault::RemovalPlan>,
 }
 
 /// The fields of a record that make a vault, whichever record it is.
@@ -271,6 +273,7 @@ pub fn rotation_ladder(
         current,
         splice,
         next,
+        plan: None,
     })
 }
 
@@ -632,6 +635,7 @@ pub fn removal_ladder(
         current,
         splice,
         next,
+        plan: Some(plan),
     })
 }
 
@@ -706,7 +710,9 @@ pub fn removal_turn(
         b.extend_from_slice(&k.serialize());
         sha256::Hash::hash(&b).to_byte_array()
     });
-    keys.iter().position(|k| k == us)
+    // our key by x: a header's parity byte says nothing of who we are (DEP-02)
+    keys.iter()
+        .position(|k| deposits_core::acceptance::same_party(k, us))
 }
 
 /// Blocks each vault key waits on the key before it before it records a removal itself.
@@ -1170,6 +1176,10 @@ pub struct RemovalGrounds {
     pub proofs: Vec<[u8; 32]>,
     /// A cause that is no proof (an expired quorum, an absent operator).
     pub reason: Option<String>,
+    /// The quorum lapsed (§5 reason 3), by a proof of it or by our own chain.
+    pub expired: bool,
+    /// The operator recorded nothing for the inactivity period (§5 reason 2).
+    pub inactive: bool,
 }
 
 fn pending_removals() -> &'static std::sync::Mutex<std::collections::HashMap<String, RemovalGrounds>>
@@ -1189,6 +1199,14 @@ fn grounds_key(data_dir: &std::path::Path, ledger_id: &str) -> String {
 pub fn removal_grounds(data_dir: &std::path::Path, ledger_id: &str) -> Option<RemovalGrounds> {
     let key = grounds_key(data_dir, ledger_id);
     pending_removals().lock().unwrap().get(&key).cloned()
+}
+
+/// The ledgers the node at `data_dir` holds grounds on.
+pub fn grounds_held(data_dir: &std::path::Path) -> Vec<String> {
+    let prefix = format!("{}|", data_dir.display());
+    (pending_removals().lock().unwrap().keys())
+        .filter_map(|k| k.strip_prefix(&prefix).map(str::to_string))
+        .collect()
 }
 
 /// Drop the grounds held on `ledger_id`: a removal was recorded.
@@ -1224,6 +1242,8 @@ impl super::Node {
                 held_tip,
                 proofs: Vec::new(),
                 reason: None,
+                expired: false,
+                inactive: false,
             });
         g.last_valid_seq = g.last_valid_seq.min(last_valid_seq);
         if let Some(p) = proof {
@@ -1233,6 +1253,11 @@ impl super::Node {
         }
         if g.reason.is_none() {
             g.reason = reason.map(str::to_string);
+        }
+        match reason {
+            Some("quorum_expired") => g.expired = true,
+            Some("operator_inactive") => g.inactive = true,
+            _ => {}
         }
         if fresh {
             tracing::warn!(

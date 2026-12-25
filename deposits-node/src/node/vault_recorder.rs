@@ -1,0 +1,942 @@
+//! DEP-23 as a key of a vault acts on it: record a `QuorumRemoval` when it holds grounds (§5),
+//! gather the vault's signatures on the record and on its move (§4, §6), and publish both.
+//!
+//! What a key checks before it signs another key's record lives in `one_vault.rs`; a record
+//! this node writes is held to the same checks, by the same functions, before it asks anyone.
+//! Mirrors cl-deposits' `record-removal`, `commit-vault-record`, `sign-removal-move`,
+//! `pending-removal-terms`, `drive-removal` and `note-inactive-operators`.
+
+use bitcoin::secp256k1::PublicKey;
+use deposits_core::acceptance::same_party;
+use deposits_core::fraud::{FraudProof, FraudProofType};
+use deposits_core::messages::{LedgerOperation, QuorumMemberRef};
+use deposits_core::types::{CosignEntry, LedgerState, SignedLedgerUpdate};
+use deposits_core::{TlvDecode, TlvEncode};
+
+use super::one_vault::{self, of_party, RemovalGrounds};
+use crate::vault_chain::{ChainKey, MoveTx};
+
+/// How long a recorder waits for the vault's keys to answer one request.
+fn answer_wait() -> std::time::Duration {
+    let ms = std::env::var("COSIGN_TIMEOUT_MS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(super::cosign_rounds::COSIGN_RESPONSE_SECONDS * 1000);
+    std::time::Duration::from_millis(ms)
+}
+
+/// What grounds ask of a ledger as it stands (§5): the keys to remove, the reason the operator
+/// leaves for, and the proofs that convict, as `removal_proofs` carries them.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct RemovalTerms {
+    pub removed: Vec<PublicKey>,
+    pub reason: Option<u8>,
+    pub proofs: Option<String>,
+}
+
+/// `proof` accuses `state`'s operator, on this ledger. A `VaultSignatureRefusal` names the
+/// ledger whose vault the key froze, and convicts it as operator of every ledger of its own.
+fn accuses_operator(proof: &FraudProof, state: &LedgerState) -> bool {
+    deposits_core::fraud::accused_is(&proof.accused, &state.operator_key)
+        && (proof.proof_type == FraudProofType::VaultSignatureRefusal
+            || proof.ledger_id == state.ledger_id_hex())
+}
+
+/// `under` and `over` are `Equivocation`s, and an update of `over` extends one of `under`.
+fn proof_under(under: &FraudProof, over: &FraudProof) -> bool {
+    let (Some(us), Some(os)) = (
+        super::built_on::proof_updates(under),
+        super::built_on::proof_updates(over),
+    ) else {
+        return false;
+    };
+    under.same_fault() != over.same_fault()
+        && os
+            .iter()
+            .any(|o| us.iter().any(|u| o.previous_hash == u.chain_hash()))
+}
+
+/// §5: what `grounds`, with the verified `proofs` they name, ask of `state` at `height`.
+/// Nothing (no key and no reason) when the removal is recorded already or the operator
+/// rotated the keys out.
+pub(crate) fn removal_terms(
+    state: &LedgerState,
+    grounds: &RemovalGrounds,
+    proofs: &[FraudProof],
+    height: u32,
+) -> RemovalTerms {
+    // an operator that sits: not vacant, and not a drawn key yet to rotate
+    let sits = state.vacant.is_none() && state.seated.is_none();
+    let reason = if sits && proofs.iter().any(|p| accuses_operator(p, state)) {
+        Some(1)
+    } else if sits && grounds.expired && state.quorum_expiry.is_some_and(|e| height >= e) {
+        Some(3)
+    } else if sits
+        && grounds.inactive
+        && height >= state.last_height + deposits_core::onevault::INACTIVITY_BLOCKS
+    {
+        Some(2)
+    } else {
+        None
+    };
+    let convicted = |p: &FraudProof, k: &PublicKey| {
+        p.accused_keys().contains(&k.x_only_public_key().0)
+    };
+    let removed: Vec<PublicKey> = state
+        .vault_keys()
+        .into_iter()
+        .filter(|k| proofs.iter().any(|p| convicted(p, k)))
+        .collect();
+    // carry what convicts: every proof against a key removed, and (reason 1) against the
+    // operator; and the fork under each, which a proof of two updates that extend different
+    // updates is read against
+    let mut carried: Vec<&FraudProof> = proofs
+        .iter()
+        .filter(|p| {
+            (reason == Some(1) && accuses_operator(p, state))
+                || removed.iter().any(|k| convicted(p, k))
+        })
+        .collect();
+    let under: Vec<&FraudProof> = proofs
+        .iter()
+        .filter(|p| {
+            !carried.iter().any(|c| c.same_fault() == p.same_fault())
+                && carried.iter().any(|c| proof_under(p, c))
+        })
+        .collect();
+    carried.extend(under);
+    carried.sort_by_key(|p| super::built_on::proof_order(p));
+    RemovalTerms {
+        removed,
+        reason,
+        proofs: (!carried.is_empty())
+            .then(|| serde_json::to_string(&carried).expect("proofs serialize")),
+    }
+}
+
+/// The `QuorumRemoval` §5 gives for `terms` on `state`, the ledger as it stood at the update
+/// the removal extends, but for what its move decides (the vault, its outpoint, the amounts
+/// and the rungs: [`with_move`]).
+pub(crate) fn removal_draft(state: &LedgerState, terms: &RemovalTerms) -> LedgerOperation {
+    let members: Vec<PublicKey> = state.quorum_members.iter().map(|m| m.pubkey).collect();
+    let standbys: Vec<PublicKey> = state.quorum_standbys.iter().map(|m| m.pubkey).collect();
+    let (members_left, standbys_left) =
+        deposits_core::onevault::keys_left(&members, &standbys, &terms.removed);
+    let seated = state.vault_key_members();
+    let named = |keys: &[PublicKey]| -> Vec<QuorumMemberRef> {
+        keys.iter()
+            .map(|k| QuorumMemberRef {
+                pubkey: *k,
+                member_ledger_id: seated
+                    .iter()
+                    .find(|m| m.pubkey == *k)
+                    .map(|m| m.ledger_id.clone())
+                    .unwrap_or_default(),
+            })
+            .collect()
+    };
+    LedgerOperation::QuorumRemoval {
+        reserves_id: String::new(),
+        spending_txid: [0; 32],
+        new_outpoint_txid: [0; 32],
+        new_outpoint_vout: 0,
+        amount: 0,
+        ledger_hash: state.chain_tip_hash,
+        quorum_members: named(&members_left),
+        quorum_standbys: named(&standbys_left),
+        collateral_amount: 0,
+        splice_in_outpoint: None,
+        splice_in_amount: None,
+        rotation_rungs: Vec::new(),
+        removed_keys: terms.removed.clone(),
+        removal_proofs: terms.proofs.clone(),
+        vacate_reason: terms.reason,
+        vacate_height: match terms.reason {
+            Some(2) => Some(state.last_height),
+            Some(3) => state.quorum_expiry,
+            _ => None,
+        },
+        uncredited: Vec::new(),
+    }
+}
+
+/// `draft` with the move §6 builds for it from `history` and `state`: its vault, rung 0 as
+/// its outpoint, its amounts and its rungs.
+pub(crate) fn with_move(
+    chain: &dyn crate::vault_chain::Chain,
+    history: &[SignedLedgerUpdate],
+    state: &LedgerState,
+    draft: LedgerOperation,
+) -> Result<LedgerOperation, String> {
+    let ladder = one_vault::removal_ladder(chain, history, state, &draft, state.chain_tip_hash)?;
+    let first = ladder.rungs.first().ok_or("the removal leaves nothing to build")?;
+    let plan = ladder.plan.as_ref().ok_or("a removal has a plan")?;
+    let ids: Vec<[u8; 32]> = ladder
+        .rungs
+        .iter()
+        .map(|t| chain.tx_id(t))
+        .collect::<Result<_, _>>()?;
+    let mut op = draft;
+    if let LedgerOperation::QuorumRemoval {
+        reserves_id,
+        spending_txid,
+        new_outpoint_txid,
+        new_outpoint_vout,
+        amount,
+        collateral_amount,
+        rotation_rungs,
+        ..
+    } = &mut op
+    {
+        *reserves_id = ladder.next.reserves_id.clone();
+        *spending_txid = ids[0];
+        *new_outpoint_txid = ids[0];
+        *new_outpoint_vout = chain.vault_vout(first, &ladder.next)?;
+        *amount = plan.reserves_msats;
+        *collateral_amount = plan.collateral_msats;
+        *rotation_rungs = ids;
+    }
+    Ok(op)
+}
+
+/// The proofs this process verified whose fault is one of `faults`, each fault once.
+fn held_proofs(faults: &[[u8; 32]]) -> Vec<FraudProof> {
+    let mut out: Vec<FraudProof> = Vec::new();
+    for b in super::inbound::known_broadcasts_of(faults) {
+        if !out.iter().any(|p| p.same_fault() == b.proof.same_fault()) {
+            out.push(b.proof);
+        }
+    }
+    out
+}
+
+/// A removal's move as its recorder gathers it: the signatures of the spent vault's keys, by
+/// rung, kept from one pass to the next.
+#[derive(Default)]
+struct MoveSignatures {
+    rungs: Vec<[u8; 32]>,
+    by_key: Vec<(ChainKey, Vec<Vec<u8>>)>,
+    broadcast: bool,
+}
+
+fn move_signatures() -> &'static std::sync::Mutex<std::collections::HashMap<String, MoveSignatures>>
+{
+    static S: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, MoveSignatures>>,
+    > = std::sync::OnceLock::new();
+    S.get_or_init(Default::default)
+}
+
+impl super::Node {
+    /// Our key as the vault of `state` writes it, when we hold one (we know ourselves by x,
+    /// and write our key as the ledger names it).
+    pub(crate) fn vault_key_in(&self, state: &LedgerState) -> Option<PublicKey> {
+        state.vault_keys().into_iter().find(|k| self.is_me(k))
+    }
+
+    /// The tip of the ledger of ours that declared itself to `ledger_id` (a `QuorumJoin`):
+    /// what our cosignature there cites (§2).
+    fn declared_tip(&self, ledger_id: &str, operator: &PublicKey) -> Result<[u8; 32], String> {
+        let cached = self.cosign_member_cache.lock().unwrap().get(ledger_id).cloned();
+        let ledgers = self.handler.ledgers.lock().unwrap();
+        let key = cached
+            .filter(|k| ledgers.contains_key(k))
+            .or_else(|| {
+                ledgers.iter().find_map(|(key, arc)| {
+                    let l = arc.read().unwrap();
+                    (self.is_me(&l.operator_key())
+                        && l.state.joined_quorums.iter().any(|jq| {
+                            jq.ledger_id == ledger_id || same_party(&jq.operator_id, operator)
+                        }))
+                    .then(|| key.clone())
+                })
+            })
+            .ok_or("no ledger of ours declared itself to this vault")?;
+        let hash = ledgers[&key]
+            .read()
+            .unwrap()
+            .history
+            .last()
+            .map(|u| u.content_hash)
+            .ok_or("our declared ledger is empty")?;
+        Ok(hash)
+    }
+
+    /// Chain `op`, a record a vault key writes (§4), onto `history` (which folds to `state`)
+    /// with our key: checked as we would check another key's, signed by us and by the vault's
+    /// keys to its requirement, taken by our replica and published.
+    pub(crate) async fn commit_vault_record(
+        &self,
+        ledger_id: &str,
+        history: &[SignedLedgerUpdate],
+        state: &LedgerState,
+        op: LedgerOperation,
+    ) -> Result<SignedLedgerUpdate, String> {
+        use deposits_signer_api::{SigPurpose, SignContext};
+        let me = self
+            .vault_key_in(state)
+            .ok_or("we hold no key of this vault")?;
+        let tip = history.last().ok_or("empty replica")?;
+        // DEP-02 §Block height and hash: dated at our tip, never below the chain's last height
+        let chain = self.chain();
+        let height = chain.height()?.max(tip.block_height);
+        let block_hash = if height == tip.block_height {
+            tip.block_hash
+        } else {
+            chain
+                .block_hash(height)?
+                .ok_or(format!("no block at height {height} in our chain view"))?
+        };
+        let mut update = SignedLedgerUpdate {
+            message_type: op.message_type(),
+            message: op.tlv_encode(),
+            operator_signature: [0u8; 64],
+            cosignatures: Vec::new(),
+            operator_id: me,
+            ledger_id: state.ledger_id,
+            sequence_number: tip.sequence_number + 1,
+            previous_hash: state.chain_tip_hash,
+            content_hash: [0u8; 32],
+            block_height: height,
+            block_hash,
+        };
+        update.content_hash = update.compute_hash();
+        // the ledger's own rules, as every replica will fold them
+        let ctx = deposits_core::types::ApplyCtx {
+            height,
+            seq: update.sequence_number,
+            hash: [0u8; 32],
+            operator: Some(me),
+        };
+        let violations = deposits_core::types::with_apply_ctx(ctx, || {
+            state.check_speculative_at(
+                &op,
+                &deposits_core::dep16::Dep16Authorizer::new(),
+                height,
+                height,
+            )
+        });
+        if !violations.is_empty() {
+            return Err(format!("the record does not conform: {violations:?}"));
+        }
+        let need = state.cosign_requirement(&op, height);
+        if !need.allowed || !of_party(&need.signers, &me) {
+            return Err("DEP-23 §4 does not ask our key to sign this record".into());
+        }
+        // §4: the recorder's own signature counts
+        let cosign_data = update.cosign_data();
+        let declared = self.declared_tip(ledger_id, &state.operator_key)?;
+        let sign = |digest: &[u8; 32]| {
+            self.handler
+                .signer
+                .bip340_sign(&SignContext::no_ledger(SigPurpose::Bip340Untagged), digest)
+                .map_err(|e| format!("sign: {e}"))
+        };
+        let mine = CosignEntry {
+            cosigner_pubkey: me,
+            cosign_signature: sign(&SignedLedgerUpdate::cosign_digest_for_data(
+                &cosign_data,
+                &declared,
+            ))?,
+            member_ledger_hash: declared,
+        };
+        let others: Vec<PublicKey> = need
+            .signers
+            .iter()
+            .copied()
+            .filter(|k| !same_party(k, &me))
+            .collect();
+        let wanted = need.required.saturating_sub(1);
+        let mut entries = vec![mine];
+        if wanted > 0 {
+            entries.extend(
+                self.ask_vault_keys(ledger_id, history, &update, &cosign_data, &me, others, wanted)
+                    .await?,
+            );
+        }
+        entries.sort_by(|a, b| {
+            a.cosigner_pubkey
+                .serialize()
+                .cmp(&b.cosigner_pubkey.serialize())
+        });
+        update.cosignatures = entries;
+        update.content_hash = update.compute_hash();
+        // A vault key's record is no update of an operator's: it is signed outside the
+        // signer's one-update-per-sequence record, as our cosignature of another key's is.
+        update.operator_signature = sign(&update.operator_digest())?;
+        // final by our own judgement before anyone sees it
+        if one_vault::judge_vault_record(&self.handler, ledger_id, &update)?.is_none() {
+            return Err("our replica holds this record already".into());
+        }
+        self.take_own_record(ledger_id, &update).await?;
+        match self.nostr.broadcast_ledger_update_at(&update, None).await {
+            Ok((_, ts)) => self
+                .handler
+                .record_created_at(ledger_id, update.content_hash, ts),
+            Err(e) => tracing::warn!(
+                "vault record at seq {} of {}… is kept and not yet published: {e}",
+                update.sequence_number,
+                &ledger_id[..16.min(ledger_id.len())]
+            ),
+        }
+        Ok(update)
+    }
+
+    /// Our replica takes `update`, a record we wrote: through the ledger's actor, its one
+    /// writer, which judges it as it judges any key's.
+    async fn take_own_record(
+        &self,
+        ledger_id: &str,
+        update: &SignedLedgerUpdate,
+    ) -> Result<(), String> {
+        self.ensure_actor_for(ledger_id);
+        let inbox = (self.ledger_actors.lock().unwrap().get(ledger_id))
+            .map(|h| h.inbox.clone())
+            .ok_or("no actor for the ledger")?;
+        inbox
+            .send(super::ledger_actor::LedgerEvent::Inbound(Box::new(update.clone())))
+            .await
+            .map_err(|e| format!("actor inbox: {e}"))?;
+        let held = || {
+            (self.handler.ledgers.lock().unwrap().get(ledger_id)).is_some_and(|a| {
+                let l = a.read().unwrap();
+                l.history
+                    .last()
+                    .is_some_and(|u| u.chain_hash() == update.chain_hash())
+            })
+        };
+        for _ in 0..200 {
+            if held() {
+                return Ok(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        Err("our replica did not take the record we wrote".into())
+    }
+
+    /// Ask the vault's other keys to cosign `update`, a record `me` writes: `cosign_update`
+    /// naming its recorder, as cl-deposits' `commit-vault-record` asks. Returns `wanted`
+    /// cosignatures by `others`, or says how many came.
+    #[allow(clippy::too_many_arguments)]
+    async fn ask_vault_keys(
+        &self,
+        ledger_id: &str,
+        history: &[SignedLedgerUpdate],
+        update: &SignedLedgerUpdate,
+        cosign_data: &[u8],
+        me: &PublicKey,
+        others: Vec<PublicKey>,
+        wanted: usize,
+    ) -> Result<Vec<CosignEntry>, String> {
+        use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
+        let previous: Vec<String> =
+            super::coordination::cosign_piggyback(history, update.sequence_number, 20)
+                .iter()
+                .map(|u| BASE64.encode(u.tlv_encode()))
+                .collect();
+        let mut params = serde_json::json!({
+            "sequence_number": update.sequence_number,
+            "cosign_data_hex": hex::encode(cosign_data),
+            "content_hash_hex": hex::encode(update.content_hash),
+            "message_type": update.message_type,
+            "recorder": hex::encode(me.serialize()),
+        });
+        if !previous.is_empty() {
+            params["previous_updates"] = serde_json::json!(previous);
+        }
+        let collector =
+            (self.cosign_rounds.lock().unwrap()).begin(cosign_data, wanted, std::time::Instant::now());
+        let _ = collector.eligible.set(others);
+        if collector.count() < wanted {
+            let attested = self.operator_attestation().map_err(|e| e.to_string())?;
+            let request_id = self
+                .nostr
+                .send_ledger_request_ext(
+                    ledger_id,
+                    "cosign_update",
+                    params,
+                    Some((&attested.0, &attested.1)),
+                )
+                .await
+                .map_err(|e| format!("cosign_update not sent: {e:?}"))?;
+            self.track_sent_event(&request_id);
+            (self.cosign_rounds.lock().unwrap()).attach(cosign_data, &request_id);
+            (self.pending_cosign_requests.lock().unwrap()).insert(
+                request_id.clone(),
+                (ledger_id.to_string(), std::sync::Arc::clone(&collector)),
+            );
+            tokio::select! {
+                _ = collector.notify.notified() => {}
+                _ = tokio::time::sleep(answer_wait()) => {}
+            }
+            self.pending_cosign_requests.lock().unwrap().remove(&request_id);
+        }
+        let results = collector.results();
+        if results.len() < wanted {
+            return Err(format!(
+                "{} of the {wanted} other signatures the record needs (later answers count)",
+                results.len()
+            ));
+        }
+        self.cosign_rounds.lock().unwrap().finish(cosign_data);
+        Ok(results
+            .into_iter()
+            .take(wanted)
+            .map(|r| CosignEntry {
+                cosigner_pubkey: r.cosigner_pubkey,
+                cosign_signature: r.cosign_signature,
+                member_ledger_hash: r.member_ledger_hash,
+            })
+            .collect())
+    }
+
+    /// DEP-06 §Acting on a proof: the ledger as it stands at its last conforming update by
+    /// what we hold (our copy, what is beside it, the relays), which a removal extends. Our
+    /// copy first takes the branch that leads there when it is on another.
+    pub(crate) async fn removal_base(
+        &self,
+        ledger_id: &str,
+    ) -> Result<(Vec<SignedLedgerUpdate>, LedgerState), String> {
+        let view = self.view_with_relays(ledger_id, None).await?;
+        if let Some(s) = view.standing.as_ref().filter(|s| !s.double.is_empty()) {
+            self.note_double(ledger_id, &s.double);
+        }
+        let seq = view.high;
+        let standing = (view.standing.as_ref().filter(|_| seq >= view.from))
+            .and_then(|s| s.chain.iter().find(|u| u.sequence_number == seq))
+            .map(|u| u.chain_hash());
+        let hash = match standing {
+            Some(h) => h,
+            None => one_vault::replica_before(&self.handler, ledger_id, seq + 1)?
+                .1
+                .chain_tip_hash,
+        };
+        self.settle_removal_anchor(ledger_id, seq, hash, None).await?;
+        let (history, state) = self.replica_before(ledger_id, seq + 1)?;
+        if state.chain_tip_hash != hash {
+            return Err("our copy did not reach the update the removal extends".into());
+        }
+        Ok((history, state))
+    }
+
+    /// §5: record the `QuorumRemoval` `terms` ask for on `history` (which folds to `state`),
+    /// the ledger at its last conforming update, with our key.
+    pub(crate) async fn record_removal(
+        &self,
+        ledger_id: &str,
+        history: &[SignedLedgerUpdate],
+        state: &LedgerState,
+        terms: &RemovalTerms,
+    ) -> Result<SignedLedgerUpdate, String> {
+        let me = self.vault_key_in(state).ok_or("we hold no key of this vault")?;
+        if of_party(&terms.removed, &me) {
+            return Err("the grounds convict our own key: another key records".into());
+        }
+        if terms.reason == Some(2) {
+            self.attest_absent(ledger_id, state).await?;
+        }
+        let chain = self.chain();
+        let op = with_move(&*chain, history, state, removal_draft(state, terms))?;
+        // what a signer checks of the move, before anyone is asked
+        one_vault::check_removal_move(&*chain, history, state, &op, state.chain_tip_hash)?;
+        let update = self.commit_vault_record(ledger_id, history, state, op).await?;
+        tracing::warn!(
+            "removal recorded on {}… at seq {}: {} key(s) removed{}",
+            &ledger_id[..16.min(ledger_id.len())],
+            update.sequence_number,
+            terms.removed.len(),
+            terms
+                .reason
+                .map(|r| format!(", the operator for reason {r}"))
+                .unwrap_or_default()
+        );
+        Ok(update)
+    }
+
+    /// §5 check 3, §10: we say an operator is absent only when the relays show our copy of
+    /// its ledger whole, asked by the operator's name.
+    pub(crate) async fn attest_absent(
+        &self,
+        ledger_id: &str,
+        state: &LedgerState,
+    ) -> Result<(), String> {
+        let operator = state
+            .seated_operator()
+            .ok_or("the ledger has no operator to attest absent")?;
+        let live = (self.handler.ledgers.lock().unwrap().get(ledger_id))
+            .map(|a| a.read().unwrap().next_sequence());
+        if live != Some(state.sequence + 1) {
+            return Err(format!(
+                "our copy runs past seq {}: we do not attest its operator absent",
+                state.sequence
+            ));
+        }
+        if self.stale_joined_ledgers.lock().unwrap().contains(ledger_id) {
+            return Err("our replica is behind: we do not attest its operator absent".into());
+        }
+        let read = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            crate::nostr::updates_at_seq_by(
+                self.nostr.fetch_client(),
+                ledger_id,
+                state.sequence + 1,
+                Some(operator.x_only_public_key().0),
+                2_000,
+                32 << 20,
+            ),
+        )
+        .await
+        .map_err(|_| "it took too long".to_string())
+        .and_then(|r| r.map_err(|e| e.to_string()));
+        one_vault::absence_read(read, &operator, state.chain_tip_hash)
+    }
+
+    /// §4, §6: gather the spent vault's signatures on every rung of the move the final
+    /// `QuorumRemoval` `update` (ours) names, with `rotation_sign` carrying the record;
+    /// assemble, verify, broadcast rung 0 and publish every rung. Returns rung 0's id once
+    /// the move is out; an error says what is still missing, and the next pass goes on from
+    /// the signatures already held.
+    pub(crate) async fn sign_removal_move(
+        &self,
+        ledger_id: &str,
+        update: &SignedLedgerUpdate,
+    ) -> Result<[u8; 32], String> {
+        let op = LedgerOperation::tlv_decode(&update.message).map_err(|e| e.to_string())?;
+        let (history, state) =
+            one_vault::replica_before(&self.handler, ledger_id, update.sequence_number)?;
+        if state.chain_tip_hash != update.previous_hash {
+            return Err("our replica no longer holds what the removal extends".into());
+        }
+        let chain = self.chain();
+        let ladder =
+            one_vault::removal_ladder(&*chain, &history, &state, &op, update.previous_hash)?;
+        let ids: Vec<[u8; 32]> = ladder
+            .rungs
+            .iter()
+            .map(|t| chain.tx_id(t))
+            .collect::<Result<_, _>>()?;
+        if ids != one_vault::record_rungs(&op) {
+            return Err("the rungs we build are not the ones the removal names".into());
+        }
+        let vault = &ladder.current.vault;
+        let key = format!("{}|{ledger_id}|{}", self.data_dir.display(), update.sequence_number);
+        let verified = |ck: &ChainKey, sigs: &[Vec<u8>]| {
+            sigs.len() == ladder.rungs.len()
+                && ladder
+                    .rungs
+                    .iter()
+                    .zip(sigs)
+                    .all(|(tx, s)| chain.verify_rung(tx, 0, &ladder.spent, vault, ck, s))
+        };
+        // our own, and whatever earlier passes gathered for these rungs
+        {
+            let me = self.vault_key_in(&state).and_then(|k| chain.chain_key(&k));
+            let signer = |h: &[u8; 32]| self.sign_on_chain(h);
+            let mine = match me.filter(|k| vault.keys.contains(k)) {
+                Some(k) => Some((
+                    k,
+                    ladder
+                        .rungs
+                        .iter()
+                        .map(|tx| chain.sign_rung(tx, 0, &ladder.spent, vault, &signer))
+                        .collect::<Result<Vec<_>, _>>()?,
+                )),
+                None => None,
+            };
+            let mut all = move_signatures().lock().unwrap();
+            let held = all.entry(key.clone()).or_default();
+            if held.rungs != ids {
+                *held = MoveSignatures {
+                    rungs: ids.clone(),
+                    ..Default::default()
+                };
+            }
+            if held.broadcast {
+                return Ok(ids[0]);
+            }
+            if let Some((k, s)) = mine {
+                if !held.by_key.iter().any(|(h, _)| *h == k) {
+                    held.by_key.push((k, s));
+                }
+            }
+        }
+        let take_answers = |node: &Self| {
+            let answers: Vec<serde_json::Value> = (node.handler.rung_signatures.lock().unwrap())
+                .get_mut(ledger_id)
+                .map(|a| std::mem::take(&mut a.inbox))
+                .unwrap_or_default();
+            let mut all = move_signatures().lock().unwrap();
+            let held = all.entry(key.clone()).or_default();
+            for a in answers {
+                let signer = (a.get("signer").and_then(|v| v.as_str()))
+                    .and_then(|h| hex::decode(h).ok())
+                    .and_then(|b| PublicKey::from_slice(&b).ok())
+                    .and_then(|k| chain.chain_key(&k));
+                let sigs: Option<Vec<Vec<u8>>> = (a.get("signatures").and_then(|v| v.as_array()))
+                    .and_then(|s| {
+                        s.iter()
+                            .map(|v| v.as_str().and_then(|h| hex::decode(h).ok()))
+                            .collect()
+                    });
+                if let (Some(k), Some(s)) = (signer, sigs) {
+                    if vault.keys.contains(&k)
+                        && !held.by_key.iter().any(|(h, _)| *h == k)
+                        && verified(&k, &s)
+                    {
+                        held.by_key.push((k, s));
+                    }
+                }
+            }
+            held.by_key.len()
+        };
+        let need = vault.threshold;
+        if take_answers(self) < need {
+            let request_id = self
+                .nostr
+                .send_ledger_request(
+                    ledger_id,
+                    "rotation_sign",
+                    serde_json::json!({
+                        "quorum_begin": base64::Engine::encode(
+                            &base64::engine::general_purpose::STANDARD,
+                            update.tlv_encode(),
+                        ),
+                    }),
+                )
+                .await
+                .map_err(|e| format!("rotation_sign not sent: {e:?}"))?;
+            self.track_sent_event(&request_id);
+            {
+                // answers to this request, however late, land in the ledger's inbox
+                let mut all = self.handler.rung_signatures.lock().unwrap();
+                let rkey = super::rung_signatures::RungSigKey {
+                    ledger_id: ledger_id.to_string(),
+                    qb_seq: update.sequence_number,
+                    rungs: ids.clone(),
+                };
+                let acc = all
+                    .entry(ledger_id.to_string())
+                    .or_insert_with(|| super::rung_signatures::RungSigAccumulator::new(rkey.clone()));
+                if acc.key != rkey {
+                    *acc = super::rung_signatures::RungSigAccumulator::new(rkey);
+                }
+                acc.note_request(request_id, nostr_sdk::Timestamp::now().as_u64());
+            }
+            let deadline = std::time::Instant::now() + answer_wait();
+            while std::time::Instant::now() < deadline && take_answers(self) < need {
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            }
+        }
+        let sigs = {
+            let all = move_signatures().lock().unwrap();
+            all.get(&key).map(|h| h.by_key.clone()).unwrap_or_default()
+        };
+        if sigs.len() < need {
+            return Err(format!(
+                "removal: only {} of {need} signatures on its move",
+                sigs.len()
+            ));
+        }
+        // the threshold and no more
+        let chosen = &sigs[sigs.len() - need..];
+        let mut signed: Vec<MoveTx> = Vec::new();
+        for (i, tx) in ladder.rungs.iter().enumerate() {
+            let per: Vec<(ChainKey, Vec<u8>)> =
+                chosen.iter().map(|(k, s)| (k.clone(), s[i].clone())).collect();
+            let s = chain.assemble(tx, 0, vault, &per)?;
+            if ladder.splice.is_none() {
+                chain
+                    .verify_move(&s, &ladder.spent)
+                    .map_err(|e| format!("the assembled removal does not verify: {e}"))?;
+            }
+            signed.push(s);
+        }
+        if ladder.splice.is_some() {
+            return Err("a removal with a splice-in: signing the splice input is not implemented".into());
+        }
+        if let Err(e) = chain.broadcast(&signed[0]) {
+            tracing::warn!(
+                "removal on {}… (seq {}): broadcast of its move failed: {e}",
+                &ledger_id[..16.min(ledger_id.len())],
+                update.sequence_number
+            );
+        }
+        for (i, s) in signed.iter().enumerate() {
+            if let Ok(tx) = bitcoin::consensus::encode::deserialize::<bitcoin::Transaction>(&s.0) {
+                self.publish_rotation_rung(ledger_id, update.sequence_number, i, &tx).await;
+            }
+        }
+        if let Some(h) = move_signatures().lock().unwrap().get_mut(&key) {
+            h.broadcast = true;
+        }
+        self.handler.rung_signatures.lock().unwrap().remove(ledger_id);
+        tracing::warn!(
+            "removal on {}… (seq {}): its move is signed by {} keys and broadcast",
+            &ledger_id[..16.min(ledger_id.len())],
+            update.sequence_number,
+            sigs.len()
+        );
+        Ok(ids[0])
+    }
+
+    /// The watch's step for one ledger (§5): record the removal our grounds ask for, when it
+    /// is ours to record now. One recorder at a time, in the order [`one_vault::removal_turn`]
+    /// gives from the tip the keys share: two removals at one sequence split the vault's
+    /// signatures.
+    pub(crate) async fn drive_removal(&self, ledger_id: &str) -> Option<SignedLedgerUpdate> {
+        let grounds = one_vault::removal_grounds(&self.data_dir, ledger_id)?;
+        let short = &ledger_id[..16.min(ledger_id.len())];
+        let live = {
+            let ledgers = self.handler.ledgers.lock().unwrap();
+            let arc = ledgers.get(ledger_id)?;
+            let l = arc.read().unwrap();
+            l.state.clone()
+        };
+        if !live.is_one_vault() || self.operates_ledger(ledger_id) {
+            return None;
+        }
+        if self.vault_key_in(&live).is_none() {
+            // convicted and removed, or never a key of it: nothing is ours to record
+            one_vault::clear_removal_grounds(&self.data_dir, ledger_id);
+            return None;
+        }
+        let chain = self.chain();
+        let height = chain.height().ok()?;
+        let (history, state) = match self.removal_base(ledger_id).await {
+            Ok(base) => base,
+            Err(e) => {
+                tracing::warn!("grounds for a removal on {short}…, not recording yet: {e}");
+                return None;
+            }
+        };
+        let me = self.vault_key_in(&state)?;
+        let terms = removal_terms(&state, &grounds, &held_proofs(&grounds.proofs), height);
+        if terms.removed.is_empty() && terms.reason.is_none() {
+            return None;
+        }
+        let turn = one_vault::removal_turn(&state, &state.chain_tip_hash, &terms.removed, &me)?;
+        let waited = height.saturating_sub(grounds.since);
+        // §5 check 2: the operator acts first on a key of its vault
+        if terms.reason.is_none()
+            && state.vacant.is_none()
+            && state.seat_lapse(height).is_none()
+            && waited < deposits_core::fraud::DEFAULT_DISPUTE_RESPONSE_BLOCKS
+        {
+            return None;
+        }
+        if waited < turn as u32 * one_vault::REMOVAL_TURN_BLOCKS {
+            return None;
+        }
+        match self.record_removal(ledger_id, &history, &state, &terms).await {
+            Ok(u) => {
+                if let Err(e) = self.sign_removal_move(ledger_id, &u).await {
+                    tracing::warn!(
+                        "removal on {short}… recorded at seq {}; its move awaits signatures: {e}",
+                        u.sequence_number
+                    );
+                }
+                Some(u)
+            }
+            Err(e) => {
+                tracing::warn!("removal on {short}… not recorded: {e}");
+                None
+            }
+        }
+    }
+
+    /// The watch's step (§5 reasons 2 and 3, §10): every ledger we hold a vault key of whose
+    /// operator sits and has recorded nothing for the inactivity period, or let its quorum
+    /// expire, becomes grounds for a removal, recorded in the turn order of any removal.
+    /// Absence is attested, not proven: time is the signed height of the ledger's last update
+    /// against our chain's, and no clock is read.
+    pub(crate) fn note_absent_operators(&self) -> Vec<String> {
+        let Ok(height) = self.chain().height() else {
+            return Vec::new();
+        };
+        let candidates: Vec<(String, bool, bool)> = {
+            let ledgers = self.handler.ledgers.lock().unwrap();
+            ledgers
+                .iter()
+                .filter(|(id, _)| id.len() == 64)
+                .filter_map(|(id, arc)| {
+                    let l = arc.read().unwrap();
+                    let s = &l.state;
+                    if !s.is_one_vault()
+                        || s.vacant.is_some()
+                        || s.seated.is_some()
+                        || self.is_me(&s.operator_key)
+                        || self.vault_key_in(s).is_none()
+                    {
+                        return None;
+                    }
+                    let inactive =
+                        height >= s.last_height + deposits_core::onevault::INACTIVITY_BLOCKS;
+                    let expired = s.quorum_expiry.is_some_and(|e| height >= e);
+                    (inactive || expired).then(|| (id.clone(), inactive, expired))
+                })
+                .collect()
+        };
+        let mut noted = Vec::new();
+        for (id, inactive, expired) in candidates {
+            let held = one_vault::removal_grounds(&self.data_dir, &id);
+            let seq = (self.handler.ledgers.lock().unwrap().get(&id))
+                .map_or(0, |a| a.read().unwrap().state.sequence);
+            if expired && !held.as_ref().is_some_and(|g| g.expired) {
+                self.note_removal_grounds(&id, seq, None, Some("quorum_expired"));
+                noted.push(id.clone());
+            }
+            if inactive && !held.as_ref().is_some_and(|g| g.inactive) {
+                self.note_removal_grounds(&id, seq, None, Some("operator_inactive"));
+                noted.push(id.clone());
+            }
+        }
+        noted.dedup();
+        noted
+    }
+
+    /// What a key of a vault does on its own, one pass: the main loop's periodic step.
+    pub(crate) async fn drive_vault_duties(&self) {
+        self.drive_removals().await;
+    }
+
+    /// The watch's step: every pending removal whose turn has come, and every move of a
+    /// removal we recorded that still lacks signatures.
+    pub(crate) async fn drive_removals(&self) {
+        self.note_absent_operators();
+        for id in one_vault::grounds_held(&self.data_dir) {
+            self.drive_removal(&id).await;
+        }
+        let ours: Vec<(String, SignedLedgerUpdate)> = {
+            let ledgers = self.handler.ledgers.lock().unwrap();
+            ledgers
+                .iter()
+                .filter(|(id, _)| id.len() == 64)
+                .filter_map(|(id, arc)| {
+                    let l = arc.read().unwrap();
+                    if !l.state.is_one_vault() {
+                        return None;
+                    }
+                    let (u, op) = one_vault::latest_vault_record(&l.history)?;
+                    (matches!(op, LedgerOperation::QuorumRemoval { .. }) && self.is_me(&u.operator_id))
+                        .then(|| (id.clone(), u.clone()))
+                })
+                .collect()
+        };
+        let chain = self.chain();
+        for (id, u) in ours {
+            let Ok(op) = LedgerOperation::tlv_decode(&u.message) else {
+                continue;
+            };
+            let confirmed = one_vault::record_rungs(&op)
+                .iter()
+                .any(|t| matches!(chain.tx_height(t), Ok(Some(_))));
+            if confirmed {
+                continue;
+            }
+            if let Err(e) = self.sign_removal_move(&id, &u).await {
+                tracing::debug!("removal on {}…: its move still waits: {e}", &id[..16]);
+            }
+        }
+    }
+}
+

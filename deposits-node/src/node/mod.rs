@@ -568,6 +568,8 @@ pub struct Node {
     pub(crate) revealed_ledgers: Mutex<std::collections::HashSet<String>>,
     /// A `stand_down_reestablished_expiry_disputes` run is in flight.
     pub(crate) expiry_stand_down_running: std::sync::atomic::AtomicBool,
+    /// One pass at a time of what a vault key does on its own (DEP-23 §5, §8).
+    pub(crate) vault_duties_running: std::sync::atomic::AtomicBool,
 
     /// Last-broadcast timestamp per `(ledger_id, from_seq)` rolled-back
     /// resync range. The relay's pub/sub fans a single broadcast out
@@ -953,6 +955,9 @@ pub(crate) mod built_on;
 #[cfg(test)]
 mod built_on_tests;
 pub mod one_vault;
+pub(crate) mod vault_recorder;
+#[cfg(test)]
+mod vault_recorder_tests;
 pub mod operations;
 pub(crate) mod promise_policy;
 pub(crate) mod ln_settle;

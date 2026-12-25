@@ -2082,6 +2082,20 @@ impl Node {
                     });
                 }
 
+                // DEP-23 §5, §8: what a key of a vault does on its own. Its rounds wait on other
+                // keys' answers, so it runs beside the loop that routes them, one pass at a time.
+                if !self
+                    .vault_duties_running
+                    .swap(true, std::sync::atomic::Ordering::AcqRel)
+                {
+                    let node = Arc::clone(self);
+                    tokio::spawn(async move {
+                        node.drive_vault_duties().await;
+                        node.vault_duties_running
+                            .store(false, std::sync::atomic::Ordering::Release);
+                    });
+                }
+
                 // Spawn cosign-heavy periodic tasks as background work so the main
                 // loop stays free to pump events and route cosign responses.
                 // These tasks call sign_and_broadcast → request_cosign, which needs
