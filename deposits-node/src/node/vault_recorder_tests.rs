@@ -349,6 +349,16 @@ async fn the_drawn_key_takes_the_seat_and_a_passed_over_one_loses_it() {
         assert_eq!(l.state.seated_operator(), Some(drawn.pk()));
         assert_eq!(l.role, deposits_core::ledger::LedgerRole::Operator, "it operates from here");
         assert_eq!(other.ledger(&w.id).role, deposits_core::ledger::LedgerRole::Partner);
+        // a restart reads the same ledger back from its log: the removal and the seat fold by
+        // the keys that recorded them
+        let disk = crate::handler::DepositsHandler::load_ledgers_from_disk(&drawn.node.data_dir.join("wallet"));
+        let read = disk[&w.id].read().unwrap();
+        assert_eq!(read.state.chain_tip_hash, u.chain_hash());
+        assert!(read.state.vacant.is_none(), "the removal and the seat were replayed");
+        assert_eq!(read.state.seated, l.state.seated);
+        assert_eq!(read.state.reserves_key, l.state.reserves_key);
+        assert_eq!(read.state.seated_operator(), Some(drawn.pk()));
+        drop(read);
         // the seat held is not taken twice
         drawn.node.drive_vault_duties().await;
         assert_eq!(drawn.ledger(&w.id).state.chain_tip_hash, u.chain_hash());

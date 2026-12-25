@@ -690,6 +690,25 @@ impl DepositsHandler {
         // RAM cap (below) so the daemon comes back up in the same steady state
         // it maintains after a compaction: full chain on disk, capped in RAM.
         let ledgers = Self::load_ledgers_from_disk(&data_dir);
+        // DEP-23 §8.4: who operates a one-vault ledger is what its log folds to. A seat we took
+        // is ours after a restart, and a ledger we were removed from is ours no more.
+        for (id, l) in &ledgers {
+            let mut l = l.write().unwrap();
+            if id.len() != 64 || !l.state.is_one_vault() {
+                continue;
+            }
+            let seated = l.state.vacant.is_none()
+                && deposits_core::acceptance::same_party(&l.state.parent_pubkey, &our_node_id);
+            let role = if seated {
+                LedgerRole::Operator
+            } else {
+                LedgerRole::Partner
+            };
+            if l.role != role {
+                tracing::info!("ledger {}…: we are its {role:?} by what its log folds to", &id[..16]);
+                l.role = role;
+            }
+        }
         // What the disk holds of a ledger of ours may be older than what we signed (a restored
         // backup, a lost write): nothing is signed on it until the relays have been read.
         let own_unread: HashMap<String, String> = ledgers
@@ -1252,7 +1271,7 @@ impl DepositsHandler {
     }
 
     /// Load ledgers from disk (supports both legacy JSON and new JSONL format)
-    fn load_ledgers_from_disk(data_dir: &PathBuf) -> HashMap<String, Arc<RwLock<Ledger>>> {
+    pub(crate) fn load_ledgers_from_disk(data_dir: &PathBuf) -> HashMap<String, Arc<RwLock<Ledger>>> {
         // First, check for new JSONL format directory
         let ledgers_dir = data_dir.join("ledgers");
 
@@ -1634,7 +1653,14 @@ impl DepositsHandler {
             .filter(|(_, u)| (u.sequence_number as i64) > replay_after_seq)
             .filter_map(|(i, u)| {
                 match deposits_core::messages::LedgerOperation::tlv_decode(&u.message) {
-                    Ok(op) => Some((i, u.sequence_number, u.block_height, u.content_hash, op)),
+                    Ok(op) => Some((
+                        i,
+                        u.sequence_number,
+                        u.block_height,
+                        u.content_hash,
+                        (u.operator_id, u.chain_hash()),
+                        op,
+                    )),
                     Err(e) => {
                         tracing::warn!(
                             "Ledger {} seq {}: failed to decode operation for replay: {}",
@@ -1650,7 +1676,7 @@ impl DepositsHandler {
 
         let t_replay = std::time::Instant::now();
         let mut replayed = 0u64;
-        for (i, seq, height, content_hash, operation) in &ops_to_replay {
+        for (i, seq, height, content_hash, (recorded_by, chain_hash), operation) in &ops_to_replay {
             if !is_fork_file && ledger.protocol.under_cosigned.is_none() {
                 if let Err(why) = deposits_core::acceptance::cosigned(
                     &ledger.state,
@@ -1678,8 +1704,9 @@ impl DepositsHandler {
             let ctx = deposits_core::types::ApplyCtx {
                 height: *height,
                 seq: *seq,
-                hash: [0; 32],
-                operator: None,
+                hash: *chain_hash,
+                // DEP-23: a vault's record is recorded by a key of the vault, and folds by it
+                operator: Some(*recorded_by),
             };
             if let Err(e) =
                 deposits_core::types::with_apply_ctx(ctx, || ledger.apply_state_changes(operation))
