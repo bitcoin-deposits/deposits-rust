@@ -6152,16 +6152,14 @@ impl NostrTransport {
         };
         let whole = match which.newest {
             Some(n) => {
-                let wait = Some(std::time::Duration::from_secs(20));
+                let wait = std::time::Duration::from_secs(20);
                 if !which.ops.is_empty() {
                     let t = SingleLetterTag::lowercase(Alphabet::T);
                     filter = filter.custom_tag(t, which.ops.iter().map(u8::to_string));
                 }
-                let events = self
-                    .history_client
-                    .fetch_events(vec![filter.limit(n)], wait)
-                    .await
-                    .map_err(|e| Error::Nostr(format!("Failed to fetch events: {e}")))?;
+                // one cut short is no reading of the newest: an update a relay did not get to send
+                // would be taken for one there is not
+                let events = fetch_eose(&self.history_client, vec![filter.limit(n)], wait).await?;
                 events.iter().for_each(&mut take);
                 true
             }
