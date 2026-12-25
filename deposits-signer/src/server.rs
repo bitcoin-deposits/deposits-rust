@@ -250,15 +250,6 @@ pub fn act_older_for(node: PublicKey) {
 /// What the log says of a refused signature: the daemon may show its user only a timeout.
 fn refusal_log(e: &crate::policy::PolicyError) -> String {
     let why = match e {
-        crate::policy::PolicyError::SeqRegression {
-            role: "cosigner",
-            requested,
-            last_signed,
-            ..
-        } if requested == last_signed => {
-            " (we cosigned a draft at this sequence before. If its operator dropped that draft, it \
-             cannot have our cosignature for another one there)"
-        }
         crate::policy::PolicyError::SeqRegression { .. } => {
             " (one signature per sequence: is a second daemon using this key?)"
         }
