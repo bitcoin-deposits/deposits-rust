@@ -1145,6 +1145,11 @@ impl Node {
             }
         };
 
+        // DEP-23: a one-vault ledger's vault is rotated by the record its keys sign
+        if self.rotates_one_vault(&ledger_id) {
+            return self.process_one_vault_rotation(&ledger_id, request).await;
+        }
+
         // Sync wallet to see current UTXOs
         if let Err(e) = self.wallet.sync() {
             tracing::warn!("Wallet sync failed before quorum_begin: {}", e);
@@ -1236,6 +1241,96 @@ impl Node {
                 tracing::error!("quorum_begin failed: {}", e);
                 (false, None, Some(e.to_string()))
             }
+        }
+    }
+
+    /// `quorum_begin` on a one-vault ledger that has a vault (DEP-23 §4, DEP-03 Rotation
+    /// ordering): record the `QuorumBegin` that seats the staged quorum and gather the
+    /// signatures of its move. "splice_in_outpoint" (`<txid hex, internal byte order>:<vout>`)
+    /// adds a confirmed P2WPKH output of our key (DEP-20 §4), "splice_collateral_sats" of it
+    /// to collateral (default: all), the rest to reserves.
+    async fn process_one_vault_rotation(
+        &self,
+        ledger_id: &str,
+        request: &crate::nostr::LedgerRequest,
+    ) -> (bool, Option<String>, Option<String>) {
+        let splice = match request.params.get("splice_in_outpoint").map(|v| v.as_str()) {
+            None => None,
+            Some(Some(sp)) => match crate::node::vault_rotation::parse_outpoint(sp) {
+                Some(o) => Some(o),
+                None => return (false, None, Some("bad splice_in_outpoint".to_string())),
+            },
+            Some(None) => return (false, None, Some("bad splice_in_outpoint".to_string())),
+        };
+        let ask = crate::node::vault_rotation::RotationAsk {
+            splice,
+            splice_collateral_msats: request
+                .params
+                .get("splice_collateral_sats")
+                .and_then(|v| v.as_u64())
+                .map(|s| s * 1000),
+            expiry_blocks: request
+                .params
+                .get("expiry_blocks")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as u32),
+        };
+        match self.rotate_one_vault(ledger_id, ask).await {
+            Ok((update, rung0)) => {
+                let mut txid = rung0;
+                if let Some(t) = txid.as_mut() {
+                    t.reverse();
+                }
+                let response = serde_json::json!({
+                    "status": "SUCCESS",
+                    "sequence_number": update.sequence_number,
+                    "txid": txid.map(hex::encode),
+                    "cosignatures": update.cosignatures.len(),
+                });
+                (true, Some(response.to_string()), None)
+            }
+            Err(e) => {
+                tracing::error!("quorum_begin (one vault) failed: {}", e);
+                (false, None, Some(e))
+            }
+        }
+    }
+
+    /// `first_rotation` (DEP-23 §8.5): name the outpoint that brings the collateral of a
+    /// ledger whose seat we took. "splice_in_outpoint" as `quorum_begin` takes it;
+    /// "collateral_sats" of its value is collateral (default: all), the rest adds to reserves.
+    /// The watch records the rotation once the staged quorum's notice has run; the answer
+    /// says whether that is now.
+    pub(crate) async fn process_first_rotation_request(
+        &self,
+        request: &crate::nostr::LedgerRequest,
+    ) -> (bool, Option<String>, Option<String>) {
+        let ledger_id = match self.resolve_to_ledger_id(&request.ledger_id) {
+            Ok(id) => id,
+            Err(e) => return (false, None, Some(e)),
+        };
+        let Some(outpoint) = (request.params.get("splice_in_outpoint"))
+            .and_then(|v| v.as_str())
+            .and_then(crate::node::vault_rotation::parse_outpoint)
+        else {
+            return (
+                false,
+                None,
+                Some("splice_in_outpoint is <txid hex>:<vout>".to_string()),
+            );
+        };
+        let collateral_msats = request
+            .params
+            .get("collateral_sats")
+            .and_then(|v| v.as_u64())
+            .map(|s| s * 1000);
+        match self.set_seat_splice(&ledger_id, outpoint, collateral_msats) {
+            Ok(due) => (
+                true,
+                Some(serde_json::json!({ "status": "SUCCESS", "due": due }).to_string()),
+                None,
+            ),
+            Err(e) => (false, None, Some(e)),
         }
     }
 }

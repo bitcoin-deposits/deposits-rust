@@ -464,6 +464,10 @@ impl Node {
         &self,
         ledger_id: &str,
     ) -> Result<Option<bitcoin::Txid>, RebuildError> {
+        // a one-vault ledger's move is its vault duties' to complete (vault_recorder.rs)
+        if self.rotates_one_vault(ledger_id) {
+            return Ok(None);
+        }
         let qb = match self.recorded_rotation(ledger_id) {
             RecordedRotation::Unexecuted(qb) => qb,
             _ => return Ok(None),

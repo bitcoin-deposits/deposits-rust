@@ -55,6 +55,7 @@ pub(crate) const REQUESTS: &[(&str, Caller, About)] = {
         ("quorum_remove", Operator, Operated),
         ("quorum_join", Operator, Operated),
         ("quorum_begin", Operator, Operated),
+        ("first_rotation", Operator, Operated),
         ("quorum_upgrade", Operator, Operated),
         ("deposit_credit", Operator, Operated),
         ("bump", Operator, Operated),

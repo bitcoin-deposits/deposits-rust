@@ -594,6 +594,12 @@ impl Node {
                             .collect::<Vec<_>>());
                     }
                 }
+                // a one-vault ledger's rotation (vault_rotation.rs)
+                if let Some(rungs) =
+                    super::vault_rotation::rungs_being_recorded(&self.data_dir, ledger_id)
+                {
+                    params["rotation_rungs_tx"] = serde_json::json!(rungs);
+                }
             }
         }
 

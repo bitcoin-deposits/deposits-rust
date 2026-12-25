@@ -6,6 +6,7 @@
 //! Mirrors cl-deposits' `record-removal`, `commit-vault-record`, `sign-removal-move`,
 //! `pending-removal-terms`, `drive-removal` and `note-inactive-operators`.
 
+use bitcoin::hashes::Hash;
 use bitcoin::secp256k1::PublicKey;
 use deposits_core::acceptance::same_party;
 use deposits_core::fraud::{FraudProof, FraudProofType};
@@ -208,6 +209,11 @@ fn held_proofs(faults: &[[u8; 32]]) -> Vec<FraudProof> {
         }
     }
     out
+}
+
+/// Where the vault a ladder spends is paid.
+fn vault_destination(ladder: &one_vault::Ladder) -> &[u8] {
+    &ladder.current.vault.destination
 }
 
 /// A removal's move as its recorder gathers it: the signatures of the spent vault's keys, by
@@ -591,32 +597,72 @@ impl super::Node {
         one_vault::absence_read(read, &operator, state.chain_tip_hash)
     }
 
-    /// §4, §6: gather the spent vault's signatures on every rung of the move the final
-    /// `QuorumRemoval` `update` (ours) names, with `rotation_sign` carrying the record;
-    /// assemble, verify, broadcast rung 0 and publish every rung. Returns rung 0's id once
-    /// the move is out; an error says what is still missing, and the next pass goes on from
-    /// the signatures already held.
+    /// [`Self::sign_vault_move`] of a `QuorumRemoval` we recorded.
     pub(crate) async fn sign_removal_move(
         &self,
         ledger_id: &str,
         update: &SignedLedgerUpdate,
     ) -> Result<[u8; 32], String> {
+        self.sign_vault_move(ledger_id, update).await
+    }
+
+    /// §4, §6, DEP-03 Rotation ordering: gather the spent vault's signatures on every rung of
+    /// the move the final record `update` (ours: a `QuorumRemoval`, or a rotating
+    /// `QuorumBegin`) names, with `rotation_sign` carrying the record; sign a splice-in of
+    /// our own (DEP-20 §4); assemble, verify, broadcast rung 0 and publish every rung.
+    /// Returns rung 0's id once the move is out; an error says what is still missing, and the
+    /// next pass goes on from the signatures already held.
+    pub(crate) async fn sign_vault_move(
+        &self,
+        ledger_id: &str,
+        update: &SignedLedgerUpdate,
+    ) -> Result<[u8; 32], String> {
         let op = LedgerOperation::tlv_decode(&update.message).map_err(|e| e.to_string())?;
+        let rotation = matches!(op, LedgerOperation::QuorumBegin { .. });
+        let what = if rotation { "rotation" } else { "removal" };
         let (history, state) =
             one_vault::replica_before(&self.handler, ledger_id, update.sequence_number)?;
         if state.chain_tip_hash != update.previous_hash {
-            return Err("our replica no longer holds what the removal extends".into());
+            return Err(format!("our replica no longer holds what the {what} extends"));
         }
         let chain = self.chain();
-        let ladder =
-            one_vault::removal_ladder(&*chain, &history, &state, &op, update.previous_hash)?;
+        let ladder = if rotation {
+            one_vault::rotation_ladder(
+                &*chain,
+                &history,
+                &state,
+                &op,
+                update.block_height,
+                update.previous_hash,
+            )?
+        } else {
+            one_vault::removal_ladder(&*chain, &history, &state, &op, update.previous_hash)?
+        };
         let ids: Vec<[u8; 32]> = ladder
             .rungs
             .iter()
             .map(|t| chain.tx_id(t))
             .collect::<Result<_, _>>()?;
-        if ids != one_vault::record_rungs(&op) {
-            return Err("the rungs we build are not the ones the removal names".into());
+        if ids.is_empty() || ids != one_vault::record_rungs(&op) {
+            return Err(format!("the rungs we build are not the ones the {what} names"));
+        }
+        // DEP-20 §4: a splice-in is ours to sign, at our own key
+        let splice_prevout = match &ladder.splice {
+            None => None,
+            Some(s) if s.destination == vault_destination(&ladder) => {
+                return Err("a splice-in at the vault's own script is not implemented".into())
+            }
+            Some(s) => Some(bitcoin::TxOut {
+                value: bitcoin::Amount::from_sat(s.amount),
+                script_pubkey: bitcoin::ScriptBuf::from_bytes(s.destination.clone()),
+            }),
+        };
+        if let Some(p) = &splice_prevout {
+            if self.own_p2wpkh_form(&p.script_pubkey).is_none() {
+                return Err(format!(
+                    "the {what}'s splice-in is not a P2WPKH output of our key: we cannot sign it"
+                ));
+            }
         }
         let vault = &ladder.current.vault;
         let key = format!("{}|{ledger_id}|{}", self.data_dir.display(), update.sequence_number);
@@ -696,12 +742,30 @@ impl super::Node {
                 .send_ledger_request(
                     ledger_id,
                     "rotation_sign",
-                    serde_json::json!({
-                        "quorum_begin": base64::Engine::encode(
-                            &base64::engine::general_purpose::STANDARD,
-                            update.tlv_encode(),
-                        ),
-                    }),
+                    {
+                        let mut params = serde_json::json!({
+                            "quorum_begin": base64::Engine::encode(
+                                &base64::engine::general_purpose::STANDARD,
+                                update.tlv_encode(),
+                            ),
+                        });
+                        if rotation {
+                            // DEP-03 Rotation ordering, step 3: the unsigned rungs ride along
+                            params["unsigned_rungs"] = serde_json::json!(ladder
+                                .rungs
+                                .iter()
+                                .map(|t| chain.tx_unsigned_bytes(t).map(hex::encode))
+                                .collect::<Result<Vec<_>, _>>()?);
+                            if let Some(s) = &ladder.splice {
+                                params["splice_in_outpoint"] = serde_json::json!(format!(
+                                    "{}:{}",
+                                    hex::encode(s.outpoint.txid),
+                                    s.outpoint.vout
+                                ));
+                            }
+                        }
+                        params
+                    },
                 )
                 .await
                 .map_err(|e| format!("rotation_sign not sent: {e:?}"))?;
@@ -733,7 +797,7 @@ impl super::Node {
         };
         if sigs.len() < need {
             return Err(format!(
-                "removal: only {} of {need} signatures on its move",
+                "{what}: only {} of {need} signatures on its move",
                 sigs.len()
             ));
         }
@@ -743,35 +807,55 @@ impl super::Node {
         for (i, tx) in ladder.rungs.iter().enumerate() {
             let per: Vec<(ChainKey, Vec<u8>)> =
                 chosen.iter().map(|(k, s)| (k.clone(), s[i].clone())).collect();
-            let s = chain.assemble(tx, 0, vault, &per)?;
-            if ladder.splice.is_none() {
-                chain
-                    .verify_move(&s, &ladder.spent)
-                    .map_err(|e| format!("the assembled removal does not verify: {e}"))?;
+            let mut s = chain.assemble(tx, 0, vault, &per)?;
+            if let Some(prevout) = &splice_prevout {
+                let mut t: bitcoin::Transaction = bitcoin::consensus::encode::deserialize(&s.0)
+                    .map_err(|e| format!("the assembled {what} does not parse: {e}"))?;
+                let w = self
+                    .own_p2wpkh_witness(&t, 1, prevout)
+                    .map_err(|e| format!("splice-in: {e}"))?;
+                t.input
+                    .get_mut(1)
+                    .ok_or("the move has no splice input")?
+                    .witness = w;
+                s = MoveTx(bitcoin::consensus::encode::serialize(&t));
             }
+            chain
+                .verify_move(&s, &ladder.spent)
+                .map_err(|e| format!("the assembled {what} does not verify: {e}"))?;
             signed.push(s);
-        }
-        if ladder.splice.is_some() {
-            return Err("a removal with a splice-in: signing the splice input is not implemented".into());
         }
         if let Err(e) = chain.broadcast(&signed[0]) {
             tracing::warn!(
-                "removal on {}… (seq {}): broadcast of its move failed: {e}",
+                "{what} on {}… (seq {}): broadcast of its move failed: {e}",
                 &ledger_id[..16.min(ledger_id.len())],
                 update.sequence_number
             );
         }
+        let mut txs: Vec<bitcoin::Transaction> = Vec::new();
         for (i, s) in signed.iter().enumerate() {
             if let Ok(tx) = bitcoin::consensus::encode::deserialize::<bitcoin::Transaction>(&s.0) {
                 self.publish_rotation_rung(ledger_id, update.sequence_number, i, &tx).await;
+                txs.push(tx);
             }
+        }
+        if rotation && txs.len() == signed.len() {
+            // kept to send again and to bump (DEP-03 §Fee ladder) until rung 0 settles
+            self.handler.inflight_rotations.lock().unwrap().insert(
+                bitcoin::Txid::from_byte_array(ids[0]),
+                crate::handler::InflightRotation {
+                    rungs: txs.into_iter().map(Some).collect(),
+                    qb_height: update.block_height,
+                },
+            );
+            super::vault_rotation::forget_rungs(&self.data_dir, ledger_id);
         }
         if let Some(h) = move_signatures().lock().unwrap().get_mut(&key) {
             h.broadcast = true;
         }
         self.handler.rung_signatures.lock().unwrap().remove(ledger_id);
         tracing::warn!(
-            "removal on {}… (seq {}): its move is signed by {} keys and broadcast",
+            "{what} on {}… (seq {}): its move is signed by {} keys and broadcast",
             &ledger_id[..16.min(ledger_id.len())],
             update.sequence_number,
             sigs.len()
@@ -898,6 +982,7 @@ impl super::Node {
     pub(crate) async fn drive_vault_duties(&self) {
         self.drive_removals().await;
         self.drive_seats().await;
+        self.drive_first_rotations().await;
     }
 
     /// Our whole copy of `ledger_id` and the state it folds to.
@@ -1040,8 +1125,13 @@ impl super::Node {
                         return None;
                     }
                     let (u, op) = one_vault::latest_vault_record(&l.history)?;
-                    (matches!(op, LedgerOperation::QuorumRemoval { .. }) && self.is_me(&u.operator_id))
-                        .then(|| (id.clone(), u.clone()))
+                    // a removal we recorded, or a rotation of ours (DEP-03 Rotation ordering)
+                    (matches!(
+                        op,
+                        LedgerOperation::QuorumRemoval { .. } | LedgerOperation::QuorumBegin { .. }
+                    ) && self.is_me(&u.operator_id)
+                        && !one_vault::record_rungs(&op).is_empty())
+                    .then(|| (id.clone(), u.clone()))
                 })
                 .collect()
         };
@@ -1056,8 +1146,8 @@ impl super::Node {
             if confirmed {
                 continue;
             }
-            if let Err(e) = self.sign_removal_move(&id, &u).await {
-                tracing::debug!("removal on {}…: its move still waits: {e}", &id[..16]);
+            if let Err(e) = self.sign_vault_move(&id, &u).await {
+                tracing::debug!("the move of seq {} on {}… still waits: {e}", u.sequence_number, &id[..16]);
             }
         }
     }

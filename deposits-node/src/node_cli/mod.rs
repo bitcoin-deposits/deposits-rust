@@ -138,6 +138,10 @@ QUORUM SUBCOMMANDS:
                     Remove a quorum member (records QuorumRemoveMember)
     quorum join <our_ledger_id> <target_operator> <target_ledger_id> <expires_block>
                     Record that you joined another operator's quorum (records QuorumJoin)
+    quorum first-rotation <ledger_id> --splice <TXID:VOUT> [--collateral-sats <N>]
+                    After taking a vacant one-vault ledger's seat (DEP-23): name the confirmed
+                    P2WPKH output of our key that brings its collateral. The node records the
+                    rotation once the staged quorum's notice has run.
     quorum begin [reserves_id] [--collateral-ratio <F>]
                     Activate quorum-based Taproot spending (rotates reserves into multisig).
                     Without --collateral-ratio, preserves the split from `ledger open`.

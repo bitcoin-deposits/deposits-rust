@@ -38,6 +38,7 @@ pub async fn quorum_command(args: &[String]) -> Result<(), Box<dyn std::error::E
         "remove" => quorum_remove(&args[1..]).await,
         "join" => quorum_join_cmd(&args[1..]).await,
         "begin" => quorum_begin(&args[1..]).await,
+        "first-rotation" => quorum_first_rotation(&args[1..]).await,
         "upgrade" => quorum_upgrade(&args[1..]).await,
         "repair" => quorum_repair(&args[1..]).await,
         "refresh" => quorum_refresh(&args[1..]).await,
@@ -601,6 +602,56 @@ async fn quorum_add(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     println!("  Ledger: {}", ledger_id);
     println!("  Member's collateral ledger: {}", member_ledger_id);
 
+    Ok(())
+}
+
+/// Name the collateral a seated key brings at its first rotation (DEP-23 §8.5).
+/// Usage: quorum first-rotation <ledger_id> --splice <TXID:VOUT> [--collateral-sats <N>]
+async fn quorum_first_rotation(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    use bitcoin::hashes::Hash;
+    let mut ledger: Option<String> = None;
+    let mut splice: Option<String> = None;
+    let mut collateral_sats: Option<u64> = None;
+    let mut config_args = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--splice" if i + 1 < args.len() => {
+                let (t, v) = args[i + 1]
+                    .split_once(':')
+                    .ok_or("--splice expects TXID:VOUT")?;
+                let txid: bitcoin::Txid = t.parse().map_err(|_| "--splice: bad txid")?;
+                let vout: u32 = v.parse().map_err(|_| "--splice: bad vout")?;
+                splice = Some(format!("{}:{}", hex::encode(txid.to_byte_array()), vout));
+                i += 1;
+            }
+            "--collateral-sats" if i + 1 < args.len() => {
+                collateral_sats = Some(args[i + 1].parse().map_err(|_| "--collateral-sats: a number")?);
+                i += 1;
+            }
+            a if a.starts_with("--") => {
+                config_args.push(args[i].clone());
+                if i + 1 < args.len() && !args[i + 1].starts_with("--") {
+                    config_args.push(args[i + 1].clone());
+                    i += 1;
+                }
+            }
+            _ if ledger.is_none() => ledger = Some(args[i].clone()),
+            _ => {}
+        }
+        i += 1;
+    }
+    let ledger = ledger.ok_or("Ledger ID required")?;
+    let splice = splice.ok_or("--splice TXID:VOUT required: the outpoint that brings the collateral")?;
+    let config = parse_config(&config_args)?;
+    let mut params = serde_json::json!({ "splice_in_outpoint": splice });
+    if let Some(c) = collateral_sats {
+        params["collateral_sats"] = c.into();
+    }
+    let result = send_daemon_request(&config, &ledger, "first_rotation", params).await?;
+    let due = result.get("due").and_then(|v| v.as_bool()).unwrap_or(false);
+    println!("Splice-in named for the first rotation of {ledger}");
+    println!("  Due now: {due}");
     Ok(())
 }
 
