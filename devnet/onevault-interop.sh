@@ -193,7 +193,7 @@ check "a cl key records the removal: the ledger is vacant on m1 and m2" recorded
 REC=""; for n in m1 m2; do grep -aq "removal recorded on ${L:0:8} at seq" "$(cld_dir "$n")/node.log" && REC="$REC $n"; done
 check "one of m1 and m2 recorded it:$REC" [ "$(echo $REC | wc -w)" -eq 1 ]
 check "it took the place of the update op signed twice: sequence $SEQ0 again, another tip" [ "$(lf m1 :SEQ)" = "$SEQ0" -a "$(tip m1)" != "$TIP0" ]
-U=$(relay_update "$SEQ0" 48); need "$U" "the QuorumRemoval (type 48) at seq $SEQ0 on the relay"
+U=$(relay_update "$SEQ0" 120); need "$U" "the QuorumRemoval (type 120) at seq $SEQ0 on the relay"
 echo "   QuorumRemoval at seq $SEQ0 cosigned by: $(cosigners "$U" | cut -c1-8 | xargs)"
 check "the QuorumRemoval on the relay carries the Rust key's cosignature" cosigned_by "$U" "$RPK"
 check "and none of m3's or s1's" eq "$(cosigners "$U" | grep -cE "^(${PK[m3]}|${PK[s1]})$")" 0

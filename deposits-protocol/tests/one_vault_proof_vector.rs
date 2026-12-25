@@ -147,7 +147,7 @@ fn a_linked_dispute_dereliction() {
     ));
 }
 
-/// DEP-06 type 8 as a removal carries it (TLV 382): the proofs hash to what the dereliction
+/// DEP-06 type 8 as a removal carries it (TLV 426): the proofs hash to what the dereliction
 /// vector names, and the equivocation convicts the operator on the ledger it forked.
 #[test]
 fn the_equivocation_a_removal_carries() {

@@ -3035,7 +3035,7 @@ impl LedgerState {
         // DEP-23 §5, §8.4: a QuorumRemoval and an OperatorSeat are recorded by a key of the
         // vault (the fold says which); a vacant ledger has no operator to sign anything else.
         let vault_record = self.is_one_vault()
-            && matches!(update.message.get(..3), Some([0, 1, 48 | 49]))
+            && matches!(update.message.get(..3), Some([0, 1, 120 | 121]))
             && (self.vault_keys().iter())
                 .any(|k| crate::fraud::same_x(k, &update.operator_id));
         // The operator is a party, not 33 bytes: by x.

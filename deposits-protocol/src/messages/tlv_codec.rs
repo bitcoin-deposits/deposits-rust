@@ -184,19 +184,20 @@ mod ledger_op_tlv {
     pub const CHALLENGED_LEDGER_ID: u64 = 360; // QuorumChallenge (DEP-06 §Spend challenge)
     pub const CHALLENGED_TXID: u64 = 362; // QuorumChallenge
     pub const CHALLENGED_ANCHOR: u64 = 364; // QuorumChallenge
-                                               // DEP-23
-    pub const ROLE: u64 = 376; // u8, QuorumAddMember: 0 member, 1 standby
-    pub const COLLATERAL_RETURN: u64 = 377; // script, QuorumBegin
-    pub const SUCCESSION_MAX: u64 = 378; // u64 msats, QuorumAddMember
-    pub const REMOVED_KEYS: u64 = 380; // repeated pubkey(33), QuorumRemoval
-    pub const REMOVAL_PROOFS: u64 = 382; // JSON array, QuorumRemoval
-    pub const VACATE_REASON: u64 = 384; // u8, QuorumRemoval
-    pub const VACATE_HEIGHT: u64 = 386; // u32, QuorumRemoval
-    pub const UNCREDITED: u64 = 388; // repeated deposit_id(16)‖amount_msats(8), QuorumRemoval
-    pub const QUORUM_STANDBYS: u64 = 390; // repeated pubkey(33), QuorumBegin, QuorumRemoval
-    pub const REMOVAL_HASH: u64 = 394; // [u8; 32], OperatorSeat
-    pub const DECIDING_BLOCK_HASH: u64 = 396; // [u8; 32], OperatorSeat
-    pub const DECIDING_BLOCK_HEIGHT: u64 = 398; // u32, OperatorSeat
+    // DEP-23: 420 to 442. 376 is the previous design's (its QuorumChallengeAnswer, operation
+    // 48): not on this line, and not reused.
+    pub const ROLE: u64 = 420; // u8, QuorumAddMember: 0 member, 1 standby
+    pub const COLLATERAL_RETURN: u64 = 421; // script, QuorumBegin
+    pub const SUCCESSION_MAX: u64 = 422; // u64 msats, QuorumAddMember
+    pub const REMOVED_KEYS: u64 = 424; // repeated pubkey(33), QuorumRemoval
+    pub const REMOVAL_PROOFS: u64 = 426; // JSON array, QuorumRemoval
+    pub const VACATE_REASON: u64 = 428; // u8, QuorumRemoval
+    pub const VACATE_HEIGHT: u64 = 430; // u32, QuorumRemoval
+    pub const UNCREDITED: u64 = 432; // repeated deposit_id(16)‖amount_msats(8), QuorumRemoval
+    pub const QUORUM_STANDBYS: u64 = 434; // repeated pubkey(33), QuorumBegin, QuorumRemoval
+    pub const REMOVAL_HASH: u64 = 438; // [u8; 32], OperatorSeat
+    pub const DECIDING_BLOCK_HASH: u64 = 440; // [u8; 32], OperatorSeat
+    pub const DECIDING_BLOCK_HEIGHT: u64 = 442; // u32, OperatorSeat
     /// DisputeArmed re-arm round (DEP-06 Phase 4, strict-lottery-v8): u32, absent = round 1.
     pub const REARM_ROUND: u64 = 366;
     /// DisputeYield reasons (DEP-06 "What a yield must say", `yield-evidence-v9`): odd, so a
@@ -1516,7 +1517,7 @@ impl TlvDecode for LedgerOperation {
                 challenged_txid: reader.read_bytes(CHALLENGED_TXID)?,
                 challenged_anchor: reader.read_bytes(CHALLENGED_ANCHOR)?,
             }),
-            48 => {
+            120 => {
                 let (quorum_members, quorum_standbys) = read_vault_keys(&reader)?;
                 Ok(Self::QuorumRemoval {
                     reserves_id: reader.read_string(RESERVES_ID)?,
@@ -1581,7 +1582,7 @@ impl TlvDecode for LedgerOperation {
                     },
                 })
             }
-            49 => Ok(Self::OperatorSeat {
+            121 => Ok(Self::OperatorSeat {
                 removal_hash: reader.read_bytes(REMOVAL_HASH)?,
                 deciding_block_hash: reader.read_bytes(DECIDING_BLOCK_HASH)?,
                 deciding_block_height: reader.read_u32(DECIDING_BLOCK_HEIGHT)?,
@@ -2544,7 +2545,7 @@ impl DepositsMessage {
 
 /// DEP-02 type 316 (DEP-20 §8.3 manifest).
 /// The keys of a vault as `QuorumBegin` and `QuorumRemoval` carry them: the members (TLV 6), the
-/// standbys (TLV 390), and one list of ledger ids parallel to the members and then the standbys
+/// standbys (TLV 434), and one list of ledger ids parallel to the members and then the standbys
 /// (TLV 276), each `u8 len ‖ bytes`. The id list is empty when no key names a ledger.
 fn write_vault_keys(
     members: &[QuorumMemberRef],

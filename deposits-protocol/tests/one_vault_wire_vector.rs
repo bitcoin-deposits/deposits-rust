@@ -1,7 +1,7 @@
 //! DEP-23 on the wire: every update in the one-vault vectors cl-deposits generates
 //! (`inspect/gen-onevault-vectors.lisp`) decodes, its operation re-encodes to the bytes it was
-//! signed over, and the update re-encodes to the bytes of the file. `QuorumRemoval` (disc 48),
-//! `OperatorSeat` (disc 49) and the DEP-23 fields of `QuorumBegin` and `QuorumAddMember` are all
+//! signed over, and the update re-encodes to the bytes of the file. `QuorumRemoval` (disc 120),
+//! `OperatorSeat` (disc 121) and the DEP-23 fields of `QuorumBegin` and `QuorumAddMember` are all
 //! among them.
 
 use deposits_protocol::tlv::{TlvDecode, TlvEncode};
@@ -69,7 +69,7 @@ fn every_update_round_trips() {
                 .unwrap_or_else(|e| panic!("{name}: seq {}: {e}", u.sequence_number));
             // The quorum operations are this test's subject. (A DepositOpen that carries
             // receive_requires_sig = false explicitly is re-encoded without it.)
-            if matches!(op.discriminant(), 12 | 43 | 44 | 48 | 49) {
+            if matches!(op.discriminant(), 12 | 43 | 44 | 120 | 121) {
                 assert_eq!(
                     hex::encode(op.tlv_encode()),
                     hex::encode(&u.message),
@@ -81,7 +81,7 @@ fn every_update_round_trips() {
             *seen.entry(op.discriminant()).or_default() += 1;
         }
     }
-    for disc in [12u8, 43, 44, 48, 49] {
+    for disc in [12u8, 43, 44, 120, 121] {
         assert!(
             seen.contains_key(&disc),
             "no operation {disc} in the vectors"

@@ -381,10 +381,10 @@ pub enum LedgerOperation {
         /// carrying update's height a depositor-signed operation's `expiry` may reach under this
         /// quorum. Absent: no window (any expiry), as before the field existed.
         max_op_expiry_blocks: Option<u32>,
-        /// DEP-23 §2 (TLV 390): the standbys, in the order they fill emptied member seats.
+        /// DEP-23 §2 (TLV 434): the standbys, in the order they fill emptied member seats.
         /// `quorum_member_ledger_ids` (276) runs over the members and then these.
         quorum_standbys: Vec<QuorumMemberRef>,
-        /// DEP-23 §6 (TLV 377): the script an absent operator's stake returns to. Absent: the
+        /// DEP-23 §6 (TLV 421): the script an absent operator's stake returns to. Absent: the
         /// operator's key.
         collateral_return: Option<Vec<u8>>,
     },
@@ -765,9 +765,9 @@ pub enum LedgerOperation {
         /// `quorum_member_response_digest(member_response)`. Always
         /// `Some` whenever `member_response` is `Some`.
         member_signature: Option<[u8; 64]>,
-        /// DEP-23 §2 (TLV 376): 0 member, 1 standby. Absent: member.
+        /// DEP-23 §2 (TLV 420): 0 member, 1 standby. Absent: member.
         role: Option<u8>,
-        /// DEP-23 §8.2 (TLV 378): the most collateral this key will bring as successor.
+        /// DEP-23 §8.2 (TLV 422): the most collateral this key will bring as successor.
         succession_max_msats: Option<u64>,
     },
     /// Remove a quorum member from the VoterSet
@@ -800,7 +800,7 @@ pub enum LedgerOperation {
         challenged_anchor: [u8; 32],
     },
 
-    /// DEP-23 §5 (disc 48): a removal, recorded by a vault key. It removes convicted keys, or the
+    /// DEP-23 §5 (disc 120): a removal, recorded by a vault key. It removes convicted keys, or the
     /// operator (`vacate_reason`), or both, and names the vault DEP-23 §6 builds for the keys
     /// left. The vault fields are `QuorumBegin`'s.
     QuorumRemoval {
@@ -813,30 +813,30 @@ pub enum LedgerOperation {
         ledger_hash: [u8; 32],
         /// The members left, standbys having filled the emptied seats (TLV 6, 276).
         quorum_members: Vec<QuorumMemberRef>,
-        /// The standbys left (TLV 390; their ledger ids follow the members' in 276).
+        /// The standbys left (TLV 434; their ledger ids follow the members' in 276).
         quorum_standbys: Vec<QuorumMemberRef>,
         collateral_amount: u64,
         splice_in_outpoint: Option<([u8; 32], u32)>,
         splice_in_amount: Option<u64>,
         rotation_rungs: Vec<[u8; 32]>,
-        /// The vault keys removed (TLV 380); may be empty.
+        /// The vault keys removed (TLV 424); may be empty.
         removed_keys: Vec<PublicKey>,
-        /// A JSON array of DEP-06 proofs (TLV 382).
+        /// A JSON array of DEP-06 proofs (TLV 426).
         removal_proofs: Option<String>,
-        /// 1 fraud, 2 inactive, 3 expired, 4 resigned (TLV 384). Absent: the operator stays.
+        /// 1 fraud, 2 inactive, 3 expired, 4 resigned (TLV 428). Absent: the operator stays.
         vacate_reason: Option<u8>,
         vacate_height: Option<u32>,
-        /// Reason 1: the payments proven received and never credited (TLV 388).
+        /// Reason 1: the payments proven received and never credited (TLV 432).
         uncredited: Vec<(DepositId, u64)>,
     },
 
-    /// DEP-23 §8.4 (disc 49): the drawn key takes the seat of a vacant ledger.
+    /// DEP-23 §8.4 (disc 121): the drawn key takes the seat of a vacant ledger.
     OperatorSeat {
-        /// The content hash of the `QuorumRemoval` that vacated the ledger (TLV 394).
+        /// The content hash of the `QuorumRemoval` that vacated the ledger (TLV 438).
         removal_hash: [u8; 32],
-        /// The deciding block's hash, header byte order (TLV 396).
+        /// The deciding block's hash, header byte order (TLV 440).
         deciding_block_hash: [u8; 32],
-        /// `D_r` (TLV 398).
+        /// `D_r` (TLV 442).
         deciding_block_height: u32,
     },
 
@@ -1162,8 +1162,9 @@ impl LedgerOperation {
             Self::QuorumRemoveMember { .. } => 44,
             Self::QuorumJoin { .. } => 46,
             Self::QuorumChallenge { .. } => 47,
-            Self::QuorumRemoval { .. } => 48,
-            Self::OperatorSeat { .. } => 49,
+            // 48 is the previous design's QuorumChallengeAnswer: not on this line, and not reused
+            Self::QuorumRemoval { .. } => 120,
+            Self::OperatorSeat { .. } => 121,
             Self::QuorumUpgrade { .. } => 45,
             Self::FeeCollect { .. } => 50,
             // Custody dispute operations
@@ -1256,7 +1257,7 @@ impl LedgerOperation {
             46 => consts::QUORUM_JOIN,
             45 => consts::QUORUM_UPGRADE,
             50 => consts::MAINTENANCE_FEE_COLLECT,
-            47 | 48 | 49 | 54 | 55 | 56 | 57 | 80 | 100 | 101 | 102 | 103 | 105 | 106 => {
+            47 | 54 | 55 | 56 | 57 | 80 | 100 | 101 | 102 | 103 | 105 | 106 | 120 | 121 => {
                 consts::LEDGER_UPDATE
             }
             60 => consts::LEDGER_CLOSE,
