@@ -1674,3 +1674,104 @@ fn the_dispatcher_passes_the_providers_checkpoint() {
         assert!(verify_fraud_evidence(&proof, &without, &no_blocks, &AllowAll).is_err());
     }
 }
+
+// ---------------------------------------------------------------------------
+// DEP-06 §What a signature covers, §Acting on a proof (*Two updates at one sequence*): whom an
+// Equivocation convicts, and how one above a fork is bound to the ledger.
+// ---------------------------------------------------------------------------
+
+/// Two versions at sequence 4 on one parent, each cosigned by the member, and an update on top of
+/// each, cosigned by the member too.
+fn fork_built_on_twice() -> (Vec<SignedLedgerUpdate>, [SignedLedgerUpdate; 4]) {
+    let y = ledger_c_prefix();
+    let at = |seq, prev, n: u8| {
+        let u = signed_update(seq, ledger(), prev, OP, &credit(n, n as u64).tlv_encode(), false);
+        cosigned(u, &[MEMBER])
+    };
+    let a = at(4, y[3].chain_hash(), 1);
+    let b = at(4, y[3].chain_hash(), 2);
+    let on_a = at(5, a.chain_hash(), 3);
+    let on_b = at(5, b.chain_hash(), 4);
+    (y, [a, b, on_a, on_b])
+}
+
+/// "An `Equivocation` convicts a cosigner only across two parents." A member cosigns every draft
+/// that chains onto its tip, so its cosignatures on two updates that extend one update say
+/// nothing against it: the operator alone can gather them. On updates that extend two different
+/// updates they convict it, since its copy holds one update at a sequence. The operator is
+/// convicted either way.
+#[test]
+fn an_equivocation_convicts_a_cosigner_only_across_two_parents() {
+    let (_, [a, b, on_a, on_b]) = fork_built_on_twice();
+    let (op, member) = (pubkey(OP).x_only_public_key().0, pubkey(MEMBER).x_only_public_key().0);
+    assert_eq!(a.previous_hash, b.previous_hash);
+    assert!(a.cosignature_verifies(&a.cosignatures[0]) && b.cosignature_verifies(&b.cosignatures[0]));
+    assert_eq!(equivocation(&a, &b).accused_keys(), [op], "two drafts on one update");
+    assert_ne!(on_a.previous_hash, on_b.previous_hash);
+    let mut both = vec![op, member];
+    both.sort_by_key(|k| k.serialize());
+    assert_eq!(equivocation(&on_a, &on_b).accused_keys(), both, "on top of both versions");
+    // a member that cosigned on top of one version only kept to its copy
+    let bare = signed_update(5, ledger(), b.chain_hash(), OP, &credit(4, 4).tlv_encode(), false);
+    assert_eq!(equivocation(&on_a, &bare).accused_keys(), [op]);
+    // a cosignature that does not verify is nobody's, across two parents as on one
+    let [_, renamed] = altered_copies(&on_b);
+    assert_eq!(equivocation(&on_a, &renamed).accused_keys(), [op]);
+}
+
+/// A provider that holds `beside` off the accused ledger's chain.
+struct Beside(Vec<SignedLedgerUpdate>, Vec<SignedLedgerUpdate>);
+impl deposits_protocol::fraud::LedgerProvider for Beside {
+    fn ledger_history(&self, id: &str) -> Option<Vec<SignedLedgerUpdate>> {
+        (id == hex::encode(ledger())).then(|| self.0.clone())
+    }
+    fn ledger_beside(&self, id: &str) -> Vec<SignedLedgerUpdate> {
+        if id == hex::encode(ledger()) {
+            self.1.clone()
+        } else {
+            Vec::new()
+        }
+    }
+}
+
+/// "An update of an `Equivocation` is bound to the ledger when it follows an update of the
+/// ledger's chain, or an update that an `Equivocation` the verifier has verified shows the
+/// operator signed there." A copy that holds version `a` cannot read the proof of the two updates
+/// at 5 alone: one of them follows `b`. With `b` beside its chain, as the proof of the two
+/// versions showed it, it can; an update the operator did not sign binds nothing.
+#[test]
+fn an_equivocation_above_a_fork_is_read_after_the_one_below() {
+    use deposits_protocol::fraud::{verify_equivocation, verify_equivocation_beside};
+    let (y, [a, b, on_a, on_b]) = fork_built_on_twice();
+    let mut copy = y.clone();
+    copy.extend([a.clone(), on_a.clone()]);
+    let (lower, upper) = (equivocation(&a, &b), equivocation(&on_a, &on_b));
+    verify_equivocation(&lower, &copy).unwrap();
+    let err = verify_equivocation(&upper, &copy).unwrap_err();
+    assert!(err.contains("does not follow an update of this ledger"), "{err}");
+    verify_equivocation_beside(&upper, &copy, None, &[b.clone()]).unwrap();
+    // the other copy, which holds `b`, reads it with `a` beside
+    let mut other = y.clone();
+    other.extend([b.clone(), on_b.clone()]);
+    verify_equivocation_beside(&upper, &other, None, &[a.clone()]).unwrap();
+    // a copy short of the fault reads it with both
+    verify_equivocation_beside(&upper, &y, None, &[a.clone(), b.clone()]).unwrap();
+    // what is beside binds only when the accused signed it, and only onto the ledger's chain
+    let strangers = signed_update(4, ledger(), y[3].chain_hash(), 77, &b.message, false);
+    let on_it = signed_update(5, ledger(), strangers.chain_hash(), OP, &credit(4, 4).tlv_encode(), false);
+    let p = equivocation(&on_a, &on_it);
+    assert!(verify_equivocation_beside(&p, &copy, None, &[strangers]).is_err());
+    let adrift = signed_update(4, ledger(), [9; 32], OP, &b.message, false);
+    let on_it = signed_update(5, ledger(), adrift.chain_hash(), OP, &credit(4, 4).tlv_encode(), false);
+    let p = equivocation(&on_a, &on_it);
+    assert!(verify_equivocation_beside(&p, &copy, None, &[adrift]).is_err());
+    // nothing beside the chain stands in for the chain: the pair must still be two statements
+    assert!(verify_equivocation_beside(&equivocation(&on_b, &on_b), &copy, None, &[b.clone()]).is_err());
+
+    // as a broadcast, by what the verifier's provider holds beside the ledger
+    let bc = FraudBroadcast { proof: upper, embedding: None, causal_chain: vec![] };
+    let without = Beside(copy.clone(), Vec::new());
+    assert!(verify_fraud_broadcast(&bc, &without, &no_blocks, &AllowAll).is_err());
+    let with = Beside(copy, vec![b]);
+    verify_fraud_broadcast(&bc, &with, &no_blocks, &AllowAll).unwrap();
+}

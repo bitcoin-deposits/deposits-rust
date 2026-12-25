@@ -248,3 +248,95 @@ fn a_winner_staged_under_its_other_form_is_staged() {
     assert!(!staged_full(&seats, &seats[0].pubkey));
     assert!(!staged_full(&seats, &other(&seats[0].pubkey)));
 }
+
+/// An update at `seq` on `prev` that `by` signed over the cosignature of `cosigner`.
+fn signed(
+    seq: u64,
+    prev: [u8; 32],
+    n: u8,
+    by: &bitcoin::secp256k1::Keypair,
+    cosigner: &bitcoin::secp256k1::Keypair,
+) -> SignedLedgerUpdate {
+    use bitcoin::secp256k1::{Message, Secp256k1};
+    let secp = Secp256k1::new();
+    let sign = |d: [u8; 32], k: &bitcoin::secp256k1::Keypair| {
+        secp.sign_schnorr_no_aux_rand(&Message::from_digest(d), k).serialize()
+    };
+    let mut u = SignedLedgerUpdate {
+        message: vec![0, 1, 2, n],
+        message_type: 1,
+        operator_id: by.public_key(),
+        ledger_id: [3; 32],
+        sequence_number: seq,
+        previous_hash: prev,
+        content_hash: [0; 32],
+        block_height: 100,
+        block_hash: [4; 32],
+        operator_signature: [0; 64],
+        cosignatures: Vec::new(),
+    };
+    u.cosignatures.push(deposits_protocol::types::CosignEntry {
+        cosigner_pubkey: cosigner.public_key(),
+        cosign_signature: sign(u.cosign_digest(&[0; 32]), cosigner),
+        member_ledger_hash: [0; 32],
+    });
+    u.content_hash = u.compute_hash();
+    u.operator_signature = sign(u.operator_digest(), by);
+    u
+}
+
+/// §5 with DEP-06 §What a signature covers: a removal removes a key its proofs convict, and an
+/// `Equivocation` convicts a cosigner only across two parents. A key whose cosignature is on two
+/// drafts of one update is not removed on that; one that cosigned updates on top of two
+/// different updates is.
+#[test]
+fn a_removal_convicts_a_cosigner_only_across_two_parents() {
+    use bitcoin::secp256k1::{Keypair, Secp256k1, SecretKey};
+    let (mut l, r) = ledger(include_str!("vectors/removal_fraud.json"), "removal");
+    let secp = Secp256k1::new();
+    let key = |i: u8| Keypair::from_secret_key(&secp, &SecretKey::from_slice(&[i; 32]).unwrap());
+    let (operator, standby) = (key(41), key(42));
+    // a standby of the vault whose key we hold
+    l.quorum_standbys.last_mut().unwrap().pubkey = standby.public_key();
+    let proof = |a: &SignedLedgerUpdate, b: &SignedLedgerUpdate| {
+        serde_json::json!({
+            "proof_type": "Equivocation",
+            "accused": hex::encode(operator.public_key().serialize()),
+            "ledger_id": hex::encode([3u8; 32]),
+            "evidence": {"Equivocation": {
+                "sequence": a.sequence_number,
+                "update_a_hex": hex::encode(a.tlv_encode()),
+                "update_b_hex": hex::encode(b.tlv_encode()),
+            }},
+        })
+    };
+    let removing = |extra: Value| {
+        let mut proofs = proofs_of(&r);
+        let parsed: FraudProof = serde_json::from_value(extra.clone()).expect("a proof");
+        assert!(parsed.accused_keys().contains(&operator.x_only_public_key().0));
+        proofs.push(extra);
+        let mut o = removal_with(&r, serde_json::to_string(&proofs).unwrap(), false);
+        let LedgerOperation::QuorumRemoval { removed_keys, .. } = &mut o else {
+            unreachable!()
+        };
+        *removed_keys = vec![standby.public_key()];
+        folded(&l, &r, &o)
+    };
+    let (a, b) = (
+        signed(7, [1; 32], 1, &operator, &standby),
+        signed(7, [1; 32], 2, &operator, &standby),
+    );
+    let why = removing(proof(&a, &b)).unwrap_err();
+    assert!(
+        why.starts_with("removal_proofs: no proof convicts the removed key"),
+        "two drafts on one update: {why}"
+    );
+    let (on_a, on_b) = (
+        signed(8, a.chain_hash(), 3, &operator, &standby),
+        signed(8, b.chain_hash(), 4, &operator, &standby),
+    );
+    // convicted: what stops the fold now is the rest of the record, which was made for no
+    // removed key
+    let why = removing(proof(&on_a, &on_b)).unwrap_err();
+    assert!(!why.starts_with("removal_proofs"), "on top of two updates: {why}");
+}

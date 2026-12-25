@@ -698,11 +698,18 @@ impl FraudProof {
 
     /// DEP-03 §Lottery: the x-only keys this proof convicts, from its own evidence: its accused,
     /// plus the signers of the faulty update (non-conforming update or cosignature), the keys that
-    /// signed both updates (equivocation), or the spend's witness signers (unauthorised vault
-    /// spend). A cosigner signed an update only if its cosignature verifies: the operator's
-    /// signature does not cover the pubkey beside it, so a copy of the proof could name an honest
-    /// armer there. An omission or an expiry convicts only its accused. Such keys never win the
-    /// dispute's lottery. Mirrors cl-deposits' `proof-accused-keys`.
+    /// signed both updates where the two extend different updates (equivocation), or the spend's
+    /// witness signers (unauthorised vault spend). A cosigner signed an update only if its
+    /// cosignature verifies: the operator's signature does not cover the pubkey beside it, so a
+    /// copy of the proof could name an honest armer there. An omission or an expiry convicts only
+    /// its accused. Such keys never win the dispute's lottery. Mirrors cl-deposits'
+    /// `proof-accused-keys`.
+    ///
+    /// DEP-06 §What a signature covers, "An `Equivocation` convicts a cosigner only across two
+    /// parents": a member cosigns every draft that chains onto the tip of its copy, and an
+    /// operator may ask for more than one at a sequence (DEP-05 §Cosign Rounds), so the operator
+    /// alone can hold two updates on one parent that honest members cosigned. A copy holds one
+    /// update at a sequence, so cosignatures on updates whose `previous_hash`es differ do convict.
     pub fn accused_keys(&self) -> Vec<bitcoin::secp256k1::XOnlyPublicKey> {
         use crate::TlvDecode;
         fn signers(
@@ -742,8 +749,10 @@ impl FraudProof {
                 ..
             } => {
                 if let (Some(a), Some(b)) = (update(update_a_hex), update(update_b_hex)) {
-                    let b = signers(&b);
-                    out.extend(signers(&a).into_iter().filter(|k| b.contains(k)));
+                    if a.previous_hash != b.previous_hash {
+                        let b = signers(&b);
+                        out.extend(signers(&a).into_iter().filter(|k| b.contains(k)));
+                    }
                 }
             }
             FraudEvidence::UnauthorizedVaultSpend {
@@ -1745,16 +1754,40 @@ pub fn verify_equivocation_rooted(
 ) -> Result<(), String> {
     #[cfg(feature = "twins")]
     let outermost = crate::twins::enter();
-    let plain = verify_equivocation_rooted_plain(proof, history, root);
+    let plain = verify_equivocation_rooted_plain(proof, history, root, &[]);
     #[cfg(feature = "twins")]
     if outermost.is_some() {
         crate::twins::again("verify_equivocation_rooted", Some(proof), true, &crate::twins::verdict(&plain), &|p, m| {
             let _ = (&p, &m);
-            let got = verify_equivocation_rooted_plain(p.unwrap_or(proof), &crate::twins::updates(history, m), root);
+            let got = verify_equivocation_rooted_plain(p.unwrap_or(proof), &crate::twins::updates(history, m), root, &[]);
             crate::twins::verdict(&got)
         });
     }
     plain
+}
+
+/// [`verify_equivocation_rooted`] for a verifier that holds, beside the ledger's chain, updates
+/// the accused signed on this ledger off that chain: `beside`, the updates of the
+/// `Equivocation`s it has already verified. DEP-06 §Acting on a proof, *Two updates at one
+/// sequence*: "an update of an `Equivocation` is bound to the ledger when it follows an update
+/// of the ledger's chain, or an update that an `Equivocation` the verifier has verified shows
+/// the operator signed there". So the proof of the two updates that follow two versions (the
+/// one that convicts whoever cosigned both) reads after the proof of the versions.
+///
+/// An update of `beside` counts only when the accused signed it and it follows, link by link,
+/// an update of `history`. Nothing beside the chain seats an operator: who operates the ledger
+/// is read where the branch leaves `history`. Mirrors cl-deposits' `verify-equivocation`
+/// `:beside`.
+pub fn verify_equivocation_beside(
+    proof: &FraudProof,
+    history: &[crate::types::SignedLedgerUpdate],
+    root: Option<&crate::types::LedgerState>,
+    beside: &[crate::types::SignedLedgerUpdate],
+) -> Result<(), String> {
+    if beside.is_empty() {
+        return verify_equivocation_rooted(proof, history, root);
+    }
+    verify_equivocation_rooted_plain(proof, history, root, beside)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1762,6 +1795,7 @@ fn verify_equivocation_rooted_plain(
     proof: &FraudProof,
     history: &[crate::types::SignedLedgerUpdate],
     root: Option<&crate::types::LedgerState>,
+    beside: &[crate::types::SignedLedgerUpdate],
 ) -> Result<(), String> {
     use crate::tlv::TlvDecode;
 
@@ -1863,6 +1897,29 @@ fn verify_equivocation_rooted_plain(
     //     operator's ledgers X and Y, one relabelled, pass (1)-(7). Each
     //     must be a genesis opening this ledger or follow an update whose
     //     chain reaches that genesis in the ledger's history.
+    //     Or (DEP-06 §Acting on a proof) follow one the accused signed there, by an
+    //     `Equivocation` the verifier verified before: `beside`.
+    let own: std::collections::HashSet<[u8; 32]> =
+        history.iter().map(|u| u.chain_hash()).collect();
+    let off_chain: Vec<crate::types::SignedLedgerUpdate> = beside
+        .iter()
+        .filter(|u| {
+            !own.contains(&u.chain_hash())
+                && same_x(&u.operator_id, &update_a.operator_id)
+                && u.ledger_id == update_a.ledger_id
+                && u.verify_operator_signature().is_ok()
+        })
+        .cloned()
+        .collect();
+    let off: std::collections::HashSet<[u8; 32]> =
+        off_chain.iter().map(|u| u.chain_hash()).collect();
+    let pool: Vec<crate::types::SignedLedgerUpdate>;
+    let history = if off_chain.is_empty() {
+        history
+    } else {
+        pool = history.iter().cloned().chain(off_chain).collect();
+        &pool[..]
+    };
     let index = OperatorIndex::all(history, u64::MAX);
     let bound = index.bound_hashes_rooted(&update_a.ledger_id, root);
     for (name, u) in [("update_a", &update_a), ("update_b", &update_b)] {
@@ -1889,12 +1946,22 @@ fn verify_equivocation_rooted_plain(
                 continue;
             }
             judged.push(u.previous_hash);
+            // Where the update follows the accused's own updates off the chain, the operator
+            // is read at the update of the chain they leave: nothing beside it seats one.
+            let mut parent = u.previous_hash;
+            while off.contains(&parent) {
+                match index.by_hash.get(&parent) {
+                    Some(p) => parent = p.previous_hash,
+                    None => break,
+                }
+            }
             // The checkpoint's own update may be pruned too: following its tip is the state.
-            let state = match (index.by_hash.get(&u.previous_hash).copied(), root) {
+            let state = match (index.by_hash.get(&parent).copied(), root) {
                 (Some(anchor), _) => index.prefix_state(anchor, &update_a.ledger_id, root)?.0,
                 (None, Some(cp))
-                    if cp.chain_tip_hash == u.previous_hash
-                        && cp.sequence + 1 == u.sequence_number =>
+                    if cp.chain_tip_hash == parent
+                        && (parent != u.previous_hash
+                            || cp.sequence + 1 == u.sequence_number) =>
                 {
                     cp.clone()
                 }
@@ -5287,6 +5354,13 @@ pub struct CausalLink {
 /// a test mock). Lookups return `None` for unknown ledger IDs.
 pub trait LedgerProvider {
     fn ledger_history(&self, ledger_id: &str) -> Option<Vec<crate::types::SignedLedgerUpdate>>;
+    /// What the verifier holds beside `ledger_id`'s chain that its operator signed there: the
+    /// updates of the `Equivocation`s it has verified (DEP-06 §Acting on a proof, *Two updates
+    /// at one sequence*). An `Equivocation` whose update follows one of them is bound to the
+    /// ledger ([`verify_equivocation_beside`]).
+    fn ledger_beside(&self, _ledger_id: &str) -> Vec<crate::types::SignedLedgerUpdate> {
+        Vec::new()
+    }
     /// Updates of every fork of `ledger_id` the verifier holds (disputants'
     /// branches). Used where a member's own dispute action matters (DEP-19 §6).
     fn ledger_forks(&self, _ledger_id: &str) -> Vec<crate::types::SignedLedgerUpdate> {
@@ -5623,7 +5697,12 @@ fn verify_fraud_evidence_plain(
                 )
             })?;
             let root = ledgers.ledger_checkpoint(&proof.ledger_id);
-            verify_equivocation_rooted(proof, &accused_history, root.as_ref())?;
+            verify_equivocation_beside(
+                proof,
+                &accused_history,
+                root.as_ref(),
+                &ledgers.ledger_beside(&proof.ledger_id),
+            )?;
         }
         FraudProofType::UnauthorizedVaultSpend => {
             // The reserves tapscript tree is built in deposits-core, so the

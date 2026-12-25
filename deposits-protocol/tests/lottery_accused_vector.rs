@@ -21,6 +21,7 @@ fn lottery_accused_vector() {
     let mut name = String::new();
     let mut fields: std::collections::HashMap<String, String> = Default::default();
     let mut n = 0;
+    let mut superseded = 0;
     for line in text.lines() {
         if line.is_empty() || line.starts_with('#') {
             continue;
@@ -75,6 +76,19 @@ fn lottery_accused_vector() {
                 } else {
                     got.join(" ")
                 };
+                // DEP-06 §What a signature covers (spec 58ceccc): an Equivocation convicts a
+                // cosigner only across two parents. The file's equivocations are of two updates
+                // on one parent and it names their common cosigners, as the rule before did:
+                // the accused alone is convicted now. The file is cl-deposits' to regenerate.
+                if kind == "accused" && one_parent_equivocation(&fields["proof"]) {
+                    let b: FraudBroadcast = serde_json::from_str(&fields["proof"]).unwrap();
+                    let accused = &b.proof.accused[2..];
+                    assert_eq!(got, accused, "{kind} {name}: the operator alone");
+                    assert!(keys(&expect).contains(&got), "{kind} {name}");
+                    superseded += 1;
+                    kind.clear();
+                    continue;
+                }
                 assert_eq!(got, expect, "{kind} {name}");
                 kind.clear();
             }
@@ -84,4 +98,23 @@ fn lottery_accused_vector() {
         }
     }
     assert_eq!(n, 25, "every lottery_accused case ran");
+    assert_eq!(superseded, 2, "the cases the two-parents rule reads otherwise");
+}
+
+/// Whether `proof` (a broadcast's JSON) is an Equivocation whose two updates extend one update.
+fn one_parent_equivocation(proof: &str) -> bool {
+    use deposits_protocol::fraud::FraudEvidence;
+    use deposits_protocol::tlv::TlvDecode;
+    use deposits_protocol::types::SignedLedgerUpdate;
+    let Ok(b) = serde_json::from_str::<FraudBroadcast>(proof) else {
+        return false;
+    };
+    let FraudEvidence::Equivocation { update_a_hex, update_b_hex, .. } = &b.proof.evidence else {
+        return false;
+    };
+    let update = |h: &str| SignedLedgerUpdate::tlv_decode(&hex::decode(h).ok()?).ok();
+    match (update(update_a_hex), update(update_b_hex)) {
+        (Some(a), Some(b)) => a.previous_hash == b.previous_hash,
+        _ => false,
+    }
 }
