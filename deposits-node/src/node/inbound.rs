@@ -3728,6 +3728,11 @@ impl Node {
             // fault in: until now only the dispute and the proofs against the signers'
             // other ledgers went out, and the fault on this ledger was left for each
             // reader to work out (cl-deposits publishes it).
+            // DEP-23 §5: a removal cites its proof, so the one made here is kept as one that
+            // arrived is, once it verifies as any reader's would
+            if node.verify_fraud_broadcast_locally(&ncu).await.is_ok() {
+                remember_broadcast(&ncu);
+            }
             if let Err(e) = node.publish_fraud_proof(&ncu).await {
                 tracing::error!(
                     "Non-conforming-cosig on {}... seq {}: could not publish the proof: {}",

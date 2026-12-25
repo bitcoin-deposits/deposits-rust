@@ -242,6 +242,15 @@ async fn a_member_disputes_arms_and_proves_a_rule_break_off_the_relay() {
             .is_some_and(|g| g.last_valid_seq <= before)
     };
     assert!(until(60, held).await, "no grounds held from before the rule break");
+    // the proof the grounds stand on is at hand for the removal that will cite it (DEP-23 §5),
+    // whether or not the relay hands this node its own proof back
+    let g = crate::node::one_vault::removal_grounds(&m.node.data_dir, &lid).unwrap();
+    assert_eq!(g.proofs.len(), 1);
+    let kept = crate::node::inbound::known_broadcasts_of(&g.proofs);
+    assert!(
+        kept.iter().any(|b| b.proof.ledger_id == lid),
+        "the proof made here is not kept for the removal"
+    );
 
     let mut proved = false;
     for _ in 0..30 {
