@@ -264,7 +264,8 @@ pub(crate) fn valid_steps(
         ledger: Option<Box<Ledger>>,
         todo: std::vec::IntoIter<(usize, &'a U)>,
         acquires: bool,
-        /// The best branch on `u`: whether it carries an acquire and its length; its first step
+        /// The best branch on `u`: whether it carries an acquire (or a vault key's record:
+        /// DEP-23) and its length; its first step
         /// and its last.
         best: Option<((bool, usize), usize, usize)>,
         /// Its place among the updates given that stand beside it: the first wins a tie.
@@ -370,7 +371,15 @@ pub(crate) fn valid_steps(
                 below: at,
                 todo: next(&ledger, Some(u), &u.chain_hash()),
                 ledger: Some(ledger),
-                acquires: matches!(op, LedgerOperation::DisputeAcquire { .. }),
+                // DEP-23 §5, §8.4: a vault key's record stands where the operator's branch
+                // beside it does not, whatever that branch's length (as cl-deposits'
+                // `verified-ledger`)
+                acquires: matches!(
+                    op,
+                    LedgerOperation::DisputeAcquire { .. }
+                        | LedgerOperation::QuorumRemoval { .. }
+                        | LedgerOperation::OperatorSeat { .. }
+                ),
                 best: None,
                 place,
             });

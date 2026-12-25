@@ -222,6 +222,14 @@ async fn a_key_records_the_removal_of_an_operator_that_signed_twice() {
     assert!(w.all_hold(u.chain_hash()).await, "every replica steps back and takes it");
     let spend = w.net.chain.spender(w.vault()).expect("the removal's move is broadcast");
     assert_eq!(spend.output.len(), 7, "the next vault, five stakes, the anchor");
+    // a reader of the whole chain, given both the operator's updates and the removal beside
+    // them at one sequence, reads the removal: a vault key's record stands at a fork
+    let mut read = taken.updates.clone();
+    read.push(twin.updates.last().unwrap().clone());
+    read.push(u.clone());
+    let l = deposits_core::chain::verified_ledger(&read, &w.id).expect("a ledger");
+    assert_eq!(l.state.chain_tip_hash, u.chain_hash());
+    assert!(l.state.vacant.is_some());
 }
 
 /// §5 reason 2, §10. The operator records nothing for the inactivity period. A key attests it
