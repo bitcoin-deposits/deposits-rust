@@ -1392,16 +1392,120 @@ fn grounds_key(data_dir: &std::path::Path, ledger_id: &str) -> String {
     format!("{}|{ledger_id}", data_dir.display())
 }
 
+/// Grounds as they are kept in `<data-dir>/removal_grounds.json`, with the proofs they stand on:
+/// a key that restarts between a fault and its turn still records, and still cites the proof.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct KeptGrounds {
+    ledger_id: String,
+    since: u32,
+    last_valid_seq: u64,
+    held_tip: u64,
+    proofs: Vec<String>,
+    reason: Option<String>,
+    expired: bool,
+    inactive: bool,
+    /// The verified broadcasts whose proofs are `proofs` (JSON, as they are published).
+    broadcasts: Vec<String>,
+}
+
+fn grounds_file(data_dir: &std::path::Path) -> std::path::PathBuf {
+    data_dir.join("removal_grounds.json")
+}
+
+type Pending = std::collections::HashMap<String, RemovalGrounds>;
+
+/// The grounds of every node of this process, those `data_dir` kept on disk read in first.
+fn grounds_of(data_dir: &std::path::Path) -> std::sync::MutexGuard<'static, Pending> {
+    static READ: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<std::path::PathBuf>>> =
+        std::sync::OnceLock::new();
+    let mut pending = pending_removals().lock().unwrap();
+    if !(READ.get_or_init(Default::default).lock().unwrap()).insert(data_dir.to_path_buf()) {
+        return pending;
+    }
+    let Ok(bytes) = std::fs::read(grounds_file(data_dir)) else {
+        return pending;
+    };
+    let kept: Vec<KeptGrounds> = match serde_json::from_slice(&bytes) {
+        Ok(k) => k,
+        Err(e) => {
+            tracing::warn!("{}: not read: {e}", grounds_file(data_dir).display());
+            return pending;
+        }
+    };
+    for k in kept {
+        for b in &k.broadcasts {
+            if let Ok(b) = serde_json::from_str::<deposits_core::fraud::FraudBroadcast>(b) {
+                super::inbound::remember_broadcast(&b);
+            }
+        }
+        let proofs = (k.proofs.iter())
+            .filter_map(|h| hex::decode(h).ok()?.try_into().ok())
+            .collect();
+        pending.entry(grounds_key(data_dir, &k.ledger_id)).or_insert(RemovalGrounds {
+            since: k.since,
+            last_valid_seq: k.last_valid_seq,
+            held_tip: k.held_tip,
+            proofs,
+            reason: k.reason,
+            expired: k.expired,
+            inactive: k.inactive,
+        });
+    }
+    pending
+}
+
+/// Write the grounds `data_dir`'s node holds: none, no file.
+fn keep_grounds(data_dir: &std::path::Path, pending: &Pending) {
+    let prefix = format!("{}|", data_dir.display());
+    let mut kept: Vec<KeptGrounds> = (pending.iter())
+        .filter_map(|(k, g)| {
+            let ledger_id = k.strip_prefix(&prefix)?.to_string();
+            let broadcasts = (g.proofs.iter())
+                .flat_map(|p| super::inbound::known_broadcasts_of(&[*p]).into_iter().take(1))
+                .filter_map(|b| serde_json::to_string(&b).ok())
+                .collect();
+            Some(KeptGrounds {
+                ledger_id,
+                since: g.since,
+                last_valid_seq: g.last_valid_seq,
+                held_tip: g.held_tip,
+                proofs: g.proofs.iter().map(hex::encode).collect(),
+                reason: g.reason.clone(),
+                expired: g.expired,
+                inactive: g.inactive,
+                broadcasts,
+            })
+        })
+        .collect();
+    kept.sort_by(|a, b| a.ledger_id.cmp(&b.ledger_id));
+    let file = grounds_file(data_dir);
+    let done = if kept.is_empty() {
+        match std::fs::remove_file(&file) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
+    } else {
+        let tmp = file.with_extension("json.tmp");
+        serde_json::to_vec(&kept)
+            .map_err(std::io::Error::other)
+            .and_then(|j| std::fs::write(&tmp, j))
+            .and_then(|()| std::fs::rename(&tmp, &file))
+    };
+    if let Err(e) = done {
+        tracing::warn!("{}: not written: {e}", file.display());
+    }
+}
+
 /// The grounds the node at `data_dir` holds for a removal on `ledger_id`.
 pub fn removal_grounds(data_dir: &std::path::Path, ledger_id: &str) -> Option<RemovalGrounds> {
     let key = grounds_key(data_dir, ledger_id);
-    pending_removals().lock().unwrap().get(&key).cloned()
+    grounds_of(data_dir).get(&key).cloned()
 }
 
 /// The ledgers the node at `data_dir` holds grounds on.
 pub fn grounds_held(data_dir: &std::path::Path) -> Vec<String> {
     let prefix = format!("{}|", data_dir.display());
-    (pending_removals().lock().unwrap().keys())
+    (grounds_of(data_dir).keys())
         .filter_map(|k| k.strip_prefix(&prefix).map(str::to_string))
         .collect()
 }
@@ -1409,7 +1513,12 @@ pub fn grounds_held(data_dir: &std::path::Path) -> Vec<String> {
 /// Drop the grounds held on `ledger_id`: a removal was recorded.
 pub fn clear_removal_grounds(data_dir: &std::path::Path, ledger_id: &str) {
     let key = grounds_key(data_dir, ledger_id);
-    pending_removals().lock().unwrap().remove(&key);
+    {
+        let mut pending = grounds_of(data_dir);
+        if pending.remove(&key).is_some() {
+            keep_grounds(data_dir, &pending);
+        }
+    }
     // DEP-06: evidence that arrives after a removal is recorded moves nothing below it
     super::built_on::forget(data_dir, ledger_id);
 }
@@ -1429,7 +1538,7 @@ impl super::Node {
                 a.read().unwrap().next_sequence().saturating_sub(1)
             });
         let key = grounds_key(&self.data_dir, ledger_id);
-        let mut pending = pending_removals().lock().unwrap();
+        let mut pending = grounds_of(&self.data_dir);
         let fresh = !pending.contains_key(&key);
         let g = pending
             .entry(key)
@@ -1456,6 +1565,7 @@ impl super::Node {
             Some("operator_inactive") => g.inactive = true,
             _ => {}
         }
+        keep_grounds(&self.data_dir, &pending);
         if fresh {
             tracing::warn!(
                 "Grounds for a removal on {} (last conforming seq {}{}): no dispute fork under \

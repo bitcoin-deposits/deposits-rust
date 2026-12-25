@@ -210,8 +210,27 @@ async fn a_key_records_the_removal_of_an_operator_that_signed_twice() {
         .hold_removal_grounds_on_proof(&w.id, n - 1, proof.same_fault(), "equivocation")
         .await
         .unwrap();
+    // the grounds and the proof they stand on are on disk: a node started on these files
+    // (here, a copy of them in another directory) holds them as this one does
+    let kept = me.node.data_dir.join("removal_grounds.json");
+    let on_disk: serde_json::Value = serde_json::from_slice(&std::fs::read(&kept).unwrap()).unwrap();
+    let b: deposits_core::fraud::FraudBroadcast =
+        serde_json::from_str(on_disk[0]["broadcasts"][0].as_str().expect("the proof is kept")).unwrap();
+    assert_eq!(b.proof.same_fault(), proof.same_fault());
+    let other = tempfile::tempdir().unwrap();
+    std::fs::copy(&kept, other.path().join("removal_grounds.json")).unwrap();
+    let (mine, read) = (
+        one_vault::removal_grounds(&me.node.data_dir, &w.id).unwrap(),
+        one_vault::removal_grounds(other.path(), &w.id).expect("grounds read from the file"),
+    );
+    assert_eq!(
+        (read.since, read.last_valid_seq, read.held_tip, &read.proofs, &read.reason),
+        (mine.since, mine.last_valid_seq, mine.held_tip, &mine.proofs, &mine.reason)
+    );
+    assert_eq!(read.proofs, vec![proof.same_fault()]);
     w.net.mine(10, &w.nodes());
     let u = me.node.drive_removal(&w.id).await.expect("the removal is recorded");
+    assert!(!kept.exists(), "a recorded removal leaves no grounds on disk");
     let (reason, _, removed) = removal(&u);
     assert_eq!((reason, removed.len()), (Some(1), 0));
     assert_eq!(
