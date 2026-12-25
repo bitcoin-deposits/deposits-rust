@@ -516,3 +516,80 @@ async fn a_key_signs_only_the_removal_that_extends_what_stands() {
     me.node.verify_fraud_grounds(&b, n - 1).await.expect("read after the one below");
     super::one_vault::clear_removal_grounds(&me.node.data_dir, &id);
 }
+
+/// What an operator asks a member to cosign: the tip of `c`, a draft.
+fn draft(c: &Chain, op: &Keypair) -> crate::nostr::LedgerRequest {
+    let u = tip(c);
+    let mut request = super::acquisition_tests::request(
+        "cosign_update",
+        &hex::encode(c.id),
+        serde_json::json!({
+            "sequence_number": u.sequence_number,
+            "cosign_data_hex": hex::encode(u.cosign_data()),
+            "content_hash_hex": hex::encode(u.content_hash),
+            "message_type": u.message_type,
+        }),
+    );
+    request.sender = op.x_only_public_key().0.to_string();
+    request
+}
+
+/// `me` is a member of the quorum of the world's ledger, as a member is: its own ledger
+/// records that it joined, and it holds the operator's.
+fn seated(net: TestNet, me: &TestNode) -> World {
+    use super::verified_inbound_tests as v;
+    let good = v::ledger(&net, &[me.kp, kp(11), kp(12)], 2);
+    let mut own = Chain::open(&me.kp, "bcrt1qown", 0, 0);
+    let joined = LedgerOperation::QuorumJoin {
+        operator_id: good.opener,
+        ledger_id: v::id(&good),
+        membership_expires: 90_000,
+    };
+    own.push(&me.kp, joined, 20, &[]);
+    me.hold(&own);
+    me.hold(&good);
+    let n = good.updates.len() as u64;
+    World { net, op: kp(v::OP), m: [me.kp, kp(11), kp(12)], good, n }
+}
+
+/// DEP-06 §What a signature covers: "A member cosigns every draft that chains onto the tip of
+/// its copy, and an operator may ask for more than one at a sequence (DEP-05 §Cosign Rounds)."
+/// A node that holds its own key does: two drafts at one sequence on one update, and either
+/// again. Once its copy holds an update at that sequence it signs that one there and no other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_member_cosigns_every_draft_on_its_tip() {
+    let net = TestNet::new(H).await;
+    let me = net.node(31).await;
+    let w = seated(net, &me);
+    let (first, second) = (on(&w.good, &w.op, 3, &[]), on(&w.good, &w.op, 9, &[]));
+    for c in [&first, &second, &first] {
+        let (ok, _, why) = me.node.process_cosign_request(&draft(c, &w.op)).await;
+        assert!(ok, "{why:?}");
+    }
+    // its copy takes the first: the other draft is a second update at a sequence it holds
+    let taken = on(&w.good, &w.op, 3, &[&w.m[0], &w.m[1]]);
+    me.hold(&taken);
+    let (ok, _, why) = me.node.process_cosign_request(&draft(&second, &w.op)).await;
+    assert!(!ok, "{why:?}");
+    let (ok, _, why) = me.node.process_cosign_request(&draft(&first, &w.op)).await;
+    assert!(ok, "the update it holds there, again: {why:?}");
+}
+
+/// The same member with its key in a `deposits-signer` process: the signer's record keeps the
+/// highest sequence cosigned for a ledger and refuses that sequence again, whatever is asked
+/// there, the identical draft included. A second draft of one sequence (an operator that
+/// stamps its update with a later block and asks again, DEP-05 §Cosign Rounds) is never
+/// cosigned by this member. PINS WHAT IS, not what DEP-06 describes: see the test above.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_signer_process_cosigns_one_draft_at_a_sequence() {
+    let net = TestNet::new(H).await;
+    let me = net.node_with_signer(31).await;
+    let w = seated(net, &me);
+    let (first, second) = (on(&w.good, &w.op, 3, &[]), on(&w.good, &w.op, 9, &[]));
+    let (ok, _, why) = me.node.process_cosign_request(&draft(&first, &w.op)).await;
+    assert!(ok, "{why:?}");
+    for c in [&second, &first] {
+        let (ok, _, why) = me.node.process_cosign_request(&draft(c, &w.op)).await;
+        assert!(!ok && why.as_deref().is_some_and(|y| y.contains("seq regression")), "{why:?}");
+    }
+}
