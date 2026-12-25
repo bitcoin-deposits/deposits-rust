@@ -1218,6 +1218,12 @@ impl Node {
                     if !self.is_me(&l.operator_key()) {
                         return None;
                     }
+                    // DEP-23: this refresh stages members without a role and rotates a tier
+                    // vault. A one-vault ledger (one whose seat we took, §8.4) is not rotated
+                    // by it.
+                    if l.state.is_one_vault() {
+                        return None;
+                    }
                     let expiry = l.state.quorum_expiry?;
                     if l.state.quorum_state != deposits_core::types::QuorumState::Active {
                         return None;
