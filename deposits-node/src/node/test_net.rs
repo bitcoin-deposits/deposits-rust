@@ -29,6 +29,9 @@ pub(crate) fn alone(name: &str, word: &str) -> std::process::Command {
     let mut c = std::process::Command::new(std::env::current_exe().unwrap());
     c.args([&format!("node::{name}"), "--exact", "--nocapture", "--test-threads=1"]);
     c.env(ALONE, word).stdout(std::process::Stdio::null());
+    // an unoptimised wallet command's future is most of a test thread's 2 MB: with the one-vault node
+    // beside it the courier test overflowed
+    c.env("RUST_MIN_STACK", "8388608");
     c
 }
 
