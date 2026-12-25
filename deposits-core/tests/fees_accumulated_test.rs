@@ -412,3 +412,80 @@ fn a_ledger_over_its_reserves_completes_a_transfer() {
         );
     }
 }
+
+/// A lock of `amount` + `fee` from `source` to `dest`, under `id`.
+fn lock(ledger: &mut Ledger, source: [u8; 16], dest: [u8; 16], id: u8, amount: u64, fee: u64) -> [u8; 32] {
+    let transfer_id = [id; 32];
+    ledger
+        .apply_state_changes(&LedgerOperation::TransferLock {
+            transfer_nonce: [id; 32],
+            source_deposit_id: source,
+            destination_deposit_id: dest,
+            amount,
+            fee,
+            completion_script: "sha256(deadbeef)".to_string(),
+            timeout_height: 900_000,
+            transfer_id,
+            nonce: u64::from(id),
+            expiry: u32::MAX,
+            witness: DescriptorWitness {
+                stack: vec![[0x11u8; 64].to_vec()],
+            },
+            commitment: None,
+        })
+        .unwrap();
+    transfer_id
+}
+
+/// DEP-23 §11 rule 3: under `one-vault-v10` the fee a transfer collects leaves its sender's
+/// balance with the amount (the whole declared fee, the completion naming none). Under the
+/// rulesets before it the fee was booked and left in the balance.
+#[test]
+fn under_one_vault_a_completed_transfers_fee_leaves_the_senders_balance() {
+    for (ruleset, kept) in [("one-vault-v10", 0u64), ("yield-evidence-v9", 777)] {
+        let mut ledger = make_ledger();
+        let source = open_deposit(&mut ledger, "pk(alice)");
+        let dest = open_deposit(&mut ledger, "pk(bob)");
+        credit(&mut ledger, source, 1_000_000, 1);
+        ledger.state.active_ruleset_name = ruleset.to_string();
+        let transfer_id = lock(&mut ledger, source, dest, 0xB1, 100_000, 777);
+        ledger
+            .apply_state_changes(&LedgerOperation::TransferComplete {
+                transfer_id,
+                script_witness: DescriptorWitness {
+                    stack: vec![[0x22u8; 64].to_vec()],
+                },
+                commitment: None,
+                dest_commitment: None,
+            })
+            .unwrap();
+        let src = ledger.state.deposits.get(&source).unwrap();
+        assert_eq!((src.balance, src.locked_balance), (1_000_000 - 100_000 - 777 + kept, 0), "{ruleset}");
+        assert_eq!(ledger.state.deposits.get(&dest).unwrap().balance, 100_000);
+        assert_eq!(ledger.state.fees_accumulated, 777);
+    }
+}
+
+/// DEP-23 §11 rule 3: a failed transfer's fixed fee is capped by the fee its sender declared.
+#[test]
+fn under_one_vault_a_failed_transfers_fixed_fee_is_capped_by_the_declared_fee() {
+    for (ruleset, kept) in [("one-vault-v10", 100u64), ("yield-evidence-v9", 500)] {
+        let mut ledger = make_ledger();
+        let source = open_deposit_fixed_fee(&mut ledger, "pk(alice)", 500);
+        let dest = open_deposit(&mut ledger, "pk(bob)");
+        credit(&mut ledger, source, 1_000_000, 1);
+        ledger.state.active_ruleset_name = ruleset.to_string();
+        let transfer_id = lock(&mut ledger, source, dest, 0xC1, 50_000, 100);
+        ledger
+            .apply_state_changes(&LedgerOperation::TransferFail {
+                transfer_id,
+                block_hash: [0; 32],
+                reason: 1,
+                commitment: None,
+            })
+            .unwrap();
+        let src = ledger.state.deposits.get(&source).unwrap();
+        assert_eq!(ledger.state.fees_accumulated, kept, "{ruleset}");
+        assert_eq!((src.balance, src.locked_balance), (1_000_000 - kept, 0));
+    }
+}

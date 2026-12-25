@@ -62,6 +62,18 @@ pub fn ruleset_yield_evidence(ruleset_name: &str) -> bool {
 /// DEP-23: one multisig vault, removal, succession by draw.
 pub const ONE_VAULT_V10: &str = "one-vault-v10";
 
+/// The fixed fee a failed lock leaves with the operator (DEP-07 §Fee on Failure), taken from
+/// `deposit` once its lock is released. Under DEP-23 §11 it takes no locked money (rule 4) and,
+/// for a transfer, no more than the fee its sender `declared` (rule 3).
+fn fixed_fee_kept(deposit: &super::Deposit, declared: Option<u64>, one_vault: bool) -> u64 {
+    let fixed = deposit.transfer_fees.fixed_msats;
+    if one_vault {
+        fixed.min(deposit.available_balance()).min(declared.unwrap_or(u64::MAX))
+    } else {
+        fixed.min(deposit.balance)
+    }
+}
+
 /// DEP-23: is this one of the one-vault rulesets?
 pub fn ruleset_one_vault(ruleset_name: &str) -> bool {
     ruleset_name == ONE_VAULT_V10
@@ -1393,6 +1405,7 @@ impl LedgerState {
     ) -> crate::DepositsResult<()> {
         use crate::messages::LedgerOperation;
 
+        let one_vault = ruleset_one_vault(&self.active_ruleset_name);
         let next = &mut *self;
         match operation {
             LedgerOperation::LedgerOpen {
@@ -2264,7 +2277,7 @@ impl LedgerState {
                 // saturating_sub guards the edge where balance dipped
                 // below the fixed fee between lock and fail.
                 let before = deposit.balance;
-                let charged = deposit.transfer_fees.fixed_msats.min(deposit.balance);
+                let charged = fixed_fee_kept(deposit, None, one_vault);
                 deposit.balance -= charged;
                 let after = deposit.balance;
                 next.fees_accumulated = next.fees_accumulated.saturating_add(charged);
@@ -2377,7 +2390,7 @@ impl LedgerState {
                         // variable portion is zero. fee_sats was the miner
                         // fee, unrelated to operator revenue.
                         let before = deposit.balance;
-                        let charged = deposit.transfer_fees.fixed_msats.min(deposit.balance);
+                        let charged = fixed_fee_kept(deposit, None, one_vault);
                         deposit.balance -= charged;
                         let after = deposit.balance;
                         next.fees_accumulated = next.fees_accumulated.saturating_add(charged);
@@ -2651,12 +2664,14 @@ impl LedgerState {
                 if let Some(pending) = next.pending_transfers.remove(transfer_id) {
                     let total = pending.total_locked();
                     if let Some(source) = next.deposits.get_mut(&pending.source_deposit_id) {
-                        // Lock released; amount actually left the source.
-                        // Fee is operator income (not tracked as per-deposit
-                        // obligation), so only `amount` comes off source.balance.
+                        // Lock released; amount actually left the source. Under DEP-23 §11
+                        // rule 3 the fee collected leaves the sender's balance with it (the whole
+                        // declared fee: this operation names none); before it the fee was booked
+                        // as operator income and left where it was.
                         source.locked_balance = source.locked_balance.saturating_sub(total);
                         let before = source.balance;
-                        source.balance = source.balance.saturating_sub(pending.amount);
+                        let leaves = if one_vault { total } else { pending.amount };
+                        source.balance = source.balance.saturating_sub(leaves);
                         let after = source.balance;
                         next.add_balance_delta(before, after);
                     }
@@ -2703,7 +2718,7 @@ impl LedgerState {
                         // deposit's current schedule — sufficient for v1.
                         source.locked_balance = source.locked_balance.saturating_sub(total);
                         let before = source.balance;
-                        charged = source.transfer_fees.fixed_msats.min(source.balance);
+                        charged = fixed_fee_kept(source, Some(pending.fee), one_vault);
                         source.balance -= charged;
                         let after = source.balance;
                         next.add_balance_delta(before, after);
