@@ -148,7 +148,11 @@ impl World {
             }
             self.net.mine(1, &self.nodes());
         }
-        panic!("no key took the seat");
+        let mut why = Vec::new();
+        for n in &self.keys {
+            why.push(n.node.take_seat(&self.id).await.err());
+        }
+        panic!("no key took the seat: {why:?}");
     }
 
     /// `winner` stages `key` in `role`, with the consent `key`'s node would give.
