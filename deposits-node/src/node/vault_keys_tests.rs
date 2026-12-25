@@ -31,7 +31,7 @@ async fn ledger() -> (TestNet, Chain, [Keypair; 3], Vec<Keypair>) {
 
 /// A removal nobody would fold (its amounts are nothing), which is enough to ask who may record
 /// and cosign it: those checks come first.
-fn removal() -> LedgerOperation {
+pub(super) fn removal() -> LedgerOperation {
     LedgerOperation::QuorumRemoval {
         reserves_id: String::new(),
         spending_txid: [1; 32],

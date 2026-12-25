@@ -215,14 +215,26 @@ impl LedgerActor {
             match crate::node::one_vault::judge_vault_record(&self.handler, &self.ledger_id, &update)
             {
                 Ok(Some((history, state))) => {
-                    {
+                    let replaced_from = {
                         let mut l = self.ledger.write().unwrap();
+                        // where the replica it makes leaves the one we held: the record's
+                        // sequence, or lower when it stands on a branch we had not taken
+                        let kept: std::collections::HashSet<[u8; 32]> =
+                            history.iter().map(|u| u.chain_hash()).collect();
+                        let from = (l.history.iter())
+                            .find(|u| !kept.contains(&u.chain_hash()))
+                            .map_or(update.sequence_number, |u| u.sequence_number)
+                            .min(update.sequence_number);
+                        if l.verified_checkpoint.as_ref().is_some_and(|cp| cp.seq >= from) {
+                            l.verified_checkpoint = None;
+                        }
                         l.history = history;
                         l.state = state;
                         l.pre_quorum_begin = None;
-                    }
-                    // the chain on disk is replaced from the record's sequence on
-                    self.handler.forget_persisted(&self.ledger_id);
+                        from
+                    };
+                    // the chain on disk is replaced from there on
+                    self.handler.replica_replaced_from(&self.ledger_id, replaced_from);
                     if let Err(e) = self.handler.persist_ledger_to_disk(&self.ledger_id) {
                         tracing::warn!(
                             "LedgerActor[{}…] persist after a vault record at seq {} failed: {}",
@@ -231,7 +243,7 @@ impl LedgerActor {
                             e
                         );
                     }
-                    crate::node::one_vault::clear_removal_grounds(&self.handler.data_dir, &self.ledger_id);
+                    crate::node::one_vault::clear_removal_grounds(self.handler.node_dir(), &self.ledger_id);
                     tracing::info!(
                         "LedgerActor[{}…] took the vault's record at seq {}: the replica follows it",
                         &self.ledger_id[..16.min(self.ledger_id.len())],

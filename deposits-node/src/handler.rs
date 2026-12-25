@@ -3541,6 +3541,79 @@ impl DepositsHandler {
         *entry = (*entry).max(next_seq);
     }
 
+    /// Our copy of `ledger_id` becomes `history` and `state`, which differ from it from
+    /// sequence `from` on: the branch that stands where its operator signed twice
+    /// (`node/built_on.rs`). A second writer beside the ledger's actor, as
+    /// [`Self::apply_updates_to_ledger`] is, and serialized with it the same way: a sync fn
+    /// that holds the write lock throughout and gives way when the copy's tip is no longer
+    /// `tip_before`, the one the branch was read against. Returns what the copy held from
+    /// `from` on.
+    pub(crate) fn replica_takes(
+        &self,
+        ledger_id: &str,
+        from: u64,
+        tip_before: [u8; 32],
+        history: Vec<SignedLedgerUpdate>,
+        state: LedgerState,
+    ) -> Result<Vec<SignedLedgerUpdate>, String> {
+        let arc = (self.ledgers.lock().unwrap().get(ledger_id).cloned())
+            .ok_or("ledger not locally held")?;
+        let left: Vec<SignedLedgerUpdate> = {
+            let mut l = arc.write().unwrap();
+            if l.state.chain_tip_hash != tip_before {
+                return Err("not yet: our replica moved while the branch was read; retry".into());
+            }
+            let left = (l.history.iter())
+                .filter(|u| u.sequence_number >= from)
+                .cloned()
+                .collect();
+            if l.verified_checkpoint.as_ref().is_some_and(|cp| cp.seq >= from) {
+                l.verified_checkpoint = None;
+            }
+            l.history = history;
+            l.state = state;
+            l.pre_quorum_begin = None;
+            left
+        };
+        self.replica_replaced_from(ledger_id, from);
+        if let Err(e) = self.persist_ledger_to_disk(ledger_id) {
+            tracing::warn!(
+                "{}…: persist after taking the standing branch failed: {e}",
+                &ledger_id[..16.min(ledger_id.len())]
+            );
+        }
+        Ok(left)
+    }
+
+    /// The node's own directory, which ours is the `wallet` of (`Node::new`): what the node
+    /// keeps by directory beside its ledgers (removal grounds, what is held beside a ledger)
+    /// is keyed by it.
+    pub(crate) fn node_dir(&self) -> &std::path::Path {
+        match self.data_dir.file_name() {
+            Some(n) if n == "wallet" => self.data_dir.parent().unwrap_or(&self.data_dir),
+            _ => &self.data_dir,
+        }
+    }
+
+    /// Our copy of `ledger_id` was replaced from sequence `from` on (it took the branch that
+    /// stands, DEP-06 §Acting on a proof): the log is rewritten at the next persist, and what
+    /// was noted of the updates that left it is dropped.
+    pub(crate) fn replica_replaced_from(&self, ledger_id: &str, from: u64) {
+        self.forget_persisted(ledger_id);
+        {
+            let mut flagged = self.flagged_non_conforming.lock().unwrap();
+            if let Some(notes) = flagged.get_mut(ledger_id) {
+                notes.retain(|(seq, _)| *seq < from);
+                let notes = notes.clone();
+                self.write_faults(ledger_id, &notes);
+                if notes.is_empty() {
+                    flagged.remove(ledger_id);
+                }
+            }
+        }
+        self.scanned_non_conforming.lock().unwrap().remove(ledger_id);
+    }
+
     /// Forget what was written for `ledger_id`, so its next persist rewrites
     /// the whole file from memory: for a caller that replaced the chain (a
     /// promoted fork, a re-import from genesis) rather than extending it.

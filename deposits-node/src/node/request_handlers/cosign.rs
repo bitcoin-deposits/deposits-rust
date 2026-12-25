@@ -343,6 +343,28 @@ impl Node {
         // from the event store (pure in-memory, no relay I/O) before giving up.
         // This avoids returning "stale" when the event store already has the events
         // but the ledger history hasn't been updated yet.
+        // DEP-23 §5, DEP-06 §Acting on a proof: a removal its recorder asks us to sign is heard
+        // before our copy is asked whether it has reached it: its proofs are judged, and where
+        // the update it extends is the last conforming one on a branch our copy did not take
+        // (after an equivocation, the version that was built on), our copy takes that branch.
+        let heard = match self.removal_asked_by_its_recorder(request) {
+            Some((cosign_data, op)) => {
+                let fields = deposits_core::types::CosignData::parse(&cosign_data)
+                    .expect("parsed by removal_asked_by_its_recorder");
+                if let Err(e) = self.hear_removal(&request.ledger_id, &fields, &op).await {
+                    tracing::warn!(
+                        "Cosign REFUSED for {}... seq {} ({}): {}",
+                        &request.ledger_id[..16.min(request.ledger_id.len())],
+                        sequence_number,
+                        Self::format_op_short(&op),
+                        e
+                    );
+                    return (false, None, Some(format!("Cosign refused: {e}")));
+                }
+                true
+            }
+            None => false,
+        };
         let rule_break = self.handler.flagged_non_conforming(&request.ledger_id);
         {
             let ledgers = self.handler.ledgers.lock().unwrap();
@@ -642,7 +664,7 @@ impl Node {
                 .and_then(|h| hex::decode(h).ok())
                 .and_then(|b| PublicKey::from_slice(&b).ok());
             if let Err(e) = self
-                .check_vault_record(&request.ledger_id, &fields, op, recorder)
+                .check_vault_record(&request.ledger_id, &fields, op, recorder, heard)
                 .await
             {
                 tracing::warn!(
@@ -1779,6 +1801,39 @@ pub(crate) fn check_cosign_header(
 
 /// The recorder a `cosign_update` request names: set for a `QuorumRemoval` and an
 /// `OperatorSeat`, which a key of the vault records (DEP-23 §5, §8.4).
+impl Node {
+    /// The `cosign_data` and operation of a request that is a `QuorumRemoval`'s, asked by the
+    /// key of our copy's vault that it names as its recorder: what [`Node::hear_removal`]
+    /// hears. Anything else is `None`, and is refused where it always was.
+    fn removal_asked_by_its_recorder(
+        &self,
+        request: &crate::nostr::LedgerRequest,
+    ) -> Option<(Vec<u8>, LedgerOperation)> {
+        let recorder = hex::decode(vault_record_request(&request.params)?)
+            .ok()
+            .and_then(|b| PublicKey::from_slice(&b).ok())?;
+        let attestation = (request.subkey_account.as_deref())
+            .zip(request.subkey_attestation.as_deref());
+        if !crate::node::request_auth::speaks_for(&recorder, &request.sender, attestation) {
+            return None;
+        }
+        let vault = (self.handler.ledgers.lock().unwrap().get(&request.ledger_id))
+            .map(|a| a.read().unwrap().state.vault_keys())?;
+        if !crate::node::one_vault::of_party(&vault, &recorder) {
+            return None;
+        }
+        let data = hex::decode(request.params.get("cosign_data_hex")?.as_str()?).ok()?;
+        let fields = deposits_core::types::CosignData::parse(&data).ok()?;
+        if Some(fields.sequence_number)
+            != request.params.get("sequence_number").and_then(|v| v.as_u64())
+        {
+            return None;
+        }
+        let op = LedgerOperation::tlv_decode(fields.message).ok()?;
+        matches!(op, LedgerOperation::QuorumRemoval { .. }).then_some((data, op))
+    }
+}
+
 fn vault_record_request(params: &serde_json::Value) -> Option<&str> {
     params.get("recorder").and_then(|v| v.as_str())
 }

@@ -788,14 +788,25 @@ pub fn judge_vault_record(
     }) {
         return Ok(None);
     }
-    let (history, state) = replica_before(handler, ledger_id, update.sequence_number)?;
-    if state.chain_tip_hash != update.previous_hash {
-        return Err(format!(
-            "it follows {}, our replica holds {} below it",
-            hex8(&update.previous_hash),
-            hex8(&state.chain_tip_hash)
-        ));
-    }
+    let (history, state) = match replica_before(handler, ledger_id, update.sequence_number) {
+        Ok((history, state)) if state.chain_tip_hash == update.previous_hash => (history, state),
+        // DEP-06 §Acting on a proof: a removal that extends a branch of the operator's our
+        // copy did not take (after an equivocation, the one that was built on), which we hold
+        // cosigned and conforming link by link, is judged on the ledger as it stood there
+        held => match super::built_on::branch_to(handler, ledger_id, update) {
+            Ok(on_branch) => on_branch,
+            Err(why) => {
+                return Err(match held {
+                    Ok((_, state)) => format!(
+                        "it follows {}, our replica holds {} below it ({why})",
+                        hex8(&update.previous_hash),
+                        hex8(&state.chain_tip_hash)
+                    ),
+                    Err(e) => e,
+                })
+            }
+        },
+    };
     if !state.is_one_vault() || !of_party(&state.vault_keys(), &update.operator_id) {
         return Err("its recorder holds no key of the vault".into());
     }
@@ -867,8 +878,14 @@ impl super::Node {
         fields: &deposits_core::types::CosignData<'_>,
         op: &LedgerOperation,
         recorder: Option<PublicKey>,
+        heard: bool,
     ) -> Result<(), String> {
         let recorder = recorder.ok_or("no recorder: a vault key records this, and is named")?;
+        // §5, DEP-06 §Acting on a proof: a removal extends the last conforming update by what
+        // we hold after judging the proofs it carries.
+        if !heard && matches!(op, LedgerOperation::QuorumRemoval { .. }) {
+            self.hear_removal(ledger_id, fields, op).await?;
+        }
         let (history, state) = self.replica_before(ledger_id, fields.sequence_number)?;
         if state.chain_tip_hash != fields.previous_hash {
             return Err(format!(
@@ -917,29 +934,11 @@ impl super::Node {
                 if of_party(removed_keys, &recorder) {
                     return Err("the recorder is among the keys the removal removes".into());
                 }
-                // §5 check 1, the evidence: every proof it carries verifies here, by the
-                // verifier a broadcast proof meets.
-                if let Some(text) = removal_proofs {
-                    let proofs: Vec<deposits_core::fraud::FraudProof> =
-                        serde_json::from_str(text)
-                            .map_err(|e| format!("removal_proofs does not decode: {e}"))?;
-                    for proof in proofs {
-                        let kind = format!("{:?}", proof.proof_type);
-                        let broadcast = deposits_core::fraud::FraudBroadcast {
-                            proof,
-                            embedding: None,
-                            causal_chain: Vec::new(),
-                        };
-                        // Judged on the chain the removal extends: what it answers stands
-                        // at or below the update the record follows.
-                        self.verify_fraud_grounds(
-                            &broadcast,
-                            fields.sequence_number.saturating_sub(1),
-                        )
-                        .await
-                            .map_err(|e| format!("a removal's {kind} proof does not verify: {e}"))?;
-                    }
-                }
+                // §5 check 1, the evidence: every proof it carries verified here, by the
+                // verifier a broadcast proof meets, and the update it extends is the last
+                // conforming one by what we hold ([`Self::hear_removal`], above or by our
+                // caller).
+                let _ = removal_proofs;
                 // §5 check 3, a signer's part: we say an operator is absent only of a replica
                 // we hold whole. The heights are the fold's to check.
                 if *vacate_reason == Some(2) {
@@ -1045,6 +1044,77 @@ impl super::Node {
     }
 }
 
+impl super::Node {
+    /// DEP-23 §5 check 1 and DEP-06 §Acting on a proof, for a `QuorumRemoval` we are asked to
+    /// sign: judge the proofs it carries as we would any proof we receive, the lowest
+    /// sequence first, and keep what they show; then hold the removal to the update it may
+    /// extend by what we hold ("a key signs it only when it extends the last conforming update
+    /// by what the key holds after judging those proofs"). Where that update is on a branch
+    /// our copy did not take, or runs past it, our copy takes it. Mirrors cl-deposits'
+    /// `hear-removal-proofs` and `settle-equivocation`.
+    pub(crate) async fn hear_removal(
+        &self,
+        ledger_id: &str,
+        fields: &deposits_core::types::CosignData<'_>,
+        op: &LedgerOperation,
+    ) -> Result<(), String> {
+        use deposits_core::fraud::{FraudBroadcast, FraudEvidence, FraudProof};
+        let LedgerOperation::QuorumRemoval { removal_proofs, .. } = op else {
+            return Ok(());
+        };
+        let anchor = fields.sequence_number.saturating_sub(1);
+        let operator = (self.handler.ledgers.lock().unwrap().get(ledger_id))
+            .and_then(|a| a.read().unwrap().state.seated_operator());
+        let mut took: Option<u64> = None;
+        if let Some(text) = removal_proofs {
+            let mut proofs: Vec<FraudProof> = serde_json::from_str(text)
+                .map_err(|e| format!("removal_proofs does not decode: {e}"))?;
+            proofs.sort_by_key(super::built_on::proof_order);
+            for proof in proofs {
+                let kind = format!("{:?}", proof.proof_type);
+                let broadcast = FraudBroadcast {
+                    proof,
+                    embedding: None,
+                    causal_chain: Vec::new(),
+                };
+                let proof = &broadcast.proof;
+                let twice = matches!(proof.evidence, FraudEvidence::Equivocation { .. })
+                    && proof.ledger_id == ledger_id
+                    && operator
+                        .is_some_and(|o| deposits_core::fraud::accused_is(&proof.accused, &o));
+                // Judged on the chain the removal extends: what it answers stands at or
+                // below the update the record follows.
+                let mut verdict = self.verify_fraud_grounds(&broadcast, anchor).await;
+                if twice && verdict.is_err() {
+                    // one of its updates may follow a branch the relays hold and we do not
+                    self.view_with_relays(ledger_id, None).await?;
+                    verdict = self.verify_fraud_grounds(&broadcast, anchor).await;
+                }
+                verdict.map_err(|e| format!("a removal's {kind} proof does not verify: {e}"))?;
+                if twice {
+                    super::built_on::note_signed_twice(&self.data_dir, ledger_id, proof);
+                }
+                // a faulty update our copy took ends the ledger before it; one no copy took
+                // undoes nothing
+                if let FraudEvidence::NonConformingUpdate {
+                    fault_sequence,
+                    fault_update_hex,
+                    ..
+                } = &proof.evidence
+                {
+                    if proof.ledger_id == ledger_id
+                        && super::built_on::took_fault(&self.handler, ledger_id, fault_update_hex)
+                    {
+                        took = Some(took.map_or(*fault_sequence, |t| t.min(*fault_sequence)));
+                    }
+                }
+            }
+        }
+        self.settle_removal_anchor(ledger_id, anchor, fields.previous_hash, took)
+            .await
+    }
+}
+
 /// How long a signer waits for the relays' answer before it attests an operator absent.
 const ABSENCE_READ: std::time::Duration = std::time::Duration::from_secs(15);
 
@@ -1092,6 +1162,10 @@ pub struct RemovalGrounds {
     pub since: u32,
     /// The ledger's last conforming sequence, as far as the grounds say.
     pub last_valid_seq: u64,
+    /// Our copy's tip when the first grounds were noted. From then on a key applies nothing
+    /// more that the accused operator signs (DEP-06 §Acting on a proof); this replica does
+    /// follow the chain, so what it held then is kept here.
+    pub held_tip: u64,
     /// The verified proofs, each fault once whatever form its proof came in (`same_fault`).
     pub proofs: Vec<[u8; 32]>,
     /// A cause that is no proof (an expired quorum, an absent operator).
@@ -1121,6 +1195,8 @@ pub fn removal_grounds(data_dir: &std::path::Path, ledger_id: &str) -> Option<Re
 pub fn clear_removal_grounds(data_dir: &std::path::Path, ledger_id: &str) {
     let key = grounds_key(data_dir, ledger_id);
     pending_removals().lock().unwrap().remove(&key);
+    // DEP-06: evidence that arrives after a removal is recorded moves nothing below it
+    super::built_on::forget(data_dir, ledger_id);
 }
 
 impl super::Node {
@@ -1133,6 +1209,10 @@ impl super::Node {
         reason: Option<&str>,
     ) {
         let height = self.wallet.get_block_height().unwrap_or(0);
+        let held_tip = (self.handler.ledgers.lock().unwrap().get(ledger_id))
+            .map_or(last_valid_seq, |a| {
+                a.read().unwrap().next_sequence().saturating_sub(1)
+            });
         let key = grounds_key(&self.data_dir, ledger_id);
         let mut pending = pending_removals().lock().unwrap();
         let fresh = !pending.contains_key(&key);
@@ -1141,6 +1221,7 @@ impl super::Node {
             .or_insert_with(|| RemovalGrounds {
                 since: height,
                 last_valid_seq,
+                held_tip,
                 proofs: Vec::new(),
                 reason: None,
             });
