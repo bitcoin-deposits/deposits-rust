@@ -780,6 +780,8 @@ pub struct Node {
     pub(crate) accusations: Mutex<accusations::Accusations>,
     /// Until when the signers of a challenged spend may answer ([`accusations`]).
     pub(crate) answer_by: Mutex<accusations::AnswerBy>,
+    /// The ledgers we were lately accused of not disputing ([`accusations`]).
+    pub(crate) dereliction_answered: Mutex<std::collections::HashMap<String, std::time::Instant>>,
     /// Ledgers whose vault theft we already reported: once each.
     pub(crate) reported_vault_spends: Mutex<std::collections::HashSet<String>>,
     /// Thefts (`ledger:txid`) whose proofs we still owe; persisted with the scan height.

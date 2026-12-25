@@ -1845,23 +1845,7 @@ fn verify_inactive_quorum_member_rooted_plain(
         );
     }
 
-    // The member's own window, from its latest QuorumAddMember at or before the QuorumBegin.
-    let required = chain
-        .iter()
-        .filter(|u| u.sequence_number <= qb.sequence_number)
-        .rev()
-        .find_map(|u| match LedgerOperation::tlv_decode(&u.message) {
-            Ok(LedgerOperation::QuorumAddMember {
-                quorum_member,
-                dispute_response_blocks,
-                ..
-            }) if same_x(&quorum_member, &mk) => Some(dispute_response_blocks),
-            _ => None,
-        })
-        .flatten()
-        .unwrap_or(DEFAULT_DISPUTE_RESPONSE_BLOCKS);
-    // Whoever was shown it first left the accused its time to answer.
-    let required = required.saturating_add(answer_window(original_proof, &chain));
+    let required = member_window(&chain, &mk, qb.sequence_number, original_proof);
     let deadline = vis.block_height.saturating_add(required);
     if active.block_height < deadline {
         return Err(format!(
@@ -1879,7 +1863,6 @@ fn verify_inactive_quorum_member_rooted_plain(
             && u.ledger_id == d_id
             // not in a dispute of an operator before the one this fraud is of
             && (!acquired || u.sequence_number > qb.sequence_number)
-            && u.block_height <= deadline
             && u.verify_operator_signature().is_ok()
             && match LedgerOperation::tlv_decode(&u.message) {
                 Ok(LedgerOperation::DisputeArmed { .. }) => true,
@@ -1890,9 +1873,60 @@ fn verify_inactive_quorum_member_rooted_plain(
             }
     });
     if acted {
-        return Err("the accused disputed within its window".into());
+        return Err("the accused disputed it".into());
     }
     Ok(())
+}
+
+/// The blocks `member` has to act on `original`, a fraud of the ledger of `chain` under the `QuorumBegin`
+/// at `qb_seq`: its own, from its latest `QuorumAddMember` there, and the time whoever is shown such a
+/// proof leaves its accused to answer.
+fn member_window(
+    chain: &[crate::types::SignedLedgerUpdate],
+    member: &bitcoin::secp256k1::PublicKey,
+    qb_seq: u64,
+    original: &FraudProof,
+) -> u32 {
+    use crate::messages::LedgerOperation;
+    use crate::tlv::TlvDecode;
+    chain
+        .iter()
+        .filter(|u| u.sequence_number <= qb_seq)
+        .rev()
+        .find_map(|u| match LedgerOperation::tlv_decode(&u.message) {
+            Ok(LedgerOperation::QuorumAddMember {
+                quorum_member,
+                dispute_response_blocks,
+                ..
+            }) if same_x(&quorum_member, member) => Some(dispute_response_blocks),
+            _ => None,
+        })
+        .flatten()
+        .unwrap_or(DEFAULT_DISPUTE_RESPONSE_BLOCKS)
+        .saturating_add(answer_window(original, chain))
+}
+
+/// DEP-19 §6: the blocks a judge of the dereliction `proof`, valid over `defrauded` (the defrauded
+/// ledger's updates, in order), leaves the accused from when the judge published the fraud and the
+/// disclosure. That the accused had seen them is what the accuser says: it cosigned an update dated
+/// after a height the accuser wrote.
+pub fn dereliction_window(proof: &FraudProof, defrauded: &[crate::types::SignedLedgerUpdate]) -> u32 {
+    use crate::tlv::TlvDecode;
+    let FraudEvidence::DisputeDereliction {
+        original_proof,
+        quorum_begin_update,
+        ..
+    } = &proof.evidence
+    else {
+        return 0;
+    };
+    let qb = hex::decode(quorum_begin_update)
+        .ok()
+        .and_then(|b| crate::types::SignedLedgerUpdate::tlv_decode(&b).ok());
+    match (qb, proof.accused.parse()) {
+        (Some(qb), Ok(mk)) => member_window(defrauded, &mk, qb.sequence_number, original_proof),
+        _ => DEFAULT_DISPUTE_RESPONSE_BLOCKS,
+    }
 }
 
 /// Verify a `QuorumExpired` claim.

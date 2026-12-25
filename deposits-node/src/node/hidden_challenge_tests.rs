@@ -345,7 +345,12 @@ impl Hidden {
             new_outpoint_txid,
             new_outpoint_vout,
             ..
-        } = self.own.ops().pop().unwrap()
+        } = self
+            .own
+            .ops()
+            .into_iter()
+            .rfind(|o| matches!(o, LedgerOperation::QuorumBegin { .. }))
+            .unwrap()
         else {
             unreachable!()
         };
@@ -411,7 +416,12 @@ impl Hidden {
             new_outpoint_txid,
             new_outpoint_vout,
             ..
-        } = self.own.ops().pop().unwrap()
+        } = self
+            .own
+            .ops()
+            .into_iter()
+            .rfind(|o| matches!(o, LedgerOperation::QuorumBegin { .. }))
+            .unwrap()
         else {
             unreachable!()
         };
@@ -733,82 +743,192 @@ fn deposit(seed: u8) -> LedgerOperation {
     }
 }
 
-/// OPEN (docs/ADVERSARIAL.md, "A dispute nobody was shown"): an operator and one member convict the
-/// other members of not having disputed a fraud they were never shown.
+impl Hidden {
+    /// The operator of a second ledger, whose quorum seats the signer, signs an update beside an old one
+    /// and shows it to one member, who signs an entry on it and dates it back. Neither shows anybody
+    /// anything. The proof that the signer, which went on cosigning, did not dispute it.
+    async fn accused_of_idling(&mut self) -> (String, crate::nostr::FraudProofEvent) {
+        self.mine(200);
+        let (op, accuser, third) = (kp(1), kp(31), kp(32));
+        let seats: Vec<_> = [self.signer.kp, accuser, third]
+            .into_iter()
+            .map(|k| (k, "cd".repeat(32)))
+            .collect();
+        let mut d = with_vault(&self.net, &op, "bcrt1qdefrauds", &seats, 9000, RES, COL);
+        let qb = d.updates.last().unwrap().clone();
+        let honest = d.clone();
+        let me = self.signer.kp;
+        let cosign = [&me, &accuser, &third];
+        let step = |c: &Chain, n: u8, h: u32| state(c).fill_balance_commitments_at(deposit(n), h);
+        d.push(&op, step(&d, 99, 1000), 1000, &cosign);
+        let before = d.updates.last().unwrap().clone();
+        d.push(&op, step(&d, 98, 1005), 1005, &cosign);
+        let vis = d.updates.last().unwrap().clone();
+        let judges: Vec<Keypair> = self.judges.iter().map(|j| j.kp).collect();
+        let judges: Vec<&Keypair> = judges.iter().collect();
+        let join = LedgerOperation::QuorumJoin {
+            operator_id: op.public_key(),
+            ledger_id: hex::encode(d.id),
+            membership_expires: 9000,
+        };
+        self.own.push(&me, join, 1001, &judges);
+        self.own.push(&me, step(&self.own, 97, 1200), 1200, &judges);
+        let active = self.own.updates.last().unwrap().clone();
+        for j in &self.judges {
+            j.hold(&self.own);
+        }
+        self.signer.hold(&self.own);
+        self.signer.hold(&d);
+        self.net.chain.fund(self.signer.script(), 60_000_000);
+        for u in d.updates.iter().chain(&self.own.updates[self.own.updates.len() - 2..]) {
+            let n = &self.signer.node.nostr;
+            n.broadcast_ledger_update_at(u, None).await.unwrap();
+        }
+        let mut sib = honest.clone();
+        sib.push(&op, step(&sib, 96, 1000), 1000, &[]);
+        let of = |u: &deposits_core::SignedLedgerUpdate| hex::encode(u.tlv_encode());
+        let fraud = FraudProof {
+            proof_type: FraudProofType::Equivocation,
+            accused: op.public_key().to_string(),
+            ledger_id: hex::encode(d.id),
+            evidence: FraudEvidence::Equivocation {
+                sequence: before.sequence_number,
+                update_a_hex: of(&before),
+                update_b_hex: of(sib.updates.last().unwrap()),
+            },
+        };
+        let mut fork = honest.clone();
+        let whole = FraudBroadcast {
+            embedding: None,
+            causal_chain: vec![],
+            proof: fraud.clone(),
+        };
+        let enter = LedgerOperation::DisputeEnter {
+            last_valid_sequence: qb.sequence_number,
+            reason: "equivocation".into(),
+            anchor_block_hash: None,
+            anchor_block_height: None,
+            fraud_proof_hash: Some(fraud.proof_hash()),
+            fraud_proof: Some(serde_json::to_string(&whole).unwrap()),
+        };
+        fork.push(&accuser, enter, 1001, &[]);
+        let broadcast = deposits_core::fraud::make_dispute_dereliction_proof(
+            &self.signer.pk(),
+            &self.own.id,
+            &fraud,
+            fork.updates.last().unwrap(),
+            &qb,
+            &vis,
+            active.sequence_number,
+        );
+        let event = crate::nostr::FraudProofEvent {
+            broadcast,
+            event_id: "ac".repeat(32),
+            sender: String::new(),
+        };
+        (hex::encode(d.id), event)
+    }
+
+    async fn entries_on(&self, id: &str) -> usize {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let who = self.signer.pk().x_only_public_key().0.serialize();
+        let n = &self.judges[0].node.nostr;
+        let acts = n.fetch_dispute_acts(id, &[who]).await.unwrap();
+        acts.iter().filter(|u| u.operator_id == self.signer.pk()).count()
+    }
+}
+
+/// An operator and one member, who signed a fraud and a dispute of it in secret and dated both back,
+/// convicted the other members of having seen it and sat idle: also one that disputed as soon as it
+/// heard (found 2026-12-17). Each judge publishes both and leaves the accused its window from then;
+/// what it signs in that time answers, whatever height it is at.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "an open finding: it fails"]
 async fn a_dispute_nobody_was_shown_convicts_no_member() {
     let mut w = Hidden::new().await;
-    w.mine(200);
-    let (op, accuser, third) = (kp(1), kp(31), kp(32));
-    let seats: Vec<_> = [w.signer.kp, accuser, third]
-        .into_iter()
-        .map(|k| (k, "cd".repeat(32)))
-        .collect();
-    let mut d = with_vault(&w.net, &op, "bcrt1qdefrauds", &seats, 9000, RES, COL);
-    let qb = d.updates.last().unwrap().clone();
-    let honest = d.clone();
-    let cosign = [&w.signer.kp, &accuser, &third];
-    d.push(&op, state(&d).fill_balance_commitments_at(deposit(99), 1000), 1000, &cosign);
-    let before = d.updates.last().unwrap().clone();
-    d.push(&op, state(&d).fill_balance_commitments_at(deposit(98), 1005), 1005, &cosign);
-    let vis = d.updates.last().unwrap().clone();
-    let judges: Vec<Keypair> = w.judges.iter().map(|j| j.kp).collect();
-    let judges: Vec<&Keypair> = judges.iter().collect();
-    let next = state(&w.own).fill_balance_commitments_at(deposit(97), 1200);
-    let me = w.signer.kp;
-    w.own.push(&me, next, 1200, &judges);
-    let active = w.own.updates.last().unwrap().clone();
-    for j in &w.judges {
-        j.hold(&w.own);
-    }
-    for u in d.updates.iter().chain([&active]) {
-        let n = &w.signer.node.nostr;
-        n.broadcast_ledger_update_at(u, None).await.unwrap();
-    }
-    // a second update beside the first, shown to one member, and that one's entry dated long ago
-    let mut sib = honest.clone();
-    sib.push(&op, state(&sib).fill_balance_commitments_at(deposit(96), 1000), 1000, &[]);
-    let of = |u: &deposits_core::SignedLedgerUpdate| hex::encode(u.tlv_encode());
-    let fraud = FraudProof {
-        proof_type: FraudProofType::Equivocation,
-        accused: op.public_key().to_string(),
-        ledger_id: hex::encode(d.id),
-        evidence: FraudEvidence::Equivocation {
-            sequence: before.sequence_number,
-            update_a_hex: of(&before),
-            update_b_hex: of(sib.updates.last().unwrap()),
-        },
-    };
-    let mut fork = honest.clone();
-    let enter = LedgerOperation::DisputeEnter {
-        last_valid_sequence: qb.sequence_number,
-        reason: "equivocation".into(),
-        anchor_block_hash: None,
-        anchor_block_height: None,
-        fraud_proof_hash: Some(fraud.proof_hash()),
-        fraud_proof: None,
-    };
-    fork.push(&accuser, enter, 1001, &[]);
-    let disclosure = fork.updates.last().unwrap().clone();
-    let broadcast = deposits_core::fraud::make_dispute_dereliction_proof(
-        &w.signer.pk(),
-        &w.own.id,
-        &fraud,
-        &disclosure,
-        &qb,
-        &vis,
-        active.sequence_number,
-    );
-    let p = crate::nostr::FraudProofEvent {
-        broadcast,
-        event_id: "ac".repeat(32),
-        sender: String::new(),
-    };
+    let (d, p) = w.accused_of_idling().await;
+    let tip = w.net.chain.tip();
     for i in 0..3 {
-        w.judged(i, &p).await;
-        assert_eq!(w.refuses(i), None, "judge {i} entered");
+        assert!(w.judged(i, &p).await == Judged::NotYet);
+        assert_eq!((w.until(i), w.refuses(i)), (Some(tip + 144), None));
     }
+    let accuser = kp(31).x_only_public_key().0.serialize();
+    // under the judges' own names: whoever asks for the ledger's updates finds it
+    let all = w.judges[0].node.fetch_settled_updates(&d).await;
+    let by = |u: &deposits_core::SignedLedgerUpdate| {
+        u.operator_id.x_only_public_key().0.serialize() == accuser
+    };
+    assert!(all.iter().any(by), "the judges publish the entry");
+    w.mine(100);
+    // the accused hears of it by the accusation, and disputes the fraud
+    assert_eq!(w.entries_on(&d).await, 0);
+    w.signer.node.judge_fraud_proof(p.clone()).await;
+    assert!(w.entries_on(&d).await > 0);
+    w.mine(50);
+    w.pass().await;
+    for i in 0..3 {
+        assert_eq!(w.refuses(i), None, "judge {i} entered");
+        assert!(w.judged(i, &p).await == Judged::Refused);
+    }
+    // an entry the relays lost goes out again, when its absence is what we are accused of
+    super::test_net::lose(&w.net.relay, |e| e.kind.as_u16() == 9100);
+    assert_eq!(w.entries_on(&d).await, 0);
+    w.signer.node.dereliction_answered.lock().unwrap().clear();
+    w.signer.node.judge_fraud_proof(p.clone()).await;
+    assert!(w.entries_on(&d).await > 0);
+}
+
+/// One that does not dispute it then either is convicted, by judges that heard of it apart, and its
+/// vault is confiscated; another copy of the accusation gives it no more time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_idle_member_is_confiscated_by_judges_that_heard_of_it_apart() {
+    let mut w = Hidden::new().await;
+    let (d, p) = w.accused_of_idling().await;
+    let tip = w.net.chain.tip();
+    assert!(w.judged(0, &p).await == Judged::NotYet);
+    w.mine(60);
+    for i in 0..3 {
+        assert!(w.judged(i, &p).await == Judged::NotYet);
+    }
+    assert_eq!((w.until(0), w.until(1)), (Some(tip + 144), Some(tip + 204)));
+    w.mine(84);
+    w.pass().await;
+    assert!(w.refuses(0).is_some(), "the first has waited");
+    for i in 1..3 {
+        assert_eq!(w.refuses(i), None, "judge {i} entered early");
+    }
+    w.mine(60);
+    w.pass().await;
+    for i in 0..3 {
+        assert!(w.refuses(i).is_some(), "judge {i} did not enter");
+    }
+    assert!(w.confiscation().await);
+    assert_eq!(w.entries_on(&d).await, 0);
+}
+
+/// Judged by one whose window ended before the accused answered, and by two whose had not: the one has
+/// entered, and nothing comes of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_answer_between_two_judges_windows_ends_the_dispute() {
+    let mut w = Hidden::new().await;
+    let (d, p) = w.accused_of_idling().await;
+    assert!(w.judged(0, &p).await == Judged::NotYet);
+    w.mine(60);
+    for i in 1..3 {
+        assert!(w.judged(i, &p).await == Judged::NotYet);
+    }
+    w.mine(84);
+    w.pass().await;
+    assert!(w.refuses(0).is_some());
+    w.signer.node.judge_fraud_proof(p.clone()).await;
+    assert!(w.entries_on(&d).await > 0);
+    w.mine(60);
+    w.pass().await;
+    for i in 0..3 {
+        let e = w.judges[i].node.verify_fraud_grounds(&p.broadcast, u64::MAX).await;
+        assert!(e.clone().is_err_and(|e| e.contains("disputed it")), "{i}: {e:?}");
+        assert_eq!(w.refuses(i).is_some(), i == 0);
+    }
+    assert!(!w.confiscation().await);
 }
 
 /// A member that waits for the answer is not derelict for it: no dereliction is proven on a lapsed

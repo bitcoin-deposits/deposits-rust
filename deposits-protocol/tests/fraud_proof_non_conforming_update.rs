@@ -1412,7 +1412,7 @@ fn a_custodians_quorum_member_can_be_derelict() {
     ));
     assert_eq!(
         judge(&held).unwrap_err(),
-        "the accused disputed within its window"
+        "the accused disputed it"
     );
 }
 
