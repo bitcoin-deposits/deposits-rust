@@ -6046,7 +6046,7 @@ impl NostrTransport {
         mut take: impl FnMut(&Event),
     ) -> Result<bool, Error> {
         const PAGE: usize = 1000;
-        let wait = Some(std::time::Duration::from_secs(20));
+        let wait = std::time::Duration::from_secs(20);
         let mut seen: std::collections::HashSet<EventId> = std::collections::HashSet::new();
         let of = |ops: &[u8]| match ops {
             [] => filter.clone(),
@@ -6063,11 +6063,9 @@ impl NostrTransport {
             if let Some(ts) = until {
                 page = page.until(ts);
             }
-            let fetch = |f: Filter| async move {
-                (self.history_client.fetch_events(vec![f], wait).await)
-                    .map_err(|e| Error::Nostr(format!("Failed to fetch events: {e}")))
-            };
-            let events: Vec<Event> = fetch(page).await?.into_iter().collect();
+            // a page cut short would be taken for the end
+            let fetch = |f: Filter| fetch_eose(&self.history_client, vec![f], wait);
+            let events = fetch(page).await?;
             let Some(oldest) = events.iter().map(|e| e.created_at).min() else {
                 return Ok(whole);
             };
