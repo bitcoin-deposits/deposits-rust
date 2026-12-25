@@ -10,6 +10,20 @@ use crate::{DepositsError, DepositsResult};
 use bitcoin::secp256k1::PublicKey;
 use serde::{Deserialize, Serialize};
 
+thread_local! {
+    static RECORDED_AMOUNTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `f` with every `QuorumRemoval` folded on its recorded amounts: a state that holds no balances
+/// (a custody reading's) cannot work out what the ledger owes, and takes the reserves and collateral a
+/// removal names for the word of the T keys that signed it.
+pub fn with_recorded_amounts<R>(f: impl FnOnce() -> R) -> R {
+    let prev = RECORDED_AMOUNTS.with(|c| c.replace(true));
+    let r = f();
+    RECORDED_AMOUNTS.with(|c| c.set(prev));
+    r
+}
+
 /// Whether `keys` has `key`'s party: by x (DEP-23 §4; DEP-02 "Keys are compared by x"). A header
 /// key's parity byte is under no hash, so who recorded or signed is never asked of 33 bytes.
 fn holds(keys: &[PublicKey], key: &PublicKey) -> bool {
@@ -501,7 +515,7 @@ impl LedgerState {
             );
         }
         let amounts: Vec<u64> = uncredited.iter().map(|(_, a)| *a).collect();
-        let plan = self
+        let mut plan = self
             .removal_plan(
                 self.removal_case(*vacate_reason),
                 &amounts,
@@ -510,6 +524,10 @@ impl LedgerState {
                 None,
             )
             .or_else(|e| fail("removal_amounts", e.to_string()))?;
+        if RECORDED_AMOUNTS.with(|c| c.get()) {
+            plan.reserves_msats = *amount;
+            plan.collateral_msats = *collateral_amount;
+        }
         if (*amount, *collateral_amount) != (plan.reserves_msats, plan.collateral_msats) {
             return fail(
                 "removal_amounts",

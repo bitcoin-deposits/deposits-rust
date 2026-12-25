@@ -21,11 +21,13 @@ const plain = got => {
   assert.ok(Number.isInteger(height) && height > 0, 'a height');
   return rest;
 };
-const TWO = 'two quorums, and the newest updates';
+const TWO = 'every update';
+// What a case expects the page to read: the vector's reading without the lock, which the page asks apart.
+const reading = c => { const { lock, ...want } = c.expect; return want; };
 
 test('custody_read.json', async () => {
   await read(named(TWO), relay([]));   // loads the module
-  assert.equal(cases.length, 19);
+  assert.equal(cases.length, 11);
   for (const c of cases) assert.deepEqual(JSON.parse(custody_case(JSON.stringify(c))), c.expect, c.name);
 });
 
@@ -34,18 +36,22 @@ test('the page reads each of them off a relay', async () => {
     if (c.expect.wants || c.asked.length) continue;
     const { read: got, why } = await read(c, relay(events(c), { cap: 5 }));
     if (c.expect.unread) { assert.equal(got, null, c.name); assert.ok(why, c.name); continue; }
-    const { locks, ...want } = c.expect;
+    const { lock, ...want } = c.expect;
     assert.deepEqual(plain(got), want, c.name);
   }
 });
 
 test('an update a change of custody stands on is asked for by its sequence', async () => {
-  const c = named('the same, asked for and shown');
-  const all = events(c), hidden = all.find(e => e.seq === c.asked[0]);
-  const { read: got } = await read(c, relay(all));
-  assert.deepEqual(plain(got), c.expect);
-  const without = named('the same, asked for and not shown');
-  assert.deepEqual(plain((await read(without, relay(all.filter(e => e !== hidden)))).read), without.expect);
+  // the payment its QuorumRemoval extends is no custody update: the page asks for it by its sequence
+  const c = named("its custody updates, the operator's newest, and the update its removal extends");
+  const { lock, ...want } = c.expect;
+  const { read: got } = await read(c, relay(events(c)));
+  assert.deepEqual(plain(got), want);
+  // and where no relay shows it the removal is left out, and the seated key's quorum stands on nothing
+  const without = named("the same, asked for and not shown: the removal is left out, and the seated key's quorum stands on nothing");
+  const hidden = await read(without, relay(events(without)));
+  assert.equal(hidden.read, null);
+  assert.ok(hidden.why);
 });
 
 test('a flood under the tag changes nothing', async () => {
@@ -64,7 +70,7 @@ test('a flood under the tag changes nothing', async () => {
     const got = await r.fetchEvents(f);
     return f['#t'] ? got : Object.assign(got.filter(e => e !== begun), { whole: got.whole });
   };
-  assert.deepEqual(plain((await read(c, { fetchEvents })).read), c.expect);
+  assert.deepEqual(plain((await read(c, { fetchEvents })).read), reading(c));
 });
 
 test('a relay that does not finish is no reading, and the next one goes on from there', async () => {
@@ -73,10 +79,10 @@ test('a relay that does not finish is no reading, and the next one goes on from 
   assert.equal(cut.read, null);
   assert.match(cut.why, /did not finish/);
   const then = await read(c, relay(all), cut);
-  assert.deepEqual(plain(then.read), c.expect);
+  assert.deepEqual(plain(then.read), reading(c));
   // and a later one asks only for what is new
   const later = relay(all.filter(e => e.created_at > now - 1000 + 20));
-  assert.deepEqual(plain((await read(c, later, then)).read), c.expect);
+  assert.deepEqual(plain((await read(c, later, then)).read), reading(c));
 });
 
 test('an event its sender did not sign is dropped', async () => {

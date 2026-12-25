@@ -150,9 +150,9 @@ impl Custody {
     }
 
     /// The keys to ask for their newest updates, each apart, as JSON: those that send the updates
-    /// of its opener and of each author of a `DisputeAcquire`.
+    /// of its opener and of each author of an `OperatorSeat` (DEP-23 §8.4).
     pub fn custodians(&self) -> String {
-        let of = |s: &&Sent| opens(&s.update, &self.ledger_id) || s.update.message.get(2) == Some(&55);
+        let of = |s: &&Sent| opens(&s.update, &self.ledger_id) || s.update.message.get(2) == Some(&121);
         let authors: BTreeSet<PublicKey> =
             self.read.iter().filter(of).map(|s| party(&s.update.operator_id)).collect();
         let mut keys = BTreeSet::new();
@@ -172,17 +172,23 @@ impl Custody {
     }
 
     /// What it comes to, as JSON: `{wants: [sequence]}`, to be asked for (tag `n`) and taken before
-    /// this is asked again; `{unread: why}`; or `{operator, members, expiry, sequence, height}`.
+    /// this is asked again; `{unread: why}`; or `{operator, members, standbys, expiry, sequence, vacant,
+    /// seated, height}`, `operator` null while the ledger is vacant.
     pub fn read(&mut self) -> String {
         let updates: Vec<SignedLedgerUpdate> = self.read.iter().map(|s| s.update.clone()).collect();
         let v = match custody_of(&updates, &self.ledger_id, &self.asked) {
             Ok(read) => {
-                let members = read.state.quorum_members.iter().map(|m| m.pubkey.to_string());
+                let keys = |ms: &[deposits_core::types::QuorumMember]| -> BTreeSet<String> {
+                    ms.iter().map(|m| m.pubkey.to_string()).collect()
+                };
                 serde_json::json!({
-                    "operator": read.operator().to_string(),
-                    "members": members.collect::<BTreeSet<_>>(),
+                    "operator": read.operator().map(|o| o.to_string()),
+                    "members": keys(&read.state.quorum_members),
+                    "standbys": keys(&read.state.quorum_standbys),
                     "expiry": read.state.quorum_expiry,
                     "sequence": read.state.sequence,
+                    "vacant": read.state.vacant.is_some(),
+                    "seated": read.state.seated.is_some(),
                     "height": read.newest.last().or(read.rows.last()).map(|u| u.block_height),
                 })
             }

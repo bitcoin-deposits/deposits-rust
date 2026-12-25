@@ -2,30 +2,29 @@
 //! ledger", PROPOSED). Of signet's 795,000-update ledger D they are 107; the rest are payments.
 //!
 //! [`crate::chain::verified_ledger`] proves every update from the ledger's start. This proves less:
-//! that each update which seats a quorum, opens a dispute or ends one was written by whoever might,
-//! and cosigned by the quorum in force before it. Two that are neighbours must link by hash. Between
-//! two that are not, the payments are the quorum's word: it cosigned the later one on top of them.
-//! A custody update nobody shows goes unseen, unless the ledger's newest updates carry the signatures
-//! of a quorum this reading does not know, or a member begins a quorum of its own and how it won is
-//! not shown; then there is no reading at all. A change of custody that stands on an update nobody
-//! shows is left out, as the whole-chain reading leaves it out.
+//! that each update which seats a quorum, removes keys or an operator, or seats one (DEP-23) was
+//! written by whoever might, and carries the signatures its kind asks of the quorum or vault in force
+//! before it. Two that are neighbours must link by hash. Between two that are not, the payments are
+//! the quorum's word: it cosigned the later one on top of them. A custody update nobody shows goes
+//! unseen, unless the ledger's newest updates carry the signatures of a quorum this reading does not
+//! know, or a key that is not the operator read begins a quorum and its seat is not shown; then there
+//! is no reading at all. A `QuorumRemoval` that extends an update nobody shows is left out.
 //!
-//! A dispute that ends in no acquire is left out too. The whole-chain reading follows one when it is
-//! longer than the operator's own branch, and then shows the quorum from before the fork.
+//! As cl-deposits' src/custody-read.lisp; vector `custody_read.json`, which it writes.
 
 use crate::acceptance::may_follow;
 use crate::ledger::{Ledger, LedgerRole};
 use crate::messages::LedgerOperation;
 use crate::tlv::TlvDecode;
-use crate::types::{DisputeState, LedgerState, PendingTransfer};
+use crate::types::{LedgerState, PendingTransfer};
 use crate::SignedLedgerUpdate;
 use bitcoin::secp256k1::PublicKey;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// The operations a custody reading asks a relay for, by their discriminants (DEP-04, tag `t`).
-/// `QuorumJoin` is among them because a custodian that has seated no quorum yet may write one, and
-/// up to its `QuorumBegin` every update must link.
-pub const CUSTODY_OPS: [u8; 12] = [1, 12, 43, 44, 45, 46, 54, 55, 56, 57, 60, 106];
+/// `QuorumJoin` is among them because a seated winner that has not rotated yet writes beside them,
+/// and up to its `QuorumBegin` every update must link.
+pub const CUSTODY_OPS: [u8; 9] = [1, 12, 43, 44, 45, 46, 60, 120, 121];
 
 /// How many of a ledger's newest updates are read with them.
 pub const NEWEST: usize = 100;
@@ -46,7 +45,7 @@ pub struct CustodyRead {
     pub rows: Vec<SignedLedgerUpdate>,
     /// Its newest updates that link to each other, oldest first, the last of them its tip as read.
     pub newest: Vec<SignedLedgerUpdate>,
-    /// The sequences asked for and not shown that some member's change of custody claims to stand on.
+    /// The sequences asked for and not shown that some `QuorumRemoval` claims to extend.
     pub unplaced: BTreeSet<u64>,
     /// The state from each sequence on at which the operator or the quorum changed.
     eras: Vec<(u64, LedgerState)>,
@@ -55,7 +54,7 @@ pub struct CustodyRead {
 /// Why there is no custody reading.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Unread {
-    /// These sequences, which custody changes stand on, must be read too: ask for them (tag `n`).
+    /// These sequences, which `QuorumRemoval`s extend, must be read too: ask for them (tag `n`).
     Wants(BTreeSet<u64>),
     Not(String),
 }
@@ -65,7 +64,7 @@ impl std::fmt::Display for Unread {
         match self {
             Unread::Wants(seqs) => write!(
                 f,
-                "a change of custody stands on an update the relays do not show (seq {})",
+                "a QuorumRemoval extends an update the relays do not show (seq {})",
                 seqs.iter()
                     .map(u64::to_string)
                     .collect::<Vec<_>>()
@@ -76,9 +75,15 @@ impl std::fmt::Display for Unread {
     }
 }
 
+/// The operator of a ledger in `state`: none while it is vacant (DEP-23 §7).
+fn operator_of(state: &LedgerState) -> Option<PublicKey> {
+    state.vacant.is_none().then_some(state.parent_pubkey)
+}
+
 impl CustodyRead {
-    pub fn operator(&self) -> PublicKey {
-        self.state.parent_pubkey
+    /// The ledger's operator; `None` while it is vacant.
+    pub fn operator(&self) -> Option<PublicKey> {
+        operator_of(&self.state)
     }
 
     /// The state the update at `seq` was written on, as far as a custody reading knows it.
@@ -106,24 +111,34 @@ struct Row<'a> {
     hash: [u8; 32],
 }
 
+impl Row<'_> {
+    /// A record of the vault's keys, not the operator's (DEP-23 §5, §8.4).
+    fn is_record(&self) -> bool {
+        matches!(
+            self.op,
+            LedgerOperation::QuorumRemoval { .. } | LedgerOperation::OperatorSeat { .. }
+        )
+    }
+}
+
 /// One way a ledger may have gone on from a row: how it ranks beside another, and where it ends.
+/// One with a record of the vault's goes before one without, then the one that reaches higher, as on
+/// the whole chain.
 struct Branch {
-    acquires: bool,
+    records: bool,
     top: u64,
     end: Result<CustodyRead, Unread>,
 }
 
 struct Reader<'a> {
     rows: Vec<Row<'a>>,
-    /// Each author's rows but its `DisputeEnter`s, by sequence.
+    /// Each author's rows but the vault's records, by sequence.
     by_author: HashMap<PublicKey, BTreeMap<u64, Vec<usize>>>,
     by_prev: HashMap<[u8; 32], Vec<usize>>,
+    /// The vault's records, by sequence.
+    records: Vec<usize>,
     /// Every update given, custody or not.
     known: HashMap<[u8; 32], &'a SignedLedgerUpdate>,
-    /// The `DisputeEnter`s a `DisputeAcquire` of the same author follows, by the sequence below.
-    forks: BTreeMap<u64, Vec<usize>>,
-    /// The rows on the way to a `DisputeAcquire`.
-    to_acquire: std::collections::HashSet<usize>,
     /// Every update given of an author, newest first.
     of_author: HashMap<PublicKey, Vec<&'a SignedLedgerUpdate>>,
     /// The sequences already asked for.
@@ -134,6 +149,9 @@ struct Reader<'a> {
 /// ([`CUSTODY_OPS`]), its newest, and those [`Unread::Wants`] asked for, in any order, among whatever
 /// else was published. The caller has checked each ([`SignedLedgerUpdate::verify_authentic`]).
 /// `asked`: the sequences it has asked for already; what they did not show is absent.
+///
+/// A `QuorumRemoval` counts when it extends an update of the ledger that the quorum cosigned, an
+/// `OperatorSeat` when it follows the removal it names.
 ///
 /// Every key is read in its party's one form first ([`crate::acceptance::one_per_update`]): a copy
 /// with a key's parity byte flipped is the update it copies, here as to every reader, also where a
@@ -168,15 +186,15 @@ pub fn custody_of(
         let opens = row.u.operator_id == operator
             && crate::chain::ledger_open_of(std::slice::from_ref(row.u), ledger_id).is_some();
         let mut ledger = genesis.clone();
-        if opens && reader.take(&mut ledger, None, row).is_ok() {
-            keep_best(&mut best, reader.follow(ledger, vec![*i], Vec::new()));
+        if opens && reader.take(&mut ledger, None, row, None).is_ok() {
+            keep_best(&mut best, reader.follow(ledger, vec![*i], Vec::new(), false));
         }
     }
     let read = best.ok_or_else(|| no("its LedgerOpen does not apply"))?.end?;
-    if let Some(u) = reader.begun_without_acquire(&read, &operator) {
+    if let Some(u) = reader.begun_without_seat(&read, &operator) {
         return Err(Unread::Not(format!(
-            "{} of its quorum began a quorum of its own at seq {}, and the relays do not show the \
-             whole of the dispute that let it",
+            "{} of its vault began a quorum of its own at seq {}, and the relays do not show its \
+             OperatorSeat or the QuorumRemoval that seat names",
             &u.operator_id.to_string()[..16],
             u.sequence_number
         )));
@@ -187,7 +205,7 @@ pub fn custody_of(
 fn keep_best(best: &mut Option<Branch>, b: Branch) {
     if best
         .as_ref()
-        .is_none_or(|a| (b.acquires, b.top) > (a.acquires, a.top))
+        .is_none_or(|a| (b.records, b.top) > (a.records, a.top))
     {
         *best = Some(b);
     }
@@ -199,9 +217,8 @@ impl<'a> Reader<'a> {
             rows: Vec::new(),
             by_author: HashMap::new(),
             by_prev: HashMap::new(),
+            records: Vec::new(),
             known: HashMap::new(),
-            forks: BTreeMap::new(),
-            to_acquire: Default::default(),
             asked,
             of_author: HashMap::new(),
         };
@@ -223,60 +240,34 @@ impl<'a> Reader<'a> {
                 continue;
             };
             let i = r.rows.len();
-            if !matches!(op, LedgerOperation::DisputeEnter { .. }) {
+            let row = Row { u, op, hash };
+            if row.is_record() {
+                r.records.push(i);
+            } else {
                 let of = r.by_author.entry(u.operator_id).or_default();
                 of.entry(u.sequence_number).or_default().push(i);
             }
             r.by_prev.entry(u.previous_hash).or_default().push(i);
-            r.rows.push(Row { u, op, hash });
+            r.rows.push(row);
         }
         for of in r.of_author.values_mut() {
             of.sort_by_key(|u| std::cmp::Reverse(u.sequence_number));
         }
-        // a fork that ends in no acquire moves nothing
-        let enters = |row: &Row| matches!(row.op, LedgerOperation::DisputeEnter { .. });
-        let by_hash: HashMap<[u8; 32], Vec<usize>> =
-            r.rows.iter().enumerate().fold(HashMap::new(), |mut m, (i, row)| {
-                m.entry(row.hash).or_insert_with(Vec::new).push(i);
-                m
-            });
-        for (i, row) in r.rows.iter().enumerate() {
-            if !matches!(row.op, LedgerOperation::DisputeAcquire { .. }) {
-                continue;
-            }
-            let mut todo = vec![i];
-            while let Some(i) = todo.pop() {
-                let row = &r.rows[i];
-                if !r.to_acquire.insert(i) {
-                    continue;
-                }
-                if enters(row) {
-                    if let Some(below) = row.u.sequence_number.checked_sub(1) {
-                        r.forks.entry(below).or_default().push(i);
-                    }
-                    continue;
-                }
-                let below = by_hash.get(&row.u.previous_hash).into_iter().flatten();
-                todo.extend(below.filter(|j| {
-                    let b = r.rows[**j].u;
-                    b.operator_id == row.u.operator_id
-                        && b.sequence_number + 1 == row.u.sequence_number
-                }));
-            }
-        }
+        let rows = &r.rows;
+        r.records.sort_by_key(|i| rows[*i].u.sequence_number);
         r
     }
 
-    /// A `QuorumBegin` by someone `read`'s ledger seated, neither its opener nor shown to have
-    /// acquired it before, or whose dispute stands on an update that is not shown: the winner's,
-    /// where the relays hide how it won.
-    fn begun_without_acquire(
+    /// A `QuorumBegin` by a key `read`'s ledger seated that is neither its opener nor shown to have
+    /// taken the seat before: the relays hide its `OperatorSeat`, or the `QuorumRemoval` that seat
+    /// names.
+    fn begun_without_seat(
         &self,
         read: &CustodyRead,
         opener: &PublicKey,
     ) -> Option<&SignedLedgerUpdate> {
         let seated: std::collections::HashSet<PublicKey> = (read.eras.iter())
-            .flat_map(|(_, s)| s.quorum_members.iter().map(|m| m.pubkey))
+            .flat_map(|(_, s)| s.vault_keys())
             .collect();
         let begins = self.rows.iter().filter(|r| {
             matches!(r.op, LedgerOperation::QuorumBegin { .. })
@@ -284,31 +275,35 @@ impl<'a> Reader<'a> {
                 && seated.contains(&r.u.operator_id)
         });
         begins.map(|r| r.u).find(|u| {
-            let unplaced = (self.forks.iter())
-                .filter(|(below, _)| read.unplaced.contains(below) && **below < u.sequence_number)
-                .flat_map(|(_, f)| f)
-                .any(|i| self.rows[*i].u.operator_id == u.operator_id);
-            unplaced || !self.rows.iter().any(|r| {
-                matches!(r.op, LedgerOperation::DisputeAcquire { .. })
-                    && r.u.operator_id == u.operator_id
-                    && r.u.sequence_number < u.sequence_number
+            !read.rows.iter().any(|s| {
+                kind(s) == Some(121)
+                    && s.operator_id == u.operator_id
+                    && s.sequence_number < u.sequence_number
             })
         })
     }
 
-    /// Fold `row` onto `ledger`, if it may be written there.
+    /// Fold `row` onto `ledger`, if it may be written there. `parent`: the update a `QuorumRemoval`
+    /// extends, where that is not the last one folded (a payment since).
     fn take(
         &self,
         ledger: &mut Ledger,
         after: Option<PublicKey>,
         row: &Row,
+        parent: Option<&SignedLedgerUpdate>,
     ) -> Result<(), String> {
-        may_follow(&ledger.state, after, row.u)?;
-        if !ledger.dispute_state_allows(&row.op) {
+        let mut next = ledger.clone();
+        if let Some(parent) = parent {
+            next.state.last_height = next.state.last_height.max(parent.block_height);
+        }
+        may_follow(&next.state, after, row.u)?;
+        if !next.dispute_state_allows(&row.op) {
             return Err("its dispute state does not take it".into());
         }
-        let mut next = ledger.clone();
-        crate::chain::take_step_of(&mut next, row.u, &without_balances(&row.op))?;
+        // no balances here: the amounts a removal records are the word of the T keys that signed it
+        crate::types::with_recorded_amounts(|| {
+            crate::chain::take_step_of(&mut next, row.u, &without_balances(&row.op))
+        })?;
         *ledger = next;
         Ok(())
     }
@@ -319,10 +314,10 @@ impl<'a> Reader<'a> {
         mut ledger: Ledger,
         mut path: Vec<usize>,
         mut eras: Vec<(u64, LedgerState)>,
+        mut records: bool,
     ) -> Branch {
         let mut best: Option<Branch> = None;
         let mut wants: BTreeSet<u64> = BTreeSet::new();
-        let mut acquires = false;
         let fault = loop {
             let at = &self.rows[*path.last().unwrap()];
             let (author, seq) = (at.u.operator_id, at.u.sequence_number);
@@ -330,48 +325,57 @@ impl<'a> Reader<'a> {
                 at.op,
                 LedgerOperation::LedgerOpen { .. }
                     | LedgerOperation::QuorumBegin { .. }
-                    | LedgerOperation::DisputeAcquire { .. }
+                    | LedgerOperation::QuorumRemoval { .. }
+                    | LedgerOperation::OperatorSeat { .. }
                     | LedgerOperation::QuorumUpgrade { .. }
             ) {
                 eras.push((seq, ledger.state.clone()));
             }
-            acquires |= matches!(at.op, LedgerOperation::DisputeAcquire { .. });
-            // A fork, and a custodian until it has seated a quorum, writes alone: each update links.
-            let alone = ledger.state.dispute_state != DisputeState::Normal
-                || ledger.state.awaits_custodian_begin();
+            records |= at.is_record();
+            // A vacant ledger takes a record alone, and a seated winner writes without the members
+            // until it has rotated: each update links.
+            let alone = ledger.state.vacant.is_some() || ledger.state.seated.is_some();
             let (mut next, fault) = self.next(&ledger, at, alone);
-            // Nobody but its author signed these: what else it wrote here is another branch.
+            let among: Vec<usize> = next.iter().map(|(i, _)| *i).collect();
+            // What else was written here is another branch.
             while next.len() > 1 {
                 let (i, after) = next.pop().unwrap();
                 let mut path = path.clone();
                 path.push(i);
-                let b = self.follow(after, path, eras.clone());
+                let b = self.follow(after, path, eras.clone(), records);
                 keep_best(&mut best, b);
             }
             let next = next.pop();
             let until = next.as_ref().map_or(u64::MAX, |(i, _)| {
                 self.rows[*i].u.sequence_number
             });
-            if ledger.state.dispute_state == DisputeState::Normal {
-                for i in self.forks.range(seq..until).flat_map(|(_, f)| f) {
-                    let enter = &self.rows[*i];
-                    match self.stands_on(&ledger, at, enter) {
-                        Stands::Here => {
-                            let mut fork = ledger.clone();
-                            if self.take(&mut fork, Some(author), enter).is_ok() {
-                                let mut path = path.clone();
-                                path.push(*i);
-                                let b = self.follow(fork, path, eras.clone());
-                                if b.acquires {
-                                    keep_best(&mut best, b);
-                                }
-                            }
-                        }
-                        Stands::Unknown => {
-                            wants.insert(enter.u.sequence_number - 1);
-                        }
-                        Stands::Elsewhere => {}
+            // A QuorumRemoval steps back to the last update it takes for conforming: it extends one
+            // of the operator's since this row, a payment as well as a custody update.
+            for r in &self.records {
+                let removal = &self.rows[*r];
+                let below = removal.u.sequence_number.wrapping_sub(1);
+                if !matches!(removal.op, LedgerOperation::QuorumRemoval { .. })
+                    || removal.u.sequence_number == 0
+                    || below < seq
+                    || below >= until
+                    || among.contains(r)
+                {
+                    continue;
+                }
+                match self.extends(&ledger, at, removal) {
+                    Extends::Unknown => {
+                        wants.insert(below);
                     }
+                    Extends::This(parent) => {
+                        let mut after = ledger.clone();
+                        if self.take(&mut after, Some(author), removal, Some(parent)).is_ok() {
+                            let mut path = path.clone();
+                            path.push(*r);
+                            let b = self.follow(after, path, eras.clone(), records);
+                            keep_best(&mut best, b);
+                        }
+                    }
+                    Extends::Another => {}
                 }
             }
             match next {
@@ -387,7 +391,7 @@ impl<'a> Reader<'a> {
             Some(why) => Err(Unread::Not(why)),
             None => end,
         };
-        keep_best(&mut best, Branch { acquires, top, end });
+        keep_best(&mut best, Branch { records, top, end });
         let mut best = best.unwrap();
         let unplaced: BTreeSet<u64> = wants.intersection(self.asked).copied().collect();
         wants.retain(|seq| !self.asked.contains(seq));
@@ -403,43 +407,51 @@ impl<'a> Reader<'a> {
         best
     }
 
-    /// The custody update the author of `at` wrote next, and the state after it; or why that cannot
-    /// be said. One that may not be written there is absent. Several only where the author writes
-    /// `alone`, those on the way to an acquire before any others.
+    /// The custody updates that come next after `at`, each with the state after it; or why that
+    /// cannot be said: the operator's, and a vault key's record that stands on `at` itself. One that
+    /// may not be written there is absent. Several only where the operator writes `alone` or a record
+    /// is among them, the records first.
     fn next(
         &self,
         ledger: &Ledger,
         at: &Row,
         alone: bool,
     ) -> (Vec<(usize, Ledger)>, Option<String>) {
-        let author = at.u.operator_id;
-        let Some(of) = self.by_author.get(&author) else {
-            return (Vec::new(), None);
-        };
         let first = at.u.sequence_number + 1;
-        for (seq, here) in of.range(first..) {
-            if alone && *seq > first {
+        let mut by_seq: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
+        let operator = operator_of(&ledger.state);
+        if let Some(of) = operator.and_then(|o| self.by_author.get(&o)) {
+            for (seq, here) in of.range(first..) {
+                by_seq.entry(*seq).or_default().extend(here);
+            }
+        }
+        for r in &self.records {
+            let row = &self.rows[*r];
+            if row.u.sequence_number == first && row.u.previous_hash == at.hash {
+                by_seq.entry(first).or_default().push(*r);
+            }
+        }
+        for (seq, here) in by_seq {
+            if alone && seq > first {
                 break;
             }
             let mut took: Vec<(usize, Ledger)> = Vec::new();
             for i in here {
-                let row = &self.rows[*i];
-                if *seq == first && row.u.previous_hash != at.hash {
+                let row = &self.rows[i];
+                if seq == first && row.u.previous_hash != at.hash {
                     continue;
                 }
                 let mut after = ledger.clone();
-                if self.take(&mut after, Some(author), row).is_ok() {
-                    took.push((*i, after));
+                if self.take(&mut after, Some(at.u.operator_id), row, None).is_ok() {
+                    took.push((i, after));
                 }
+            }
+            if took.len() > 1 && (alone || took.iter().any(|(i, _)| self.rows[*i].is_record())) {
+                took.sort_by_key(|(i, _)| !self.rows[*i].is_record());
+                return (took, None);
             }
             // One update signed by several majorities has as many hashes: it is the one another
             // stands on, if any is shown.
-            if alone && took.len() > 1 {
-                if took.iter().any(|(i, _)| self.to_acquire.contains(i)) {
-                    took.retain(|(i, _)| self.to_acquire.contains(i));
-                }
-                return (took, None);
-            }
             if took.len() > 1 {
                 let stood_on = |(i, _): &(usize, Ledger)| {
                     let hash = self.rows[*i].hash;
@@ -470,32 +482,30 @@ impl<'a> Reader<'a> {
         (Vec::new(), None)
     }
 
-    /// Whether the fork `enter` opens stands on the ledger as it went on from `at`.
-    fn stands_on(&self, ledger: &Ledger, at: &Row, enter: &Row) -> Stands {
-        let below = enter.u.sequence_number - 1;
-        let seated = ledger.state.disputing_quorum();
-        if !seated.iter().any(|m| m.pubkey == enter.u.operator_id) {
-            return Stands::Elsewhere;
-        }
-        if enter.u.previous_hash == at.hash {
-            return Stands::Here;
-        }
-        let Some(parent) = self.known.get(&enter.u.previous_hash) else {
-            return Stands::Unknown;
+    /// The update the `QuorumRemoval` `removal` extends, when it is one of the ledger as it went on
+    /// from `at` that its quorum cosigned.
+    fn extends(&self, ledger: &Ledger, at: &Row, removal: &Row) -> Extends<'a> {
+        let Some(parent) = self.known.get(&removal.u.previous_hash).copied() else {
+            return Extends::Unknown;
         };
+        if parent.sequence_number + 1 != removal.u.sequence_number {
+            return Extends::Another;
+        }
         let same = parent.sequence_number == at.u.sequence_number
             && parent.content_hash == at.u.content_hash;
-        let later = parent.sequence_number > at.u.sequence_number
-            && parent.operator_id == at.u.operator_id
-            && may_follow(&ledger.state, Some(at.u.operator_id), parent).is_ok();
-        if parent.sequence_number == below && (same || later) {
-            Stands::Here
+        let later = operator_of(&ledger.state).is_some_and(|o| {
+            parent.sequence_number > at.u.sequence_number
+                && parent.operator_id == o
+                && may_follow(&ledger.state, Some(o), parent).is_ok()
+        });
+        if same || later {
+            Extends::This(parent)
         } else {
-            Stands::Elsewhere
+            Extends::Another
         }
     }
 
-    /// The reading that ends with `path`, and the highest sequence its author is seen to reach. Its
+    /// The reading that ends with `path`, and the highest sequence its operator is seen to reach. Its
     /// newest updates must be what the quorum it ends with would have signed.
     fn end(
         &self,
@@ -507,7 +517,9 @@ impl<'a> Reader<'a> {
         let last = at.u.sequence_number;
         let mut newest: Vec<SignedLedgerUpdate> = Vec::new();
         let mut unknown = None;
-        for u in self.of_author.get(&at.u.operator_id).into_iter().flatten() {
+        let operator = operator_of(&ledger.state);
+        let theirs = operator.and_then(|o| self.of_author.get(&o));
+        for u in theirs.into_iter().flatten() {
             if u.sequence_number <= last {
                 break;
             }
@@ -518,7 +530,7 @@ impl<'a> Reader<'a> {
             if !links {
                 continue;
             }
-            match may_follow(&ledger.state, Some(at.u.operator_id), u) {
+            match may_follow(&ledger.state, operator, u) {
                 Ok(()) => newest.push((*u).clone()),
                 // a copy of a seated key's update with its parity byte flipped is no stranger's: absent
                 Err(why)
@@ -562,49 +574,52 @@ impl<'a> Reader<'a> {
     }
 }
 
-enum Stands {
-    Here,
-    /// On an update that is not among those given.
+enum Extends<'a> {
+    This(&'a SignedLedgerUpdate),
+    /// An update that is not among those given.
     Unknown,
-    Elsewhere,
+    Another,
 }
 
 /// Whether `u`, refused on `state`, carries the cosignatures of a quorum that is not `state`'s: a
-/// key not seated, or a majority of the seated after their term (a renewal is missing).
+/// key the vault does not hold, or a majority of the seated after their term (a renewal is missing).
 fn strangers_signed(state: &LedgerState, u: &SignedLedgerUpdate) -> bool {
-    let seated = |k: &PublicKey| state.quorum_members.iter().any(|m| m.pubkey == *k);
+    let vault = state.vault_keys();
     let mut keys: Vec<PublicKey> = u.cosignatures.iter().map(|c| c.cosigner_pubkey).collect();
     keys.sort();
     keys.dedup();
     !keys.is_empty()
-        && (keys.iter().any(|k| !seated(k))
+        && (keys.iter().any(|k| !vault.contains(k))
             || state.quorum_expiry.is_some_and(|e| u.block_height >= e)
                 && keys.len() > state.quorum_members.len() / 2)
 }
 
-/// `op` less what only a state with balances can judge: what a `QuorumBegin` pays out of deposits.
+/// `op` less what only a state with balances can judge: what a `QuorumBegin` pays out of deposits,
+/// and whom a `QuorumRemoval` credits.
 fn without_balances(op: &LedgerOperation) -> LedgerOperation {
     let mut op = op.clone();
-    if let LedgerOperation::QuorumBegin {
-        exit_cutoff_height,
-        exit_outputs,
-        dormancy_outputs,
-        migration_manifest,
-        migration_receiver,
-        migration_vout,
-        splice_in_outpoint,
-        consumed_notice,
-        ..
-    } = &mut op
-    {
-        *exit_cutoff_height = None;
-        exit_outputs.clear();
-        dormancy_outputs.clear();
-        migration_manifest.clear();
-        *migration_receiver = None;
-        *migration_vout = None;
-        *splice_in_outpoint = None;
-        *consumed_notice = None;
+    match &mut op {
+        // the exit cutoff stays: the notice a new key has is counted to it (DEP-23 §4)
+        LedgerOperation::QuorumBegin {
+            exit_outputs,
+            dormancy_outputs,
+            migration_manifest,
+            migration_receiver,
+            migration_vout,
+            splice_in_outpoint,
+            consumed_notice,
+            ..
+        } => {
+            exit_outputs.clear();
+            dormancy_outputs.clear();
+            migration_manifest.clear();
+            *migration_receiver = None;
+            *migration_vout = None;
+            *splice_in_outpoint = None;
+            *consumed_notice = None;
+        }
+        LedgerOperation::QuorumRemoval { uncredited, .. } => uncredited.clear(),
+        _ => {}
     }
     op
 }
@@ -684,7 +699,8 @@ pub fn party(key: &PublicKey) -> PublicKey {
 }
 
 /// The keys that may have written custody updates of the ledger, each as [`party`] gives it, as
-/// `read` (authentic updates) names them: its opener and everyone any of them seated.
+/// `read` (authentic updates) names them: its opener and everyone any of them seated, member or standby
+/// (a key of the vault records a `QuorumRemoval` or an `OperatorSeat`).
 pub fn seated_by<'a>(
     read: impl Iterator<Item = &'a SignedLedgerUpdate>,
     ledger_id: &str,
@@ -699,9 +715,12 @@ pub fn seated_by<'a>(
                 keys.insert(party(&quorum_member));
             }
             Ok(LedgerOperation::QuorumBegin {
-                quorum_members, ..
+                quorum_members,
+                quorum_standbys,
+                ..
             }) => {
-                keys.extend(quorum_members.iter().map(|m| party(&m.pubkey)));
+                let seats = quorum_members.iter().chain(&quorum_standbys);
+                keys.extend(seats.map(|m| party(&m.pubkey)));
             }
             _ => {}
         }
@@ -721,28 +740,28 @@ pub fn vector_result(case: &serde_json::Value) -> serde_json::Value {
     let asked = list("asked").iter().map(|n| n.as_u64().unwrap()).collect();
     match custody_of(&updates, case["ledger_id"].as_str().unwrap(), &asked) {
         Ok(read) => {
-            let keys = read.state.quorum_members.iter().map(|m| m.pubkey.to_string());
-            let keys: BTreeSet<String> = keys.collect();
-            let mut v = serde_json::json!({
-                "operator": read.operator().to_string(),
-                "members": keys,
+            let keys = |ms: &[crate::types::QuorumMember]| -> BTreeSet<String> {
+                ms.iter().map(|m| m.pubkey.to_string()).collect()
+            };
+            let transfer = case["transfer"].as_str().and_then(|h| hex::decode(h).ok());
+            let lock = transfer.and_then(|id| id.try_into().ok()).map(|id| {
+                match lock_of(&read, &updates, &id) {
+                    LockRead::Pending(_) => "pending",
+                    LockRead::Completed(_) => "completed",
+                    LockRead::Failed => "failed",
+                    LockRead::NotShown => "not shown",
+                }
+            });
+            serde_json::json!({
+                "operator": read.operator().map(|o| o.to_string()),
+                "members": keys(&read.state.quorum_members),
+                "standbys": keys(&read.state.quorum_standbys),
                 "expiry": read.state.quorum_expiry,
                 "sequence": read.state.sequence,
-            });
-            let locks = list("locks");
-            if !locks.is_empty() {
-                let is = |h: &serde_json::Value| {
-                    let id = hex::decode(h.as_str().unwrap()).unwrap().try_into().unwrap();
-                    match lock_of(&read, &updates, &id) {
-                        LockRead::Pending(_) => "pending",
-                        LockRead::Completed(_) => "completed",
-                        LockRead::Failed => "failed",
-                        LockRead::NotShown => "not shown",
-                    }
-                };
-                v["locks"] = locks.iter().map(is).collect();
-            }
-            v
+                "vacant": read.state.vacant.is_some(),
+                "seated": read.state.seated.is_some(),
+                "lock": lock,
+            })
         }
         Err(Unread::Wants(seqs)) => serde_json::json!({ "wants": seqs }),
         Err(Unread::Not(_)) => serde_json::json!({ "unread": true }),

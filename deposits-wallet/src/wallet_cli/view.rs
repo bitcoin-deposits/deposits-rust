@@ -546,9 +546,10 @@ impl LedgerView {
                 break;
             }
         }
-        // each possible custodian's newest, from the keys that send its updates
+        // the newest of whoever may operate it (its opener, and each author of an OperatorSeat), from
+        // the keys that send its updates
         let mut authors: Vec<PublicKey> = (c.read.iter())
-            .filter(|s| opens(s, &id) || s.update.message.get(2) == Some(&55))
+            .filter(|s| opens(s, &id) || s.update.message.get(2) == Some(&121))
             .map(|s| party(&s.update.operator_id))
             .collect();
         authors.sort();
@@ -862,8 +863,8 @@ impl LedgerView {
     }
 
     /// Why nothing is paid into the ledger by `what` when `on` (decisions 1 and 2, the user's; see
-    /// [`refuse_flagged_quorum`]): the warnings of the QuorumBegin in force that seat one party twice, the
-    /// custodian's own key, or a seat nobody can show was agreed to. An exit is never refused.
+    /// [`refuse_flagged_quorum`]): the warnings of the QuorumBegin in force of a seat nobody can show
+    /// was agreed to. An exit is never refused.
     pub fn flagged_refusal(&self, what: Paying, on: bool) -> Option<String> {
         use deposits_core::seat_warnings::{seat_warnings, SeatWarningKind as K};
         if !on || what == Paying::Exit {
@@ -876,7 +877,7 @@ impl LedgerView {
             .max()?;
         let flagged: Vec<String> = seat_warnings(&l.history, &self.ledger_id)
             .into_iter()
-            .filter(|w| w.seq == in_force && matches!(w.kind, K::SeatedTwice | K::CustodianSeated | K::Unconsented))
+            .filter(|w| w.seq == in_force && matches!(w.kind, K::Unconsented))
             .map(|w| w.line())
             .collect();
         (!flagged.is_empty()).then(|| {
@@ -892,7 +893,7 @@ impl LedgerView {
     /// wallet warns of in a quorum", [`deposits_core::seat_warnings`]): said, nothing refused.
     pub fn seat_warnings(&self) -> Vec<String> {
         self.verified().map_or_else(Vec::new, |l| {
-            (deposits_core::seat_warnings::seat_warnings(&l.history, &self.ledger_id).iter()).map(|w| w.line_at(Some(self.height()))).collect()
+            (deposits_core::seat_warnings::seat_warnings(&l.history, &self.ledger_id).iter()).map(|w| w.line()).collect()
         })
     }
 
@@ -1316,8 +1317,8 @@ mod tests {
     use super::*;
 
     /// Decisions 1 and 2 (the user's): behind a switch, off until ruled, a view refuses to pay into a
-    /// quorum in force that seats one party twice, the custodian's own key, or a seat nobody consented to;
-    /// an exit is never refused, and winner_strangers stays a warning.
+    /// quorum in force that seats a key nobody can show consented; an exit is never refused. (The
+    /// vector's ledgers are the two-vault rules': of its warnings that one is read, as under DEP-23.)
     #[test]
     fn a_flagged_quorum_is_refused_to_pay_into_only_with_the_switch() {
         use deposits_core::TlvDecode;
@@ -1337,7 +1338,7 @@ mod tests {
         }
         for what in [Paying::Deposit, Paying::Offer, Paying::Invoice] {
             let why = run5.flagged_refusal(what, true).expect("on");
-            assert!(why.contains("seq 13") && why.contains("its own key"), "{why}");
+            assert!(why.contains("seq 13") && why.contains("nobody can show agreed"), "{why}");
         }
         assert_eq!(run5.flagged_refusal(Paying::Exit, true), None, "an exit is still signed");
         let twin = view_of("one party seated twice, 02x and 03x, the second seat never asked");
@@ -1361,7 +1362,9 @@ mod tests {
             let view = LedgerView::of(c["ledger_id"].as_str().unwrap(), &us);
             assert!(view.verified().is_some(), "{}", c["name"]);
             let lines = view.seat_warnings();
-            assert_eq!(lines.len(), c["warnings"].as_array().unwrap().len(), "{}: {lines:?}", c["name"]);
+            let unconsented = |w: &&serde_json::Value| w["kind"] == "unconsented";
+            let want = c["warnings"].as_array().unwrap().iter().filter(unconsented).count();
+            assert_eq!(lines.len(), want, "{}: {lines:?}", c["name"]);
         }
     }
 

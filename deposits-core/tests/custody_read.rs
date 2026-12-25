@@ -111,7 +111,7 @@ fn recorded_ledgers_read_the_same() {
                         let or = |s: String| if s.is_empty() { "-".into() } else { s };
                         println!(
                             "CUSTODY {name} {} {} {} {} {}",
-                            c.operator(),
+                            c.operator().map_or("-".into(), |o| o.to_string()),
                             seats.join(","),
                             c.state.quorum_expiry.map_or("-".into(), |e| e.to_string()),
                             or(c.state.active_ruleset_name.clone()),
@@ -162,13 +162,14 @@ fn recorded_ledgers_read_the_same() {
     println!("{:?}", tally.lock().unwrap());
 }
 
-/// `custody_read.json`, shared with cl-deposits and the spec.
+/// `custody_read.json`, which cl-deposits writes (inspect/gen-custody-read.lisp) of a one-vault ledger
+/// that changed hands.
 #[test]
 fn custody_read_vector() {
     let v: serde_json::Value =
         serde_json::from_str(include_str!("vectors/custody_read.json")).unwrap();
     let cases = v["cases"].as_array().unwrap();
-    assert_eq!(cases.len(), 19);
+    assert_eq!(cases.len(), 11);
     for c in cases {
         assert_eq!(deposits_core::custody_read::vector_result(c), c["expect"], "{}", c["name"]);
         let mut back = c.clone();

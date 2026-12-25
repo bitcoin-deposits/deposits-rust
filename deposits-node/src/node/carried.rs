@@ -126,6 +126,17 @@ fn local_request(
 }
 
 impl Node {
+    /// Why no funding offer is given or cosigned on `ledger_id` now, if it is not (DEP-10 §Offers): its
+    /// quorum's term is over, or it has no operator that may take a payment. (A key that holds grounds
+    /// for a removal of the operator cosigns none either: `process_cosign_offer_request` says so first.)
+    pub(crate) fn offer_term_refusal(&self, ledger_id: &str) -> Option<String> {
+        let height = self.wallet.get_block_height().unwrap_or(0);
+        let ledgers = self.handler.ledgers.lock().unwrap();
+        let state = ledgers.get(ledger_id)?.read().unwrap().state.clone();
+        deposits_core::offer_term::offer_term_refusal_of(&state, height)
+            .map(|why| why.sentence(state.quorum_expiry, height))
+    }
+
     /// [`crate::handler::DepositsHandler::whole_replica`], read off the async threads.
     pub(crate) async fn whole_replica(&self, ledger_id: &str) -> Vec<SignedLedgerUpdate> {
         let (handler, id) = (std::sync::Arc::clone(&self.handler), ledger_id.to_string());

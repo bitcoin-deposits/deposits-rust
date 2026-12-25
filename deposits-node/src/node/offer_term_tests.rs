@@ -1,5 +1,5 @@
-//! DEP-10 §Offers: no funding offer is given, cosigned or taken once its quorum's term is over or its ledger
-//! is in dispute (vector `offer_term.json`, [`deposits_core::offer_term`]). Until 2026-12-23 an operator
+//! DEP-10 §Offers: no funding offer is given, cosigned or taken once its quorum's term is over, nor on a
+//! ledger without an operator (vector `offer_term.json`, [`deposits_core::offer_term`]). Until 2026-12-23 an operator
 //! whose quorum had ended gave one, cosigned by a member of that quorum, and the wallet took it.
 
 use super::request_auth::tests::Quorum;
@@ -91,64 +91,57 @@ async fn no_offer_is_given_or_cosigned_once_its_quorums_term_is_over() {
     );
 }
 
-/// Within its term, while a member's dispute of it stands, the operator gives no offer and no member
-/// cosigns one.
+/// Within its term: a member that holds grounds for a removal of the operator cosigns no offer (DEP-23 §4), and
+/// on a ledger that has no operator nobody gives one (§7).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn no_offer_is_given_while_its_ledger_is_in_dispute() {
-    use deposits_core::messages::LedgerOperation;
+async fn no_offer_is_cosigned_over_a_proof_or_given_on_a_vacant_ledger() {
     let q = Quorum::new().await;
     let base = q.op.ledger(&q.id);
-    let mut fork = super::test_net::Chain::open(&q.op.kp, "bcrt1qopen", 0, 0);
-    fork.id = base.history[0].ledger_id;
-    fork.updates = base.history.clone();
-    let lvs = fork.updates.last().unwrap().sequence_number;
-    let at = q.net.chain.tip();
-    fork.push(
-        &q.ms[0].kp,
-        LedgerOperation::DisputeEnter {
-            last_valid_sequence: lvs,
-            reason: "operator_unresponsive".into(),
-            anchor_block_hash: None,
-            anchor_block_height: None,
-            fraud_proof_hash: None,
-            fraud_proof: None,
-        },
-        at,
-        &[],
-    );
-    let mut forked = base.clone();
-    forked.history = fork.updates.clone();
-    forked.state.dispute_fork_sequence = lvs;
-    let key = format!(
-        "{}_{lvs}_{}",
-        q.id,
-        &hex::encode(q.ms[0].pk().serialize())[..16]
-    );
-    q.op.node
-        .handler
-        .ledgers
-        .lock()
-        .unwrap()
-        .insert(key, std::sync::Arc::new(std::sync::RwLock::new(forked)));
+    let expiry = base.state.quorum_expiry.expect("a quorum with a term");
+    let offer = signed_offer(&q, expiry + 500);
+    let asked = |action: &str, params: serde_json::Value, by: &bitcoin::secp256k1::Keypair| {
+        crate::nostr::LedgerRequest {
+            action: action.into(),
+            ledger_id: q.id.clone(),
+            params,
+            event_id: "23".repeat(32),
+            sender: hex::encode(by.x_only_public_key().0.serialize()),
+            timestamp: 0,
+            gift_wrap_sender: None,
+            subkey_account: None,
+            subkey_attestation: None,
+            addressee: None,
+        }
+    };
+    let m = &q.ms[0];
+    (m.node).note_removal_grounds(&q.id, base.state.sequence, Some([7; 32]), None);
+    let (signed, _, e) = m
+        .node
+        .process_cosign_offer_request(&asked("cosign_offer", offer.clone(), &q.op.kp))
+        .await;
+    let e = e.unwrap_or_default();
+    assert!(!signed && e.contains("we hold grounds for a removal"), "it cosigns none: {e}");
+    super::one_vault::clear_removal_grounds(&m.node.data_dir, &q.id);
+
+    // the ledger left vacant, as a QuorumRemoval that names a vacate_reason leaves it
+    {
+        let ledgers = q.op.node.handler.ledgers.lock().unwrap();
+        let mut l = ledgers.get(&q.id).unwrap().write().unwrap();
+        l.state.vacant = Some(deposits_core::types::Vacancy {
+            seq: base.state.sequence,
+            height: q.net.chain.tip(),
+        });
+    }
     let wanted = serde_json::json!({
         "descriptor": format!("pk({})", kp(99).public_key()), "max_sats": 2000, "min_sats": 1, "blocks_valid": 144,
     });
-    let request = crate::nostr::LedgerRequest {
-        action: "make_offer".into(),
-        ledger_id: q.id.clone(),
-        params: wanted,
-        event_id: "23".repeat(32),
-        sender: hex::encode(kp(99).x_only_public_key().0.serialize()),
-        timestamp: 0,
-        gift_wrap_sender: None,
-        subkey_account: None,
-        subkey_attestation: None,
-        addressee: None,
-    };
-    let (given, _, e) = q.op.node.process_make_offer_request(&request).await;
+    let (given, _, e) =
+        q.op.node
+            .process_make_offer_request(&asked("make_offer", wanted, &kp(99)))
+            .await;
     let e = e.unwrap_or_default();
     assert!(
-        !given && e.contains("in dispute"),
+        !given && e.contains("no operator that may take a payment"),
         "the operator gives none: {e}"
     );
 }

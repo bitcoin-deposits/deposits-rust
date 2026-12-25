@@ -1800,7 +1800,6 @@ impl Node {
             )?;
         }
 
-        let mut window = None;
         // It stands on what we heard. The accused may have entered or armed while we were away: the
         // relays are asked, to the end, before it is convicted of sitting the dispute out.
         if let deposits_core::fraud::FraudEvidence::DisputeDereliction { original_proof, .. } =
@@ -1830,8 +1829,6 @@ impl Node {
                 &authorizer,
             )?;
             self.nobody_unheard(broadcast).await?;
-            let defrauded = provider.ledger_history(&original_proof.ledger_id).unwrap_or_default();
-            window = Some(deposits_core::fraud::dereliction_window(&broadcast.proof, &defrauded));
         }
 
         // WinnerCollateralDeviation's evidence is the on-chain claim TX,
@@ -1989,9 +1986,6 @@ impl Node {
                     && self.verify_fraud_broadcast_locally(broadcast).await.is_ok()
                 {
                     self.answer_accusation(broadcast).await;
-                }
-                if broadcast.proof.accused.parse().is_ok_and(|k| deposits_core::acceptance::same_party(&k, &self.node_id)) {
-                    Box::pin(self.answer_dereliction(broadcast)).await;
                 }
                 return Judged::Done;
             }

@@ -1057,7 +1057,7 @@ pub fn offer_vouched(
     // `tip`, whichever is higher. A dispute that has not ended in an acquire is out of the custody
     // reading: the operator and its members refuse for it, the wallet cannot.
     let height = now.max(tip);
-    if let Some(why) = deposits_core::offer_term::offer_term_refusal_of(&ledger.state, height, false) {
+    if let Some(why) = deposits_core::offer_term::offer_term_refusal_of(&ledger.state, height) {
         return Err(refuse(&why.sentence(ledger.state.quorum_expiry, height)));
     }
     if ledger.state.quorum_members.is_empty() {
