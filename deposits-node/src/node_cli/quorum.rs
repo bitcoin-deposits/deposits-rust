@@ -496,10 +496,24 @@ async fn quorum_add(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut quorum_member_str: Option<String> = None;
     let mut member_ledger_id: Option<String> = None;
     let mut config_args = Vec::new();
+    const OWN_FLAGS: [&str; 6] = [
+        "--min-fee-bps",
+        "--min-fee-fixed",
+        "--max-fee-period",
+        "--membership-until",
+        "--role",
+        "--succession-max-msats",
+    ];
+    let mut own_args: Vec<String> = Vec::new();
 
     let mut i = 0;
     while i < args.len() {
-        if args[i].starts_with("--") {
+        if OWN_FLAGS.contains(&args[i].as_str()) && i + 1 < args.len() {
+            // the update's own terms: not the node's configuration
+            own_args.push(args[i].clone());
+            own_args.push(args[i + 1].clone());
+            i += 1;
+        } else if args[i].starts_with("--") {
             config_args.push(args[i].clone());
             if i + 1 < args.len() && !args[i + 1].starts_with("--") {
                 config_args.push(args[i + 1].clone());
@@ -543,19 +557,19 @@ async fn quorum_add(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     );
 
     // Extract fee limit flags
-    let min_fee_bps: Option<u64> = config_args
+    let min_fee_bps: Option<u64> = own_args
         .windows(2)
         .find(|w| w[0] == "--min-fee-bps")
         .and_then(|w| w[1].parse().ok());
-    let min_fee_fixed: Option<u64> = config_args
+    let min_fee_fixed: Option<u64> = own_args
         .windows(2)
         .find(|w| w[0] == "--min-fee-fixed")
         .and_then(|w| w[1].parse().ok());
-    let max_fee_period: Option<u64> = config_args
+    let max_fee_period: Option<u64> = own_args
         .windows(2)
         .find(|w| w[0] == "--max-fee-period")
         .and_then(|w| w[1].parse().ok());
-    let membership_until: Option<u64> = config_args
+    let membership_until: Option<u64> = own_args
         .windows(2)
         .find(|w| w[0] == "--membership-until")
         .and_then(|w| w[1].parse().ok());
@@ -577,14 +591,14 @@ async fn quorum_add(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         params["membership_until"] = v.into();
     }
     // DEP-23 §2: the seat on a one-vault ledger, and what the key would take over (§8.2)
-    if let Some(w) = config_args.windows(2).find(|w| w[0] == "--role") {
+    if let Some(w) = own_args.windows(2).find(|w| w[0] == "--role") {
         params["role"] = match w[1].as_str() {
             "member" | "0" => 0.into(),
             "standby" | "1" => 1.into(),
             other => return Err(format!("--role is member or standby, not {other}").into()),
         };
     }
-    if let Some(v) = config_args
+    if let Some(v) = own_args
         .windows(2)
         .find(|w| w[0] == "--succession-max-msats")
         .and_then(|w| w[1].parse::<u64>().ok())
