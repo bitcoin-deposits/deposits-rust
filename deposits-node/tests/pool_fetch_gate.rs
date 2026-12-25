@@ -34,7 +34,6 @@ const ALLOWED: &[(&str, &str, &str)] = &[
     ("deposits-nostr/src/lib.rs", "remirror_advertisements", "copies what it finds; a miss is copied next time"),
     ("deposits-nostr/src/lib.rs", "fetch_ledger_advertisement", "discovery: the ledger's relays and fees"),
     ("deposits-nostr/src/lib.rs", "fetch_ledger_advertisement_by", "the operator's newest ad: an older one names an older delegate, who is asked and not trusted"),
-    ("deposits-nostr/src/lib.rs", "fetch_price_and_tip", "a price hint"),
     ("deposits-nostr/src/lib.rs", "fetch_disputes", "a CLI listing"),
     ("deposits-nostr/src/lib.rs", "fetch_ledger_update_by_seq", "finding one is enough; None is asked again"),
     ("deposits-nostr/src/lib.rs", "fetch_challenge_answers", "strangers' answers, bounded and read as far as they come by design (a flood must not hide or hold off the members', which are read whole by name)"),
