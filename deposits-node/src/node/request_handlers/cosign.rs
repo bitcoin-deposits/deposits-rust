@@ -1424,6 +1424,20 @@ impl Node {
         // (DEP-23 §5), and an OperatorSeat follows it: the signer's one-update-per-sequence
         // policy speaks of an operator's updates, so a vault key's record is signed outside it,
         // after the checks above.
+        // DEP-23 §8.4: a staging of a drawn operator that we sign complete is remembered
+        if let (Some(arc), Ok(op)) = (
+            operator_ledger_arc.as_ref(),
+            LedgerOperation::tlv_decode(fields.message),
+        ) {
+            let l = arc.read().unwrap();
+            crate::node::one_vault::note_cosigned_staging(
+                &self.data_dir,
+                &request.ledger_id,
+                &l.state,
+                &op,
+                fields.block_height,
+            );
+        }
         let context = if vault_record.is_some() {
             SignContext::no_ledger(deposits_signer_api::SigPurpose::Bip340Untagged)
         } else {

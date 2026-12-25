@@ -897,6 +897,129 @@ impl super::Node {
     /// What a key of a vault does on its own, one pass: the main loop's periodic step.
     pub(crate) async fn drive_vault_duties(&self) {
         self.drive_removals().await;
+        self.drive_seats().await;
+    }
+
+    /// Our whole copy of `ledger_id` and the state it folds to.
+    pub(crate) fn replica_now(
+        &self,
+        ledger_id: &str,
+    ) -> Result<(Vec<SignedLedgerUpdate>, LedgerState), String> {
+        let next = (self.handler.ledgers.lock().unwrap().get(ledger_id))
+            .map(|a| a.read().unwrap().next_sequence())
+            .ok_or("ledger not locally held")?;
+        one_vault::replica_before(&self.handler, ledger_id, next)
+    }
+
+    /// §8.4: if the current round of `ledger_id`'s succession draws our key, record our
+    /// `OperatorSeat` on its tip. From it we operate the ledger. An error says why the seat
+    /// is not ours to take now.
+    pub(crate) async fn take_seat(&self, ledger_id: &str) -> Result<SignedLedgerUpdate, String> {
+        let (history, state) = self.replica_now(ledger_id)?;
+        let height = self.chain().height()?;
+        let round = self
+            .succession_on(ledger_id, &history, &state, height)?
+            .ok_or("no succession to take a seat in (or the removal's move is not confirmed)")?;
+        let (hash, winner) = round.drawn.ok_or(format!(
+            "round {}'s deciding block (height {}) is not final yet, or draws no key",
+            round.round, round.deciding
+        ))?;
+        if !self.is_me(&winner) {
+            return Err(format!(
+                "round {} draws {}, not us",
+                round.round,
+                hex::encode(&winner.serialize()[..8])
+            ));
+        }
+        let op = LedgerOperation::OperatorSeat {
+            removal_hash: round.removal_hash,
+            deciding_block_hash: hash,
+            deciding_block_height: round.deciding,
+        };
+        let update = self.commit_vault_record(ledger_id, &history, &state, op).await?;
+        tracing::warn!(
+            "we took the seat of {}… in round {} (deciding block {}), at seq {}",
+            &ledger_id[..16.min(ledger_id.len())],
+            round.round,
+            round.deciding,
+            update.sequence_number
+        );
+        Ok(update)
+    }
+
+    /// The watch's step (§8.1, §8.4): take the seat of every ledger whose current round draws
+    /// our key, vacant or left with a winner that was passed over; and give up a seat we were
+    /// passed over in. Nothing is sent to decide it: every key reads the same block of its
+    /// own chain.
+    pub(crate) async fn drive_seats(&self) {
+        let ids: Vec<String> = {
+            let ledgers = self.handler.ledgers.lock().unwrap();
+            ledgers
+                .iter()
+                .filter(|(id, arc)| {
+                    let l = arc.read().unwrap();
+                    id.len() == 64
+                        && l.state.is_one_vault()
+                        && (l.state.vacant.is_some() || l.state.seated.is_some())
+                        && self.vault_key_in(&l.state).is_some()
+                })
+                .map(|(id, _)| id.clone())
+                .collect()
+        };
+        let Ok(height) = self.chain().height() else {
+            return;
+        };
+        for id in ids {
+            let short = &id[..16.min(id.len())];
+            let round = self
+                .replica_now(&id)
+                .and_then(|(history, state)| {
+                    Ok((self.succession_on(&id, &history, &state, height)?, state))
+                });
+            let (round, state) = match round {
+                Ok((Some(r), state)) => (r, state),
+                Ok((None, _)) => continue,
+                Err(e) => {
+                    tracing::debug!("succession of {short}… not read: {e}");
+                    continue;
+                }
+            };
+            // §8.1, §8.5: a seat we were passed over in is ours no more; our key stays in
+            // the vault
+            if let Some(seated) = state.seated.as_ref().filter(|s| self.is_me(&s.key)) {
+                if state.seat_lapse(height).is_some() || round.deciding > seated.height {
+                    self.give_up_seat(&id);
+                }
+            }
+            let Some((_, winner)) = round.drawn else {
+                continue;
+            };
+            // not the seat held already
+            let held = (state.seated.as_ref())
+                .is_some_and(|s| same_party(&s.key, &winner) && s.height == round.deciding);
+            if self.is_me(&winner) && !held {
+                if let Err(e) = self.take_seat(&id).await {
+                    tracing::warn!("seat of {short}… not taken: {e}");
+                }
+            }
+        }
+    }
+
+    /// We were passed over on `ledger_id`: its seat is the next round's, and we operate it no
+    /// more. What we prepared for its rotation is dropped.
+    fn give_up_seat(&self, ledger_id: &str) {
+        let Some(arc) = self.handler.ledgers.lock().unwrap().get(ledger_id).cloned() else {
+            return;
+        };
+        let mut l = arc.write().unwrap();
+        if l.role == deposits_core::ledger::LedgerRole::Operator {
+            l.role = deposits_core::ledger::LedgerRole::Partner;
+            self.handler.pending_rotation_plans.lock().unwrap().remove(ledger_id);
+            tracing::warn!(
+                "we were passed over on {}…: its seat is the next round's, and we operate it no more",
+                &ledger_id[..16.min(ledger_id.len())]
+            );
+        }
     }
 
     /// The watch's step: every pending removal whose turn has come, and every move of a

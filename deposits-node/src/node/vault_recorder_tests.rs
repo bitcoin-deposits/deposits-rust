@@ -3,7 +3,7 @@
 //! cosign it and sign its move, and every replica takes it. The flows are those of
 //! cl-deposits' gates `inspect/onevault-node-test.lisp` and `removal-grounds-test.lisp`.
 
-use super::acquisition_tests::{kp, with_vault};
+use super::acquisition_tests::kp;
 use super::batch_rules_tests::open;
 use super::built_on;
 use super::named_dispute_tests::state;
@@ -37,6 +37,38 @@ fn on(c: &Chain, by: &Keypair, seed: u8, height: u32, cosigners: &[&Keypair]) ->
     c
 }
 
+/// [`with_vault`], each member having named what it would take over (§8.2): enough for this
+/// vault, so all three can be drawn.
+fn vault_of_successors(net: &TestNet, by: &Keypair, name: &str, members: &[(Keypair, String)]) -> Chain {
+    use super::acquisition_tests::{add, begin, stage_standbys};
+    use super::acquisition_tests::VaultSpec;
+    use deposits_core::messages::QuorumMemberRef;
+    let mut c = Chain::open(by, name, RES, COL);
+    for (m, lid) in members {
+        let mut op = add(&c, by, m, lid, None);
+        if let LedgerOperation::QuorumAddMember { succession_max_msats, .. } = &mut op {
+            *succession_max_msats = Some(10 * RES);
+        }
+        c.push(by, op, 20, &[]);
+    }
+    stage_standbys(&mut c, by, members.len(), 20, &[]);
+    let spec = VaultSpec {
+        members: members.iter().map(|(m, _)| m.public_key().to_string()).collect(),
+        quorum_expiry: EXPIRY,
+        ledger_hash: hex::encode(c.tip()),
+        protocol_version: deposits_core::ruleset::CURRENT.into(),
+    };
+    let out = spec.output(&by.public_key(), bitcoin::Network::Regtest).unwrap();
+    let vault = net.chain.fund(out.script_pubkey(), (RES + COL) / 1000);
+    let refs = (members.iter())
+        .map(|(m, l)| QuorumMemberRef::new(m.public_key(), l.clone()))
+        .collect();
+    let op = begin(out.address.to_string(), vault, &spec, refs, RES, COL);
+    let signers: Vec<&Keypair> = members.iter().map(|(m, _)| m).collect();
+    c.push(by, op, 21, &signers);
+    c
+}
+
 pub(super) async fn world() -> World {
     let net = TestNet::new(H).await;
     let op = kp(OP);
@@ -57,7 +89,7 @@ pub(super) async fn world() -> World {
         seats.push((node.kp, hex::encode(own.id)));
         m.push(node);
     }
-    let c = with_vault(&net, &op, name, &seats, EXPIRY, RES, COL);
+    let c = vault_of_successors(&net, &op, name, &seats);
     let keys: Vec<&Keypair> = seats.iter().map(|(k, _)| k).collect();
     let c = on(&c, &op, 1, H, &keys[..2]);
     let good = on(&c, &op, 2, H, &keys[..2]);
@@ -216,4 +248,121 @@ async fn a_key_records_the_removal_of_an_operator_that_went_silent() {
     assert!(u.block_height >= H + deposits_core::onevault::INACTIVITY_BLOCKS);
     assert!(w.all_hold(u.chain_hash()).await);
     assert!(w.net.chain.spender(w.vault()).is_some(), "its move is broadcast");
+}
+
+impl World {
+    /// Vacate the ledger: its quorum lapses, `m[0]` records the removal, every copy takes it.
+    async fn vacated(&self) -> SignedLedgerUpdate {
+        let me = &self.m[0];
+        self.net.mine(EXPIRY - H + 1, &self.nodes());
+        me.node.note_absent_operators();
+        self.net.mine(10, &self.nodes());
+        let u = me.node.drive_removal(&self.id).await.expect("the removal is recorded");
+        assert!(self.all_hold(u.chain_hash()).await);
+        u
+    }
+
+    /// The node that holds `key`, if one of ours does.
+    fn holder(&self, key: &bitcoin::secp256k1::PublicKey) -> Option<&TestNode> {
+        (self.m.iter()).find(|n| deposits_core::acceptance::same_party(&n.pk(), key))
+    }
+}
+
+/// §8. The ledger is vacant and its removal's move confirmed: every key reads the deciding
+/// block of its own chain and the one it draws records `OperatorSeat`, which the others
+/// cosign only for that key and that block. A winner that stages nothing is passed over at
+/// `D + s` (so is a key nobody runs), and the next round's winner takes the seat from it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_drawn_key_takes_the_seat_and_a_passed_over_one_loses_it() {
+    let w = world().await;
+    let removal = w.vacated().await;
+    let s = deposits_core::onevault::SUCCESSION_BLOCKS;
+    let chain = w.m[0].node.chain();
+    // before the move confirms there is no round to read
+    let (history, st) = w.m[0].node.replica_now(&w.id).unwrap();
+    assert_eq!(w.m[0].node.succession_on(&w.id, &history, &st, chain.height().unwrap()), Ok(None));
+    assert!(w.m[0].node.take_seat(&w.id).await.is_err());
+    w.net.mine(1, &w.nodes());
+    let moved = chain.height().unwrap();
+    let mut seats: Vec<(u32, bitcoin::secp256k1::PublicKey)> = Vec::new();
+    let mut last_round = 0;
+    for _ in 0..40 {
+        if seats.len() == 2 {
+            break;
+        }
+        let height = chain.height().unwrap();
+        let (history, st) = w.m[0].node.replica_now(&w.id).unwrap();
+        let round = (w.m[0].node.succession_on(&w.id, &history, &st, height).unwrap())
+            .expect("a succession is under way");
+        assert_eq!(round.removal_hash, removal.content_hash);
+        if round.round == 1 {
+            assert_eq!(round.deciding, moved + chain.final_depth(), "D_1 = h + final_depth");
+        }
+        assert!(round.round >= last_round);
+        last_round = round.round;
+        let Some((hash, winner)) = round.drawn else {
+            // the deciding block is not final yet
+            w.net.mine(1, &w.nodes());
+            continue;
+        };
+        assert_eq!(Some(hash), chain.block_hash(round.deciding).unwrap());
+        let drawn = w.holder(&winner).expect("every candidate is a key of ours");
+        if (st.seated.as_ref()).is_some_and(|x| x.height == round.deciding) {
+            // its seat is taken and it stages nothing: passed over at D + s
+            w.net.mine(s, &w.nodes());
+            continue;
+        }
+        // a key the block does not draw takes no seat, and none signs one for it
+        let other = w.m.iter().find(|n| n.pk() != drawn.pk()).unwrap();
+        let e = other.node.take_seat(&w.id).await.unwrap_err();
+        assert!(e.contains("not us"), "{e}");
+        if seats.is_empty() {
+            let op = LedgerOperation::OperatorSeat {
+                removal_hash: round.removal_hash,
+                deciding_block_hash: hash,
+                deciding_block_height: round.deciding,
+            };
+            let e = other.node.commit_vault_record(&w.id, &history, &st, op).await.unwrap_err();
+            assert!(e.starts_with("0 of the 2 other signatures"), "{e}");
+            assert_eq!(drawn.ledger(&w.id).state.chain_tip_hash, st.chain_tip_hash);
+        }
+        // the watch's step, on every node: only the drawn one records
+        for n in &w.m {
+            n.node.drive_vault_duties().await;
+        }
+        let l = drawn.ledger(&w.id);
+        let u = l.history.last().unwrap().clone();
+        assert!(
+            matches!(
+                LedgerOperation::tlv_decode(&u.message).unwrap(),
+                LedgerOperation::OperatorSeat { deciding_block_height, .. }
+                    if deciding_block_height == round.deciding
+            ),
+            "round {}: the drawn key's seat is the tip",
+            round.round
+        );
+        assert_eq!(u.operator_id, drawn.pk());
+        assert_eq!(u.cosignatures.len(), 3);
+        assert!(w.all_hold(u.chain_hash()).await, "every replica takes the seat");
+        assert!(l.state.vacant.is_none());
+        assert_eq!(l.state.seated.as_ref().map(|x| x.height), Some(round.deciding));
+        assert_eq!(l.state.seated_operator(), Some(drawn.pk()));
+        assert_eq!(l.role, deposits_core::ledger::LedgerRole::Operator, "it operates from here");
+        assert_eq!(other.ledger(&w.id).role, deposits_core::ledger::LedgerRole::Partner);
+        // the seat held is not taken twice
+        drawn.node.drive_vault_duties().await;
+        assert_eq!(drawn.ledger(&w.id).state.chain_tip_hash, u.chain_hash());
+        if let Some((_, before)) = seats.last() {
+            let lost = w.holder(before).unwrap();
+            assert_eq!(
+                lost.ledger(&w.id).role,
+                deposits_core::ledger::LedgerRole::Partner,
+                "the key passed over operates it no more"
+            );
+        }
+        seats.push((round.round, winner));
+    }
+    eprintln!("seats taken: {seats:?}");
+    assert_eq!(seats.len(), 2, "two of our keys were drawn in turn");
+    assert!(seats[1].0 > seats[0].0 && seats[0].1 != seats[1].1);
 }

@@ -835,6 +835,183 @@ pub fn judge_vault_record(
     )))
 }
 
+/// Where a succession stands (DEP-23 §8.1 to §8.3), on our own chain and replica.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SuccessionRound {
+    /// The round under way, from 1.
+    pub round: u32,
+    /// Its deciding block's height, `D_r`.
+    pub deciding: u32,
+    /// That block's hash and the key it draws: `None` while the block is not `final_depth`
+    /// deep, or when no key can be drawn.
+    pub drawn: Option<([u8; 32], PublicKey)>,
+    /// The content hash of the `QuorumRemoval` that vacated the ledger.
+    pub removal_hash: [u8; 32],
+}
+
+fn cosigned_stagings() -> &'static std::sync::Mutex<std::collections::HashMap<String, (PublicKey, u32)>>
+{
+    static S: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, (PublicKey, u32)>>> =
+        std::sync::OnceLock::new();
+    S.get_or_init(Default::default)
+}
+
+/// §8.4: we are about to cosign `op`, an update of the operator of `state` at `height`. When
+/// that operator was drawn and has not rotated, keep whether its staging stands complete,
+/// below `D + s`, after `op`: our replica may not hold the update yet, or ever, and we still
+/// sign no `OperatorSeat` that reads the round as ended at `D + s`.
+pub(crate) fn note_cosigned_staging(
+    data_dir: &std::path::Path,
+    ledger_id: &str,
+    state: &LedgerState,
+    op: &LedgerOperation,
+    height: u32,
+) {
+    let Some(seated) = &state.seated else {
+        return;
+    };
+    if height >= seated.height + deposits_core::onevault::SUCCESSION_BLOCKS
+        || !matches!(
+            op,
+            LedgerOperation::QuorumAddMember { .. } | LedgerOperation::QuorumRemoveMember { .. }
+        )
+    {
+        return;
+    }
+    let key = grounds_key(data_dir, ledger_id);
+    let mut all = cosigned_stagings().lock().unwrap();
+    if state.staging_completes(op) {
+        all.insert(key, (seated.key, seated.height));
+    } else {
+        all.remove(&key);
+    }
+}
+
+/// The newest update of `history` signed below `height`: its sequence.
+fn seq_below_height(history: &[SignedLedgerUpdate], height: u32) -> Option<u64> {
+    (history.iter().rev())
+        .find(|u| u.block_height < height)
+        .map(|u| u.sequence_number)
+}
+
+/// DEP-23 §8.1 to §8.3 on our own chain and replica, at chain height `height`: the round a
+/// vacancy of `state`'s ledger is in, its deciding block and the key that block draws.
+/// `history` folds to `state`; `at` gives the ledger as it stood after a sequence of it.
+/// `Ok(None)`: the ledger is in no succession, or the vacating removal's move has not
+/// confirmed. Mirrors cl-deposits' `succession-round` and `round-progress`.
+pub fn succession_round(
+    chain: &dyn Chain,
+    history: &[SignedLedgerUpdate],
+    state: &LedgerState,
+    at: &dyn Fn(u64) -> Result<LedgerState, String>,
+    cosigned: Option<(PublicKey, u32)>,
+    height: u32,
+) -> Result<Option<SuccessionRound>, String> {
+    use deposits_core::acceptance::same_party;
+    let decode = |u: &SignedLedgerUpdate| LedgerOperation::tlv_decode(&u.message).ok();
+    let vacated = |u: &&SignedLedgerUpdate| {
+        matches!(
+            decode(u),
+            Some(LedgerOperation::QuorumRemoval {
+                vacate_reason: Some(_),
+                ..
+            })
+        )
+    };
+    let removal = match (&state.vacant, &state.seated) {
+        (Some(v), _) => history.iter().find(|u| u.sequence_number == v.seq),
+        // a seated winner that has not rotated: the vacancy is the one it was drawn in
+        (None, Some(_)) => history.iter().rev().find(vacated),
+        (None, None) => return Ok(None),
+    };
+    let removal = removal.ok_or("we do not hold the removal that vacated the ledger")?;
+    let removal_op = decode(removal).ok_or("the vacating removal does not decode")?;
+    let mut moved = None;
+    for id in record_rungs(&removal_op) {
+        if let Some(h) = chain.tx_height(&id)? {
+            moved = Some(h);
+            break;
+        }
+    }
+    let Some(moved) = moved else {
+        return Ok(None);
+    };
+    let (d, s, w) = (
+        chain.final_depth(),
+        chain.succession_blocks(),
+        chain.key_notice_blocks(),
+    );
+    let tip = history.last().map_or(0, |u| u.sequence_number);
+    let ledger_at = |seq: u64| -> Result<LedgerState, String> {
+        if seq >= tip {
+            Ok(state.clone())
+        } else {
+            at(seq)
+        }
+    };
+    let mut drawn: Vec<PublicKey> = Vec::new();
+    let mut deciding = moved + d;
+    for round in 1u32.. {
+        let here = |drawn| SuccessionRound {
+            round,
+            deciding,
+            drawn,
+            removal_hash: removal.content_hash,
+        };
+        if height < deciding + d {
+            return Ok(Some(here(None)));
+        }
+        // §8.2: the vault as it stands below D_r
+        let l = ledger_at(
+            seq_below_height(history, deciding)
+                .unwrap_or(0)
+                .max(removal.sequence_number),
+        )?;
+        let (candidates, _) = l.succession_candidates(&drawn);
+        let hash = chain
+            .block_hash(deciding)?
+            .ok_or(format!("no block at height {deciding} in our chain view"))?;
+        let winner = deposits_core::onevault::draw_winner(&state.ledger_id, &hash, &candidates);
+        // §8.1: what the ledger holds of the winner's round, by the heights its updates
+        // were signed at
+        let (mut staged, mut rotated) = (false, false);
+        if let Some(winner) = &winner {
+            let seat = history.iter().rev().find(|u| {
+                same_party(&u.operator_id, winner)
+                    && u.block_height < deciding + s
+                    && matches!(
+                        decode(u),
+                        Some(LedgerOperation::OperatorSeat { deciding_block_height, .. })
+                            if deciding_block_height == deciding
+                    )
+            });
+            if let Some(seat) = seat {
+                staged = match seq_below_height(history, deciding + s) {
+                    Some(n) if n >= seat.sequence_number => deposits_core::types::staged_full(
+                        &ledger_at(n)?.next_quorum_members,
+                        winner,
+                    ),
+                    _ => false,
+                } || cosigned
+                    .is_some_and(|(k, h)| same_party(&k, winner) && h == deciding);
+                rotated = history.iter().any(|u| {
+                    u.sequence_number > seat.sequence_number
+                        && same_party(&u.operator_id, winner)
+                        && matches!(decode(u), Some(LedgerOperation::QuorumBegin { .. }))
+                });
+            }
+        }
+        match deposits_core::onevault::round_end(deciding, winner.is_some(), staged, rotated) {
+            Some(end) if height >= end => {
+                drawn.extend(winner);
+                deciding = end;
+            }
+            _ => return Ok(Some(here(winner.map(|k| (hash, k))))),
+        }
+    }
+    unreachable!("a round returns or moves on")
+}
+
 impl super::Node {
     /// The chain this node's ledgers keep their vaults on. The one place the node names it:
     /// everything DEP-23 asks of a chain goes through the [`Chain`] it returns.
@@ -872,6 +1049,22 @@ impl super::Node {
                 .insert(ledger_id.to_string());
         }
         r
+    }
+
+    /// [`succession_round`] of `ledger_id`, whose replica `history` folds to `state`, at chain
+    /// height `height`.
+    pub(crate) fn succession_on(
+        &self,
+        ledger_id: &str,
+        history: &[SignedLedgerUpdate],
+        state: &LedgerState,
+        height: u32,
+    ) -> Result<Option<SuccessionRound>, String> {
+        let at = |seq: u64| replica_before(&self.handler, ledger_id, seq + 1).map(|(_, st)| st);
+        let cosigned = (cosigned_stagings().lock().unwrap())
+            .get(&grounds_key(&self.data_dir, ledger_id))
+            .copied();
+        succession_round(&*self.chain(), history, state, &at, cosigned, height)
     }
 
     /// DEP-23 §5 and §8.4: what a key of the vault verifies, on its own replica and chain,
@@ -990,55 +1183,37 @@ impl super::Node {
                 deciding_block_hash,
                 deciding_block_height,
             } => {
-                // §8.4, on our own chain. The first round of a vacancy is judged; a later
-                // round's deciding height depends on what the earlier winners did, and this
-                // node refuses it for now.
-                let vacancy = state.vacant.ok_or("the ledger is in no succession")?;
-                let removal = history
-                    .iter()
-                    .find(|u| u.sequence_number == vacancy.seq)
-                    .ok_or("we do not hold the removal that vacated the ledger")?;
-                if removal.content_hash != *removal_hash {
+                // §8.4, on our own chain and replica: the round the succession is in, every
+                // earlier round having ended as §8.1 says, and the key its block draws.
+                let height = chain.height()?;
+                let round = self
+                    .succession_on(ledger_id, &history, &state, height)?
+                    .ok_or("the ledger is in no succession, or the removal's move is not confirmed on our chain")?;
+                if round.removal_hash != *removal_hash {
                     return Err("removal_hash is not the removal that vacated the ledger".into());
                 }
-                let removal_op = LedgerOperation::tlv_decode(&removal.message)
-                    .map_err(|e| format!("the vacating removal does not decode: {e}"))?;
-                let mut moved = None;
-                for id in record_rungs(&removal_op) {
-                    if let Some(h) = chain.tx_height(&id)? {
-                        moved = Some(h);
-                        break;
-                    }
-                }
-                let moved = moved.ok_or("the removal's move is not confirmed on our chain")?;
-                let depth = chain.final_depth();
-                let deciding = moved + depth;
-                if *deciding_block_height != deciding {
+                if *deciding_block_height != round.deciding {
                     return Err(format!(
-                        "deciding_block_height {deciding_block_height} is not round 1's \
-                         {deciding} (later rounds are not judged by this node)"
+                        "deciding_block_height {deciding_block_height} is not round {}'s {}",
+                        round.round, round.deciding
                     ));
                 }
-                if chain.height()? < deciding + depth {
-                    return Err("round 1's deciding block is not final yet".into());
-                }
-                let hash = chain
-                    .block_hash(deciding)?
-                    .ok_or(format!("no block at height {deciding} in our chain view"))?;
+                let (hash, winner) = round.drawn.ok_or(format!(
+                    "round {}'s deciding block is not final yet, or draws no key",
+                    round.round
+                ))?;
                 if hash != *deciding_block_hash {
                     return Err(format!(
-                        "deciding_block_hash is not our block at height {deciding}"
+                        "deciding_block_hash is not our block at height {}",
+                        round.deciding
                     ));
                 }
-                let (candidates, _) = state.succession_candidates(&[]);
-                let winner =
-                    deposits_core::onevault::draw_winner(&state.ledger_id, &hash, &candidates)
-                        .ok_or("round 1 draws no key")?;
                 // the winner is drawn by its 33 bytes as the vault's record wrote them; who
                 // recorded is asked by x (§8.3)
                 if !deposits_core::acceptance::same_party(&winner, &recorder) {
                     return Err(format!(
-                        "round 1 draws {}, not {}",
+                        "round {} draws {}, not {}",
+                        round.round,
                         hex8(&winner.serialize()),
                         hex8(&recorder.serialize())
                     ));

@@ -231,6 +231,15 @@ impl LedgerActor {
                         l.history = history;
                         l.state = state;
                         l.pre_quorum_begin = None;
+                        // §8.4: from its OperatorSeat the winner operates the ledger; a removed
+                        // operator operates it no more
+                        l.role = if l.state.vacant.is_none()
+                            && self.handler.is_me(&l.state.parent_pubkey)
+                        {
+                            deposits_core::ledger::LedgerRole::Operator
+                        } else {
+                            deposits_core::ledger::LedgerRole::Partner
+                        };
                         from
                     };
                     // the chain on disk is replaced from there on
