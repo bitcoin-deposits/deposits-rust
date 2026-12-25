@@ -574,10 +574,11 @@ async fn the_wallet_routes_through_a_courier_and_swaps_with_a_maker() {
         return assert!(alone(name, "").status().unwrap().success());
     }
     let w = World::new().await;
+    // (the commands on the heap: their futures alone were 1 MB of a test thread's 2)
     let customer = w.dir.join("wallet");
     let courier = w.courier();
     let mut sent = 0;
-    let ptlc = route_transfer(&w.args(&customer, &["a", "b", "4000", "--ptlc"])).await;
+    let ptlc = Box::pin(route_transfer(&w.args(&customer, &["a", "b", "4000", "--ptlc"]))).await;
     assert!(ptlc.unwrap_err().to_string().contains("switched off"));
     for _ in 0..2 {
         let at_first = w.balance(&w.b, w.wallet_deposit).0;
@@ -585,7 +586,7 @@ async fn the_wallet_routes_through_a_courier_and_swaps_with_a_maker() {
         // The courier may be starting.
         let mut routed = Err("not tried".into());
         for _ in 0..10 {
-            routed = route_transfer(&w.args(&customer, &own)).await;
+            routed = Box::pin(route_transfer(&w.args(&customer, &own))).await;
             if routed.is_ok() {
                 break;
             }
@@ -608,7 +609,7 @@ async fn the_wallet_routes_through_a_courier_and_swaps_with_a_maker() {
         let own = [&["a", "b", "4000"][..], &limit].concat();
         let mut why = String::new();
         for _ in 0..10 {
-            let refused = route_transfer(&w.args(&customer, &own)).await;
+            let refused = Box::pin(route_transfer(&w.args(&customer, &own))).await;
             why = refused.unwrap_err().to_string();
             // The courier answers once the route is on its disk.
             if !why.contains("Timeout waiting") {
@@ -633,7 +634,7 @@ async fn the_wallet_routes_through_a_courier_and_swaps_with_a_maker() {
         w.balance(&w.b, w.wallet_deposit).0,
     );
     let own = [&ad[0].event_id, "2000", "--from", "b", "--receive-on", "a"];
-    swap::swap_request(&w.args(&customer, &own)).await.unwrap();
+    Box::pin(swap::swap_request(&w.args(&customer, &own))).await.unwrap();
     assert!(nonces_of_payments(&customer) >= 3, "two routes and a swap");
     assert_eq!(w.balance(&w.a, w.wallet_deposit), (a0 + 2_000_000, 0));
     until("the maker is paid", SLOW_DISK, || {

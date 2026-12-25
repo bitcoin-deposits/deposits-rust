@@ -141,10 +141,10 @@ pub fn print_usage(program: &str) {
     eprintln!("Options:");
     eprintln!("  --relay <url>       Nostr relay URL. Pass multiple for fallback.");
     eprintln!("                      Default: wss://relay.bitcoindeposits.net");
-    eprintln!("  --whole-chain       Check every update of a ledger from its start, and keep them. The");
-    eprintln!("                      wallet otherwise reads only those that decide who operates it and");
-    eprintln!("                      takes its payments as its quorum signed them. On a long ledger every");
-    eprintln!("                      command can take many minutes and gigabytes of memory.");
+    eprintln!("  --custody-only      Read only the updates that decide who operates a ledger, and take its");
+    eprintln!("                      payments as they are signed. Quick on a long ledger, where the whole");
+    eprintln!("                      chain (the default) can take many minutes and gigabytes of memory.");
+    eprintln!("                      NOT SAFE TO PAY WITH: an operator can show a payment that is not there.");
     eprintln!(
         "  --network <net>     Network: bitcoin, testnet, signet, regtest (default: bitcoin)"
     );
@@ -264,6 +264,9 @@ pub fn parse_config(args: &[String]) -> Result<WalletConfig, Box<dyn std::error:
             }
             "--whole-chain" => {
                 let _ = WHOLE_CHAIN.set(true);
+            }
+            "--custody-only" => {
+                let _ = WHOLE_CHAIN.set(false);
             }
             "--subkey-of" if i + 1 < args.len() => {
                 subkey_account = Some(parse_xonly_arg(&args[i + 1])?);
@@ -578,11 +581,24 @@ impl Bill<'_> {
     }
 }
 
-/// Whether `--whole-chain` (or `WALLET_WHOLE_CHAIN=1`) asked to check every update of a ledger from
-/// its start, where the wallet otherwise reads the ones that decide whose it is.
+tokio::task_local! {
+    static CUSTODY_ONLY: ();
+}
+/// `f`, whose wallet reads as `--custody-only` does (tests of that reading: the flag is the process's).
+#[doc(hidden)]
+pub async fn custody_only<F: std::future::Future>(f: F) -> F::Output {
+    CUSTODY_ONLY.scope((), f).await
+}
+
+/// Whether every update of a ledger is checked from its start: unless `--custody-only` (or
+/// `WALLET_WHOLE_CHAIN=0`) asked to read only the ones that decide whose it is. That reading is proposed
+/// (DEP-04 "Reading a long ledger"), and shows a lock its operator alone made up (review 2026-12-24).
 static WHOLE_CHAIN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 fn whole_chain() -> bool {
-    *WHOLE_CHAIN.get_or_init(|| std::env::var("WALLET_WHOLE_CHAIN").is_ok_and(|v| v == "1"))
+    if CUSTODY_ONLY.try_with(|_| ()).is_ok() {
+        return false;
+    }
+    *WHOLE_CHAIN.get_or_init(|| std::env::var("WALLET_WHOLE_CHAIN").map_or(true, |v| v != "0"))
 }
 
 /// Whether `ledger_id` was read over `transport` and could not be verified: what an operator
@@ -866,7 +882,7 @@ pub async fn whole_ledger_view(
     transport: &deposits_nostr::NostrTransport,
     ledger_id: &str,
 ) -> view::LedgerView {
-    said(view::LedgerView::read(transport, ledger_id, DATA_DIR.get().map(|p| p.as_path())).await)
+    said(Box::pin(view::LedgerView::read(transport, ledger_id, DATA_DIR.get().map(|p| p.as_path()))).await)
 }
 
 fn said(v: view::LedgerView) -> view::LedgerView {

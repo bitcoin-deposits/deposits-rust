@@ -2003,6 +2003,9 @@ async fn what_became_of_a_payment() {
 /// show is not taken for a payment that never was.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_payment_the_relays_do_not_show_is_not_called_unpaid() {
+    deposits_wallet::wallet_cli::custody_only(Box::pin(a_payment_the_relays_do_not_show_is_not_called_unpaid_())).await;
+}
+async fn a_payment_the_relays_do_not_show_is_not_called_unpaid_() {
     use deposits_wallet::wallet_cli::sent::{Outcome, Sent};
     let m = members();
     let sent = |c: &Chain, nonce| Sent {
@@ -2054,6 +2057,9 @@ async fn a_payment_the_relays_do_not_show_is_not_called_unpaid() {
 /// after it is read apart, and the wallet does not sign a second one behind its hash.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_custody_reading_sees_our_lock_under_newer_updates() {
+    deposits_wallet::wallet_cli::custody_only(Box::pin(a_custody_reading_sees_our_lock_under_newer_updates_())).await;
+}
+async fn a_custody_reading_sees_our_lock_under_newer_updates_() {
     use deposits_wallet::wallet_cli::sent::view_of;
     let m = members();
     let net = TestNet::new(100).await;
@@ -2906,6 +2912,9 @@ fn balance_word(c: &Chain, balance: u64, locked: u64) -> serde_json::Value {
 /// how far its chain goes, and whatever anybody says, the second request has the nonce of the first.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_wallet_without_its_list_is_not_fooled_by_a_chain_cut_short() {
+    deposits_wallet::wallet_cli::custody_only(Box::pin(a_wallet_without_its_list_is_not_fooled_by_a_chain_cut_short_())).await;
+}
+async fn a_wallet_without_its_list_is_not_fooled_by_a_chain_cut_short_() {
     use deposits_wallet::wallet_cli::sent::{current_view, fresh_nonce, nonce_for, Paying};
     let net = TestNet::new(100).await;
     let w = wallet(&net).await;

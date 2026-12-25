@@ -406,7 +406,10 @@ impl crate::node::Node {
         };
         let id = original_proof.ledger_id.clone();
         {
-            // anybody can send any number of these
+            // anybody can send any number of these; an id somebody made up takes no place
+            if !self.handler.ledgers.lock().unwrap().contains_key(&id) {
+                return;
+            }
             let mut asked = self.dereliction_answered.lock().unwrap();
             asked.retain(|_, t| t.elapsed() < std::time::Duration::from_secs(600));
             if asked.contains_key(&id) || asked.len() >= 256 {
@@ -456,7 +459,7 @@ impl crate::node::Node {
         let key = fault_key(b);
         self.with_accusations(|held| {
             // an operator can make any number of frauds its member did not dispute: one is enough
-            let of_it = |a: &&Accusation| a.broadcast.proof.accused == b.proof.accused;
+            let of_it = |a: &&Accusation| party_hex(&a.broadcast.proof.accused) == party_hex(&b.proof.accused);
             if held.values().filter(of_it).count() >= MOST_AGAINST_ONE {
                 return ((), false);
             }

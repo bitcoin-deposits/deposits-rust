@@ -421,19 +421,21 @@ impl LedgerView {
             if let Err(why) = Box::pin(self.refresh_custody(transport)).await {
                 self.custody.as_mut().expect("a custody view").ledger = Err(why);
             }
-            self.name_responders(transport).await;
+            Box::pin(self.name_responders(transport)).await;
             Box::pin(self.read_transfers(transport)).await;
             return;
         }
+        // On the heap, each: a wallet's command reads several ledgers below one another, and a thread's
+        // stack is 2 MB (the courier test ran out of it, 2026-12-24).
         // A minute of overlap: relays index by second and clocks differ.
         let since = self.newest.map(|t| t.saturating_sub(60));
-        let mut reread = self.fetch(transport, since).await;
-        reread |= self.lost_its_tip(transport).await;
+        let mut reread = Box::pin(self.fetch(transport, since)).await;
+        reread |= Box::pin(self.lost_its_tip(transport)).await;
         // Something is missing: asked for again after a while, less and less often.
         let due = self.reread.is_none_or(|(at, hold)| at.elapsed() >= hold);
         let missing = self.reader.missing(MISSING);
         if reread && since.is_some() || due && self.verified().is_none() && since.is_some() {
-            self.fetch(transport, None).await;
+            Box::pin(self.fetch(transport, None)).await;
         } else if due && !missing.is_empty() {
             // What lies past the chain's end stands on updates the relay did not give (it lost them,
             // or a kept file was cut short). Those alone: the whole of a long ledger took minutes
@@ -448,14 +450,14 @@ impl LedgerView {
                 }
             }
         } else {
-            self.name_responders(transport).await;
+            Box::pin(self.name_responders(transport)).await;
             return;
         }
         if self.unanswered.is_none() {
             let longer = |(_, h): (Instant, Duration)| (h * 2).min(REREAD_AFTER * 16);
             self.reread = Some((Instant::now(), self.reread.map_or(REREAD_AFTER, longer)));
         }
-        self.name_responders(transport).await;
+        Box::pin(self.name_responders(transport)).await;
     }
 
     /// Read the custody updates, the newest updates of whoever may operate the ledger, and the
