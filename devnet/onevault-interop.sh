@@ -5,7 +5,8 @@
 # The devnet is cl-deposits' `devnet/onevault.sh up --esplora` (bitcoind regtest, a NIP-01 relay,
 # seven cl nodes: op, m1 m2 m3, s1 s2, n1); it must be up.  This script starts one deposits-node
 # beside it ("rust1"), has `op` seat it as a standby in the place of s2, and carries the ledger
-# through a first QuorumBegin, a rotation and the removal of an equivocating operator.  Two of the
+# through a first QuorumBegin, a rotation and the removal of an equivocating operator (recorded by
+# whichever of m1, m2 and the Rust key has the turn first).  Two of the
 # cl keys (m3, s1) are muted for the run, so every record and every move needs the signature of
 # the Rust key: 3 of {m1, m2, m3, s1, rust1} with m3 and s1 silent.
 #
@@ -69,6 +70,8 @@ RENV=(LIGHTNING_BACKEND=none CHAIN_BACKEND=bitcoind "BITCOIND_RPC_URL=http://127
 rust_cli() { env "${RENV[@]}" RUST_LOG=error "$BIN" "$@" --network regtest --esplora "$ESPLORA_URL" --relay "$RELAY_URL" --data-dir "$RDIR" 2>&1 | sed 's/\x1b\[[0-9;]*m//g'; }
 # the Rust node's replica of ledger L is a file, one update a line: it holds sequence N
 rust_follows() { [ "$(grep -c '^{"type":"Update"' "$RDIR/wallet/ledgers/$L.jsonl" 2>/dev/null || echo 0)" -gt "$1" ]; }
+# the Rust replica's tip: its sequence and who recorded it
+rust_tip() { grep '^{"type":"Update"' "$RDIR/wallet/ledgers/$L.jsonl" | tail -1 | jq_ "u=t.get('update', t); print(u.get('sequence_number'), bytes(u.get('operator_id')).hex())"; }
 rust_log() { sed 's/\x1b\[[0-9;]*m//g' "$RDIR/node.log"; }
 rust_running() { local p; p=$(cat "$RDIR/rust.pid" 2>/dev/null) && [ -n "$p" ] && kill -0 "$p" 2>/dev/null; }
 start_rust() {
@@ -196,19 +199,27 @@ SEQ0=$(lf op :SEQ); TIP0=$(tip m1)
 check "the Rust node holds that credit (sequence $SEQ0)" wait_for 60 rust_follows "$SEQ0"
 check "op publishes a conflicting update at its tip sequence" okp "$(cld_ctl op "(:equivocate :ledger \"$L\")")"
 # One recorder at a time, in the order of SHA256(tip || key), two blocks a place: a block at a
-# time until a cl key's turn comes (the Rust key and the two held keys record none).
+# time until the turn comes of a key that records (m1, m2 or the Rust key; the two held keys
+# record none).
 recorded() { [ "$(lf m1 :VACANT)" = T ] && [ "$(lf m2 :VACANT)" = T ]; }
 for i in $(seq 1 12); do wait_for 25 recorded && break; mine 1; done
-check "a cl key records the removal: the ledger is vacant on m1 and m2" recorded
+check "a key of the vault records the removal: the ledger is vacant on m1 and m2" recorded
 REC=""; for n in m1 m2; do grep -aq "removal recorded on ${L:0:8} at seq" "$(cld_dir "$n")/node.log" && REC="$REC $n"; done
-check "one of m1 and m2 recorded it:$REC" [ "$(echo $REC | wc -w)" -eq 1 ]
+rust_log | grep -q "removal recorded on ${L:0:16}… at seq $SEQ0" && REC="$REC rust1"; PK[rust1]=$RPK
+check "one of m1, m2 and the Rust key recorded it:$REC" [ "$(echo $REC | wc -w)" -eq 1 ]
+need "$([ "$(echo $REC | wc -w)" -eq 1 ] && echo y)" "one recorder"
 check "it took the place of the update op signed twice: sequence $SEQ0 again, another tip" [ "$(lf m1 :SEQ)" = "$SEQ0" -a "$(tip m1)" != "$TIP0" ]
 U=$(relay_update "$SEQ0" 120); need "$U" "the QuorumRemoval (type 120) at seq $SEQ0 on the relay"
 echo "   QuorumRemoval at seq $SEQ0 cosigned by: $(cosigners "$U" | cut -c1-8 | xargs)"
 check "the QuorumRemoval on the relay carries the Rust key's cosignature" cosigned_by "$U" "$RPK"
 check "and none of m3's or s1's" eq "$(cosigners "$U" | grep -cE "^(${PK[m3]}|${PK[s1]})$")" 0
-check "the Rust node judged the proof and the move before it cosigned" bash -c "$(declare -f rust_log); RDIR='$RDIR'; rust_log | grep -q 'Cosigning .* at seq $SEQ0 of ${L:0:16}'"
-check "and signed the move's rungs when asked (rotation_sign of a QuorumRemoval)" bash -c "$(declare -f rust_log); RDIR='$RDIR'; rust_log | grep -q 'signed the [0-9]* rungs of the removal on ${L:0:16} (seq $SEQ0)'"
+if [ "${REC# }" = rust1 ]; then
+  check "the Rust node recorded it by its own key, on the proof it held" bash -c "$(declare -f rust_log); RDIR='$RDIR'; rust_log | grep -q 'removal recorded on ${L:0:16}… at seq $SEQ0'"
+  check "and gathered the signatures of its move and broadcast it" wait_for 90 bash -c "$(declare -f rust_log); RDIR='$RDIR'; rust_log | grep -q 'removal on ${L:0:16}… (seq $SEQ0): its move is signed by 3 keys and broadcast'"
+else
+  check "the Rust node judged the proof and the move before it cosigned" bash -c "$(declare -f rust_log); RDIR='$RDIR'; rust_log | grep -q 'Cosigning .* at seq $SEQ0 of ${L:0:16}'"
+  check "and signed the move's rungs when asked (rotation_sign of a QuorumRemoval)" bash -c "$(declare -f rust_log); RDIR='$RDIR'; rust_log | grep -q 'signed the [0-9]* rungs of the removal on ${L:0:16} (seq $SEQ0)'"
+fi
 MOVE=$(wait_for 60 spender "$R0" 0 && spender "$R0" 0); need "$MOVE" "the removal's move in the mempool"
 echo "   move $MOVE signed by: $(witness_signers "$MOVE" | tr ' ' '\n' | cut -c1-8 | xargs)"
 check "the move's witness holds the Rust key's signature (bitcoind accepted it)" bash -c "echo '$(witness_signers "$MOVE")' | grep -q '$RX'"
@@ -220,8 +231,6 @@ VAULT3=$(txj "$MOVE" | jq_ "print(t['vout'][0]['scriptPubKey']['address'])")
 check "m1 and m2 name the move's first output as the vault" eq "$(lf m1 :RESERVES-ID) $(lf m2 :RESERVES-ID)" "$VAULT3 $VAULT3"
 check "the Rust node held the proof as grounds for a removal, and forked no dispute" bash -c "$(declare -f rust_log); RDIR='$RDIR'; rust_log | grep -q 'Grounds for a removal on ${L:0:16}' && ! rust_log | grep -q 'Created dispute fork: ${L:0:16}'"
 check "the Rust node takes the removal into its replica in place of op's update at sequence $SEQ0" wait_for 60 bash -c "$(declare -f rust_log); RDIR='$RDIR'; rust_log | grep -q '${L:0:16}…\] took the vault.s record at seq $SEQ0'"
-# the Rust replica's tip: its sequence and who recorded it
-rust_tip() { tail -1 "$RDIR/wallet/ledgers/$L.jsonl" | jq_ "u=t.get('update', t); print(u.get('sequence_number'), bytes(u.get('operator_id')).hex())"; }
 check "its replica's tip is sequence $SEQ0, recorded by ${REC# } (a key of the vault), not by op" eq "$(rust_tip)" "$SEQ0 ${PK[${REC# }]}"
 # A restart: the replica is read back from its file, the vault's record at its tip
 DROPPED=$(rust_log | grep -c "Ledger $L seq $SEQ0: dropping" || true)

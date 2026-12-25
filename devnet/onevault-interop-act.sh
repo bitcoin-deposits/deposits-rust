@@ -7,8 +7,6 @@
 
 SUCCESSION=144
 rust_logged() { rust_log | grep -q "$1"; }
-# the Rust replica's tip: its sequence and who recorded it
-rust_tip() { grep '^{"type":"Update"' "$RDIR/wallet/ledgers/$L.jsonl" | tail -1 | jq_ "u=t.get('update', t); print(u.get('sequence_number'), bytes(u.get('operator_id')).hex())"; }
 # One recorder at a time, in the order of SHA256(base || key) over the vault's five keys, where
 # base is the update a removal extends: here the one before op's tip.  True when the Rust key
 # comes before m1 and m2 (m3 and s1 record nothing).
@@ -74,3 +72,8 @@ seated() { [ "$(lf m1 :SEQ) $(lf m2 :SEQ)" = "$SEAT $SEAT" ] && [ "$(lf m1 :VACA
 check "m1 and m2 took the seat: the ledger is vacant no more" wait_for 60 seated
 check "m1 and m2 name the Rust key as the operator" eq "$(lf m1 :OPERATOR) $(lf m2 :OPERATOR)" "$RPK $RPK"
 check "the Rust replica's tip is its own seat" eq "$(rust_tip)" "$SEAT $RPK"
+# A restart: the replica is read back from its file, the removal and the seat folded by the keys
+# that recorded them
+stop_rust; sleep 1
+check "the Rust node restarts" start_rust
+check "and replays its log whole: no update is refused, and its tip is its own seat" eq "$(rust_tip) $(rust_log | grep -c 'failed to replay state change')" "$SEAT $RPK 0"
