@@ -301,6 +301,7 @@ fn transfer_lock_to_guarded_deposit_applies_state() {
     // Complete the transfer
     ledger
         .apply_state_changes(&LedgerOperation::TransferComplete {
+            fee: None,
             transfer_id,
             script_witness: DescriptorWitness {
                 stack: vec![[0x22u8; 64].to_vec()],

@@ -134,6 +134,7 @@ fn cases() -> Vec<(&'static str, &'static str, Vec<Op>, bool)> {
 /// On `over`: the lock completes, and nothing that raises what is owed is let in.
 fn over_cases(preimage: [u8; 32]) -> Vec<(&'static str, Op, bool)> {
     let complete = Op::TransferComplete {
+        fee: None,
         transfer_id: [0x22; 32],
         script_witness: deposits_core::types::DescriptorWitness {
             stack: vec![preimage.to_vec()],

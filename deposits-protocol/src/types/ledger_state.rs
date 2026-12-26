@@ -2652,25 +2652,50 @@ impl LedgerState {
                     },
                 );
             }
-            LedgerOperation::TransferComplete { transfer_id, .. } => {
+            LedgerOperation::TransferComplete {
+                transfer_id, fee, ..
+            } => {
                 // FINDINGS L6: an operator-only settlement; the witness is checked against the
                 // completion script in check_conformance, and an unknown transfer is refused.
-                if !next.pending_transfers.contains_key(transfer_id) {
+                let Some(declared) = next.pending_transfers.get(transfer_id).map(|p| p.fee) else {
                     return Err(crate::DepositsError::ProtocolViolation {
                         violation_type: "transfer_complete".to_string(),
                         details: "no such pending transfer".to_string(),
                     });
+                };
+                // DEP-23 §11 rule 3: the completion may name the fee collected, at most the
+                // one the sender declared; without it the whole declared fee is collected.
+                if let Some(named) = *fee {
+                    if !one_vault {
+                        return Err(crate::DepositsError::ProtocolViolation {
+                            violation_type: "transfer_complete".to_string(),
+                            details: "this ruleset has no collected fee".to_string(),
+                        });
+                    }
+                    if named > declared {
+                        return Err(crate::DepositsError::ProtocolViolation {
+                            violation_type: "transfer_complete".to_string(),
+                            details: format!(
+                                "collects a fee of {named}, the sender declared {declared}"
+                            ),
+                        });
+                    }
                 }
+                let collected = fee.unwrap_or(declared);
                 if let Some(pending) = next.pending_transfers.remove(transfer_id) {
                     let total = pending.total_locked();
                     if let Some(source) = next.deposits.get_mut(&pending.source_deposit_id) {
                         // Lock released; amount actually left the source. Under DEP-23 §11
-                        // rule 3 the fee collected leaves the sender's balance with it (the whole
-                        // declared fee: this operation names none); before it the fee was booked
-                        // as operator income and left where it was.
+                        // rule 3 the fee collected leaves the sender's balance with it and the
+                        // rest of the lock is released; before it the fee was booked as
+                        // operator income and left where it was.
                         source.locked_balance = source.locked_balance.saturating_sub(total);
                         let before = source.balance;
-                        let leaves = if one_vault { total } else { pending.amount };
+                        let leaves = if one_vault {
+                            pending.amount.saturating_add(collected)
+                        } else {
+                            pending.amount
+                        };
                         source.balance = source.balance.saturating_sub(leaves);
                         let after = source.balance;
                         next.add_balance_delta(before, after);
@@ -2683,7 +2708,7 @@ impl LedgerState {
                     }
                     // The transfer fee is operator income — tally it for later
                     // distribution to quorum members (see QuorumMember.compensation_*).
-                    next.fees_accumulated = next.fees_accumulated.saturating_add(pending.fee);
+                    next.fees_accumulated = next.fees_accumulated.saturating_add(collected);
                 }
             }
             LedgerOperation::TransferFail { transfer_id, .. } => {

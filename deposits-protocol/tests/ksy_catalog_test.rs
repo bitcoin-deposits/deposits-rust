@@ -936,6 +936,7 @@ fn build_all_test_ops() -> Vec<(&'static str, LedgerOperation)> {
         (
             "TransferComplete",
             LedgerOperation::TransferComplete {
+                fee: None,
                 transfer_id: h32(),
                 script_witness: wit(),
                 commitment: None,

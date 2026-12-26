@@ -688,6 +688,10 @@ pub enum LedgerOperation {
     TransferComplete {
         transfer_id: [u8; 32],
         script_witness: DescriptorWitness,
+        /// DEP-23 §11 rule 3 (TLV 12, the `TransferLock`'s `fee` field): what the operator
+        /// collects of the fee the lock declared, at most that. Absent: all of it. Only
+        /// under `one-vault-v10`.
+        fee: Option<u64>,
         /// Post-op balance declaration (DEP-02 §Balance Commitments); odd
         /// TLV tags 223/225, absent on legacy ops.
         commitment: Option<BalanceCommitment>,
@@ -2360,6 +2364,7 @@ impl BinaryCodec for LedgerOperation {
                     stack.push(elem);
                 }
                 Ok(Self::TransferComplete {
+                    fee: None,
                     transfer_id,
                     script_witness: DescriptorWitness { stack },
                     commitment: None,

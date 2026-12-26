@@ -59,6 +59,7 @@ fn transfer_lock_and_complete() {
 
     // Complete the transfer
     let complete_op = deposits_protocol::LedgerOperation::TransferComplete {
+        fee: None,
         transfer_id,
         script_witness: deposits_protocol::DescriptorWitness {
             stack: vec![vec![0xDE, 0xAD, 0xBE, 0xEF]],

@@ -155,6 +155,7 @@ fn transfer_complete_adds_fee_to_accumulator() {
 
     ledger
         .apply_state_changes(&LedgerOperation::TransferComplete {
+            fee: None,
             transfer_id,
             script_witness: DescriptorWitness {
                 stack: vec![[0x22u8; 64].to_vec()],
@@ -388,6 +389,7 @@ fn a_ledger_over_its_reserves_completes_a_transfer() {
     let owed = |s: &LedgerState| s.deposits.values().map(|d| d.balance).sum::<u64>();
     let mut before = ledger.state.clone();
     let complete = LedgerOperation::TransferComplete {
+        fee: None,
         transfer_id,
         script_witness: DescriptorWitness {
             stack: vec![[0x22u8; 64].to_vec()],
@@ -451,6 +453,7 @@ fn under_one_vault_a_completed_transfers_fee_leaves_the_senders_balance() {
         let transfer_id = lock(&mut ledger, source, dest, 0xB1, 100_000, 777);
         ledger
             .apply_state_changes(&LedgerOperation::TransferComplete {
+                fee: None,
                 transfer_id,
                 script_witness: DescriptorWitness {
                     stack: vec![[0x22u8; 64].to_vec()],
@@ -488,4 +491,60 @@ fn under_one_vault_a_failed_transfers_fixed_fee_is_capped_by_the_declared_fee() 
         assert_eq!(ledger.state.fees_accumulated, kept, "{ruleset}");
         assert_eq!((src.balance, src.locked_balance), (1_000_000 - kept, 0));
     }
+}
+
+/// DEP-23 §11 rule 3: "`TransferComplete` MAY name the fee collected, in the same `fee` field,
+/// at most that. Without it the whole declared fee is collected. What is collected leaves the
+/// sender's balance, and the rest of the lock is released." A transfer of 600 declaring a fee of
+/// 50, from a deposit of 1000 whose schedule's fixed fee is 80: the cases, and the numbers, of
+/// cl-deposits' gate "DEP-07: the operator collects a transfer's fee, up to what the sender
+/// declared" (`inspect/property-test.lisp`).
+#[test]
+fn a_completion_names_the_fee_it_collects_up_to_what_the_sender_declared() {
+    // (ruleset, the fee named) -> the sender's balance and lock, the receiver's balance, fees
+    let after = |ruleset: &str, fee: Option<u64>| {
+        let mut ledger = make_ledger();
+        let source = open_deposit_fixed_fee(&mut ledger, "pk(alice)", 80);
+        let dest = open_deposit_fixed_fee(&mut ledger, "pk(bob)", 80);
+        credit(&mut ledger, source, 1_000, 1);
+        ledger.state.active_ruleset_name = ruleset.to_string();
+        let transfer_id = lock(&mut ledger, source, dest, 0xD1, 600, 50);
+        let locked = ledger.state.clone();
+        let done = ledger.apply_state_changes(&LedgerOperation::TransferComplete {
+            transfer_id,
+            script_witness: DescriptorWitness {
+                stack: vec![[0x22u8; 64].to_vec()],
+            },
+            fee,
+            commitment: None,
+            dest_commitment: None,
+        });
+        if let Err(e) = done {
+            let s = &ledger.state;
+            assert!(s.pending_transfers.contains_key(&transfer_id), "a refusal leaves the lock");
+            assert_eq!(s.deposits[&source].balance, locked.deposits[&source].balance);
+            assert_eq!(s.deposits[&source].locked_balance, 650);
+            assert_eq!(s.fees_accumulated, locked.fees_accumulated);
+            return Err(e.to_string());
+        }
+        let src = &ledger.state.deposits[&source];
+        Ok((
+            src.balance,
+            src.locked_balance,
+            ledger.state.deposits[&dest].balance,
+            ledger.state.fees_accumulated,
+        ))
+    };
+    let v10 = "one-vault-v10";
+    assert_eq!(after(v10, None), Ok((350, 0, 600, 50)), "none named: the whole declared fee");
+    assert_eq!(after(v10, Some(20)), Ok((380, 0, 600, 20)), "less: the rest is released");
+    assert_eq!(after(v10, Some(0)), Ok((400, 0, 600, 0)), "none");
+    assert_eq!(after(v10, Some(50)), Ok((350, 0, 600, 50)), "the whole of it, named");
+    let more = after(v10, Some(51)).unwrap_err();
+    assert!(more.contains("collects a fee of 51, the sender declared 50"), "{more}");
+    // the rulesets before it book the declared fee and leave it with the sender
+    let v9 = "yield-evidence-v9";
+    assert_eq!(after(v9, None), Ok((400, 0, 600, 50)));
+    let unknown = after(v9, Some(20)).unwrap_err();
+    assert!(unknown.contains("this ruleset has no collected fee"), "{unknown}");
 }

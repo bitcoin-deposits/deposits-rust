@@ -639,6 +639,7 @@ mod tests {
     #[test]
     fn transfer_complete_maps_to_transfer_release() {
         let op = LedgerOperation::TransferComplete {
+            fee: None,
             transfer_id: [0x42; 32],
             script_witness: DescriptorWitness::new(),
             commitment: None,

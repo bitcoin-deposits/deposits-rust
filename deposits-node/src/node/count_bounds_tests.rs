@@ -29,6 +29,7 @@ fn lock(script: &str, id: [u8; 32]) -> Op {
 
 fn complete(id: [u8; 32]) -> Op {
     Op::TransferComplete {
+        fee: None,
         transfer_id: id,
         script_witness: DescriptorWitness { stack: Vec::new() },
         commitment: None,

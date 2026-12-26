@@ -788,12 +788,16 @@ impl TlvEncode for LedgerOperation {
             Self::TransferComplete {
                 transfer_id,
                 script_witness,
+                fee,
                 commitment,
                 dest_commitment,
             } => {
                 builder = builder
                     .bytes_field(TRANSFER_ID, transfer_id)
                     .witness_field(SCRIPT_WITNESS, script_witness);
+                if let Some(fee) = fee {
+                    builder = builder.u64_field(FEES, *fee);
+                }
                 builder = write_commitment(builder, commitment, BALANCE_AFTER, LOCKED_AFTER);
                 builder = write_commitment(
                     builder,
@@ -1404,6 +1408,7 @@ impl TlvDecode for LedgerOperation {
             71 => Ok(Self::TransferComplete {
                 transfer_id: reader.read_bytes(TRANSFER_ID)?,
                 script_witness: reader.read_witness(SCRIPT_WITNESS)?,
+                fee: reader.read_u64_opt(FEES)?,
                 commitment: read_commitment(&reader, BALANCE_AFTER, LOCKED_AFTER)?,
                 dest_commitment: read_commitment(&reader, DEST_BALANCE_AFTER, DEST_LOCKED_AFTER)?,
             }),
@@ -3247,6 +3252,7 @@ mod tests {
     #[test]
     fn test_transfer_complete_wire_roundtrip() {
         let op = LedgerOperation::TransferComplete {
+            fee: None,
             transfer_id: [0xCDu8; 32],
             script_witness: DescriptorWitness {
                 stack: vec![
@@ -3346,6 +3352,7 @@ mod tests {
     #[test]
     fn test_transfer_complete_tlv_roundtrip() {
         let op = LedgerOperation::TransferComplete {
+            fee: None,
             transfer_id: [0xAAu8; 32],
             script_witness: DescriptorWitness {
                 stack: vec![
@@ -3411,6 +3418,7 @@ mod tests {
         };
 
         let complete = LedgerOperation::TransferComplete {
+            fee: None,
             transfer_id: [0u8; 32],
             script_witness: DescriptorWitness { stack: vec![] },
             commitment: None,

@@ -193,6 +193,7 @@ async fn a_forged_lock_releases_no_preimage() {
     // And only while it is pending: once it is completed there is nothing to reveal against,
     // and what it revealed is the chain's to say, not a stranger's TransferComplete.
     let complete = |preimage: u8| LedgerOperation::TransferComplete {
+        fee: None,
         transfer_id: [1; 32],
         script_witness: DescriptorWitness {
             stack: vec![vec![preimage; 32]],
@@ -1865,6 +1866,7 @@ async fn what_became_of_a_payment() {
     push(&mut c, lock(1), 32);
     assert!(matches!(says(&c), (Open(_), NotPaid(_))), "{:?}", says(&c));
     let complete = LedgerOperation::TransferComplete {
+        fee: None,
         transfer_id: [1; 32],
         script_witness: DescriptorWitness {
             stack: vec![PREIMAGE.to_vec()],
@@ -2790,6 +2792,7 @@ async fn one_payment_hash_is_signed_for_once() {
     assert_eq!(again.settled(&view(&c)), None);
     // Paid: never again, with a list or without.
     let complete = LedgerOperation::TransferComplete {
+        fee: None,
         transfer_id: [1; 32],
         script_witness: DescriptorWitness { stack: vec![PREIMAGE.to_vec()] },
         commitment: after(1_000_000 - AMOUNT, 0),

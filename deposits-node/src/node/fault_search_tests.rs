@@ -28,6 +28,7 @@ fn fee(seed: u8, amount: u64, height: u32) -> Op {
 
 fn complete(preimage: [u8; 32]) -> Op {
     Op::TransferComplete {
+        fee: None,
         transfer_id: [0x22; 32],
         script_witness: DescriptorWitness {
             stack: vec![preimage.to_vec()],

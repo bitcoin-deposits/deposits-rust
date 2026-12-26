@@ -1515,6 +1515,7 @@ fn gen_honest_op(sim: &ProtocolSim, proposer: usize, rng: &mut Rng) -> Option<Ge
         let preimage = op.pending_preimages.get(&tid).copied();
         if let Some(pre) = preimage {
             let o = LedgerOperation::TransferComplete {
+                fee: None,
                 transfer_id: tid,
                 script_witness: DescriptorWitness {
                     stack: vec![pre.to_vec()],
@@ -1999,6 +2000,7 @@ fn gen_adversary_op(sim: &ProtocolSim, proposer: usize, rng: &mut Rng) -> Option
         let mut garbage = [0u8; 32];
         garbage[0] = rng.range(256) as u8;
         let o = LedgerOperation::TransferComplete {
+            fee: None,
             transfer_id: tid,
             script_witness: DescriptorWitness {
                 stack: vec![garbage.to_vec()],

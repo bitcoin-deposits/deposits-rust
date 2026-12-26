@@ -455,6 +455,7 @@ fn transfer_complete_on_already_completed_is_refused() {
     net.op_mut("alice")
         .ledger
         .apply_operation(&LedgerOperation::TransferComplete {
+            fee: None,
             transfer_id,
             script_witness: DescriptorWitness {
                 stack: vec![vec![0xAA]],
@@ -470,6 +471,7 @@ fn transfer_complete_on_already_completed_is_refused() {
         .op_mut("alice")
         .ledger
         .apply_operation(&LedgerOperation::TransferComplete {
+            fee: None,
             transfer_id,
             script_witness: DescriptorWitness {
                 stack: vec![vec![0xBB]],

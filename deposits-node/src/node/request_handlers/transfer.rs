@@ -586,6 +586,7 @@ impl Node {
             }
         };
         let operation = LedgerOperation::TransferComplete {
+            fee: None,
             transfer_id,
             script_witness: DescriptorWitness {
                 stack: vec![opening],

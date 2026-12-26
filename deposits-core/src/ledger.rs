@@ -3654,6 +3654,7 @@ mod tests {
 
         // Complete the transfer
         let complete_op = LedgerOperation::TransferComplete {
+            fee: None,
             transfer_id,
             script_witness: DescriptorWitness {
                 stack: vec![[0x22u8; 32].to_vec()],

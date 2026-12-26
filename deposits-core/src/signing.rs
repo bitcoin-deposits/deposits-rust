@@ -354,6 +354,7 @@ pub fn sign_op(
         },
         LedgerOperation::TransferComplete { transfer_id, .. } => {
             LedgerOperation::TransferComplete {
+                fee: None,
                 transfer_id,
                 script_witness: witness,
                 commitment: None,

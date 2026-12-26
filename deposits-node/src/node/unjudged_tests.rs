@@ -259,6 +259,7 @@ async fn a_completion_nobody_can_judge_takes_no_member_down() {
     c.push(&op, lock, 100, &all);
     join(&m, &c);
     let complete = LedgerOperation::TransferComplete {
+        fee: None,
         transfer_id: [4; 32],
         script_witness: DescriptorWitness { stack: vec![] },
         commitment: None,

@@ -767,6 +767,7 @@ mod tests {
         let auth = Dep16Authorizer::new();
 
         let good = LedgerOperation::TransferComplete {
+            fee: None,
             transfer_id: [0x77; 32],
             script_witness: DescriptorWitness {
                 stack: vec![preimage_bytes.to_vec()],
@@ -780,6 +781,7 @@ mod tests {
         );
 
         let bad = LedgerOperation::TransferComplete {
+            fee: None,
             transfer_id: [0x77; 32],
             script_witness: DescriptorWitness {
                 stack: vec![vec![0xcd; 32]],
@@ -793,6 +795,7 @@ mod tests {
         );
 
         let empty = LedgerOperation::TransferComplete {
+            fee: None,
             transfer_id: [0x77; 32],
             script_witness: DescriptorWitness::new(),
             commitment: None,
@@ -814,6 +817,7 @@ mod tests {
         let auth = Dep16Authorizer::new();
 
         let good = LedgerOperation::TransferComplete {
+            fee: None,
             transfer_id: [0x88; 32],
             script_witness: DescriptorWitness {
                 stack: vec![sk.secret_bytes().to_vec()],
@@ -828,6 +832,7 @@ mod tests {
 
         let (other_sk, _) = keypair(0x43);
         let bad = LedgerOperation::TransferComplete {
+            fee: None,
             transfer_id: [0x88; 32],
             script_witness: DescriptorWitness {
                 stack: vec![other_sk.secret_bytes().to_vec()],
@@ -857,6 +862,7 @@ mod tests {
         let auth = Dep16Authorizer::new();
 
         let op_unsigned = LedgerOperation::TransferComplete {
+            fee: None,
             transfer_id: [0x99; 32],
             script_witness: DescriptorWitness::new(),
             commitment: None,
@@ -868,6 +874,7 @@ mod tests {
         let sig = verifier.sign(&sk, &msg);
 
         let both = LedgerOperation::TransferComplete {
+            fee: None,
             transfer_id: [0x99; 32],
             script_witness: DescriptorWitness {
                 stack: vec![preimage_bytes.to_vec(), sig.0.clone()],
@@ -881,6 +888,7 @@ mod tests {
         );
 
         let only_preimage = LedgerOperation::TransferComplete {
+            fee: None,
             transfer_id: [0x99; 32],
             script_witness: DescriptorWitness {
                 stack: vec![preimage_bytes.to_vec()],

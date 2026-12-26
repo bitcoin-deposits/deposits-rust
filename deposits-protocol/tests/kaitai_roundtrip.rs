@@ -336,6 +336,7 @@ fn transfer_lock() {
 #[test]
 fn transfer_complete() {
     test_roundtrip(&LedgerOperation::TransferComplete {
+        fee: None,
         transfer_id: h32(),
         script_witness: wit(),
         commitment: None,

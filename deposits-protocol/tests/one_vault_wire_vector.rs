@@ -190,3 +190,49 @@ fn the_removal_and_the_seat_decode_to_their_fields() {
         "removal_hash is the removal's content hash"
     );
 }
+
+/// DEP-23 §11 rule 3: a `TransferComplete` may name the fee collected "in the same `fee`
+/// field" as the `TransferLock` (TLV 12, eight bytes). These are the bytes cl-deposits'
+/// `encode-operation` gives for a completion of transfer 04…04 with the witness 07…07: with
+/// no fee, with a fee of 20, of 0 (named, and not the same as none), and of 100002 beside the
+/// four balance declarations. Each decodes to its fields and encodes back to the same bytes.
+#[test]
+fn a_completion_carries_the_fee_it_names_in_the_locks_field() {
+    use deposits_protocol::messages::BalanceCommitment;
+    let id = "dc20".to_owned() + &"04".repeat(32);
+    let witness = "e0220120".to_owned() + &"07".repeat(32);
+    let cases: [(String, Option<u64>, Option<(u64, u64)>); 4] = [
+        (format!("000147{id}{witness}"), None, None),
+        (format!("0001470c080000000000000014{id}{witness}"), Some(20), None),
+        (format!("0001470c080000000000000000{id}{witness}"), Some(0), None),
+        (
+            format!(
+                "0001470c0800000000000186a2{id}df08000000003e9433de{witness}\
+                 e1080000000000000000e3080000000002faf080e5080000000000000000"
+            ),
+            Some(100_002),
+            Some((1_049_899_998, 50_000_000)),
+        ),
+    ];
+    for (hex_bytes, named, balances) in cases {
+        let bytes = hex::decode(&hex_bytes).unwrap();
+        let op = LedgerOperation::tlv_decode(&bytes).unwrap();
+        let LedgerOperation::TransferComplete {
+            transfer_id,
+            script_witness,
+            fee,
+            commitment,
+            dest_commitment,
+        } = &op
+        else {
+            panic!("not a TransferComplete: {hex_bytes}")
+        };
+        assert_eq!(*transfer_id, [4; 32]);
+        assert_eq!(script_witness.stack, vec![vec![7u8; 32]]);
+        assert_eq!(*fee, named, "{hex_bytes}");
+        let declared = |c: &Option<BalanceCommitment>| c.as_ref().map(|c| (c.balance_after, c.locked_after));
+        assert_eq!(declared(commitment), balances.map(|(b, _)| (b, 0)));
+        assert_eq!(declared(dest_commitment), balances.map(|(_, d)| (d, 0)));
+        assert_eq!(hex::encode(op.tlv_encode()), hex_bytes.replace(' ', ""));
+    }
+}
