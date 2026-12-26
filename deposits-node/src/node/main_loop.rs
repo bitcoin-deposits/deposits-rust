@@ -2371,9 +2371,11 @@ impl Node {
                         }
                     }
 
-                    // Update interested ledgers + poll filter
-                    self.nostr
-                        .set_interested_ledgers(all_ledger_ids.iter().cloned());
+                    // Update interested ledgers + poll filter. A consent we wait for is
+                    // answered at the member's ledger, not one of ours: its interest stays.
+                    self.nostr.set_interested_ledgers(
+                        all_ledger_ids.iter().cloned().chain(self.consent_ledgers_awaited()),
+                    );
                     self.nostr.set_request_ledger_filter(all_ledger_ids.clone());
                     reload_step!("store_tips_filters");
 

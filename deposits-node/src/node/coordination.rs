@@ -1037,11 +1037,11 @@ impl Node {
 
         let (tx, rx) = tokio::sync::oneshot::channel();
 
-        // Temporarily add member's ledger to our interest set so we receive
-        // the response (which is tagged with member_ledger_id).
-        self.nostr
-            .add_interested_ledger(member_ledger_id.to_string());
-
+        // The response is tagged with member_ledger_id: that ledger joins our interest set
+        // once the wait is on record below, and stays in it until the wait ends. Added here
+        // alone, it was dropped by the next reload of the set (every 5 s, our own ledgers),
+        // and a consent that came after one was thrown away unread: the member had joined
+        // and the operator timed out.
         // The request names the member (`p` tag) as well: one that does not operate the ledger it
         // is asked at then says so, where an unnamed one is silent.
         let wait = ConsentWait {
@@ -1064,6 +1064,9 @@ impl Node {
                     // what a failed publish, or an asker that gave up, left behind
                     pending.retain(|_, w| !w.tx.is_closed());
                     pending.insert(id.to_string(), wait);
+                    drop(pending);
+                    self.nostr
+                        .add_interested_ledger(member_ledger_id.to_string());
                 },
             )
             .await

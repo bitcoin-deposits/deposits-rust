@@ -352,6 +352,43 @@ impl ConsentWait {
     }
 }
 
+/// The ledgers the consents still waited for are answered at. A response carries the tag of
+/// the ledger its request was sent to, the member's, so each of these stays in the
+/// transport's interest set for as long as its wait lasts.
+pub(crate) fn consent_ledgers(pending: &HashMap<String, ConsentWait>) -> Vec<String> {
+    pending
+        .values()
+        .filter(|w| !w.tx.is_closed())
+        .map(|w| w.asked_at.clone())
+        .collect()
+}
+
+#[cfg(test)]
+mod consent_ledgers_tests {
+    use super::*;
+
+    fn wait(asked_at: &str) -> (ConsentWait, tokio::sync::oneshot::Receiver<Result<ConsentResult, String>>) {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let secret = bitcoin::secp256k1::SecretKey::from_slice(&[7u8; 32]).unwrap();
+        let member = PublicKey::from_secret_key(&Secp256k1::new(), &secret);
+        (ConsentWait { member, asked_at: asked_at.to_string(), ledger_id: "ours".to_string(), tx }, rx)
+    }
+
+    #[test]
+    fn a_wait_names_the_ledger_it_is_answered_at_until_its_asker_gives_up() {
+        let (a, _held) = wait("aa");
+        let (b, gone) = wait("bb");
+        let mut pending = HashMap::new();
+        pending.insert("r1".to_string(), a);
+        pending.insert("r2".to_string(), b);
+        let mut both = consent_ledgers(&pending);
+        both.sort();
+        assert_eq!(both, vec!["aa".to_string(), "bb".to_string()]);
+        drop(gone);
+        assert_eq!(consent_ledgers(&pending), vec!["aa".to_string()]);
+    }
+}
+
 /// Result of a consent request from a quorum member
 #[derive(Debug, Clone)]
 pub struct ConsentResult {
@@ -818,6 +855,11 @@ pub struct Node {
 }
 
 impl Node {
+    /// [`consent_ledgers`] of the consents this node waits for now.
+    pub(crate) fn consent_ledgers_awaited(&self) -> Vec<String> {
+        consent_ledgers(&self.pending_consent_requests.lock().unwrap())
+    }
+
     /// Clock-skew buffer (seconds) when computing `since` for relay fetches.
     const RELAY_FETCH_CLOCK_SKEW_SECS: u64 = 30;
     /// Events requested per relay page during joined-ledger reimport.
