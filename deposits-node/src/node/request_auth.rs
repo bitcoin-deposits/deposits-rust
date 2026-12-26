@@ -56,6 +56,8 @@ pub(crate) const REQUESTS: &[(&str, Caller, About)] = {
         ("quorum_join", Operator, Operated),
         ("quorum_begin", Operator, Operated),
         ("first_rotation", Operator, Operated),
+        // A key of a vault's own hands, on a ledger another operates.
+        ("removal_splice", Operator, Held),
         ("quorum_upgrade", Operator, Operated),
         ("deposit_credit", Operator, Operated),
         ("bump", Operator, Operated),

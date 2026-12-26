@@ -542,10 +542,44 @@ impl super::Node {
             self.attest_absent(ledger_id, state).await?;
         }
         let chain = self.chain();
-        let op = with_move(&*chain, history, state, removal_draft(state, terms))?;
+        let draft = removal_draft(state, terms);
+        let mut spliced = None;
+        let op = match with_move(&*chain, history, state, draft.clone()) {
+            // §6: a removal that cannot meet a MUST takes the splice-in we were named, whole
+            Err(short) if short.ends_with("it needs a splice-in") => {
+                let named = self.removal_splice(ledger_id).ok_or(format!(
+                    "{short}, and we were named no outpoint to splice in"
+                ))?;
+                let (txid, vout) = named.outpoint()?;
+                let sats = chain
+                    .unspent_output(&crate::vault_chain::Outpoint { txid, vout })?
+                    .ok_or("the splice-in named for this removal is spent or unknown")?
+                    .amount;
+                let mut draft = draft;
+                if let LedgerOperation::QuorumRemoval {
+                    splice_in_outpoint,
+                    splice_in_amount,
+                    ..
+                } = &mut draft
+                {
+                    *splice_in_outpoint = Some((txid, vout));
+                    *splice_in_amount = Some(sats * 1000);
+                }
+                spliced = Some(sats);
+                with_move(&*chain, history, state, draft)?
+            }
+            built => built?,
+        };
         // what a signer checks of the move, before anyone is asked
         one_vault::check_removal_move(&*chain, history, state, &op, state.chain_tip_hash)?;
         let update = self.commit_vault_record(ledger_id, history, state, op).await?;
+        if let Some(sats) = spliced {
+            tracing::warn!(
+                "removal on {}… takes the splice-in of {sats} sats named for it (§6)",
+                &ledger_id[..16.min(ledger_id.len())]
+            );
+            self.clear_removal_splice(ledger_id);
+        }
         tracing::warn!(
             "removal recorded on {}… at seq {}: {} key(s) removed{}",
             &ledger_id[..16.min(ledger_id.len())],
@@ -557,6 +591,47 @@ impl super::Node {
                 .unwrap_or_default()
         );
         Ok(update)
+    }
+
+    /// §6: name the outpoint (ours, confirmed: DEP-20 §4) a removal we record on `ledger_id`
+    /// may take as its splice-in. It is used only by a removal that §6 says needs one, and
+    /// then whole. As cl-deposits' `set-removal-splice`; kept across a restart.
+    pub(crate) fn set_removal_splice(
+        &self,
+        ledger_id: &str,
+        outpoint: ([u8; 32], u32),
+    ) -> Result<(), String> {
+        use super::vault_rotation::{read_splices, write_splices, SeatSplice, REMOVAL_SPLICES};
+        let state = (self.handler.ledgers.lock().unwrap().get(ledger_id))
+            .map(|a| a.read().unwrap().state.clone())
+            .ok_or("ledger not found")?;
+        if !state.is_one_vault() || self.vault_key_in(&state).is_none() {
+            return Err("we hold no key of this ledger's vault: no removal of it is ours to record".into());
+        }
+        let mut all = read_splices(&self.data_dir, REMOVAL_SPLICES);
+        all.insert(
+            ledger_id.to_string(),
+            SeatSplice {
+                txid: hex::encode(outpoint.0),
+                vout: outpoint.1,
+                collateral_msats: None,
+            },
+        );
+        write_splices(&self.data_dir, REMOVAL_SPLICES, &all)
+    }
+
+    /// The splice-in named for a removal we record on `ledger_id`.
+    pub(crate) fn removal_splice(&self, ledger_id: &str) -> Option<super::vault_rotation::SeatSplice> {
+        use super::vault_rotation::{read_splices, REMOVAL_SPLICES};
+        read_splices(&self.data_dir, REMOVAL_SPLICES).remove(ledger_id)
+    }
+
+    fn clear_removal_splice(&self, ledger_id: &str) {
+        use super::vault_rotation::{read_splices, write_splices, REMOVAL_SPLICES};
+        let mut all = read_splices(&self.data_dir, REMOVAL_SPLICES);
+        if all.remove(ledger_id).is_some() {
+            let _ = write_splices(&self.data_dir, REMOVAL_SPLICES, &all);
+        }
     }
 
     /// §5 check 3, §10: we say an operator is absent only when the relays show our copy of

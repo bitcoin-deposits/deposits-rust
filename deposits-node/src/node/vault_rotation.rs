@@ -26,7 +26,7 @@ pub(crate) struct SeatSplice {
 }
 
 impl SeatSplice {
-    fn outpoint(&self) -> Result<([u8; 32], u32), String> {
+    pub(super) fn outpoint(&self) -> Result<([u8; 32], u32), String> {
         let txid = hex::decode(&self.txid)
             .ok()
             .and_then(|b| <[u8; 32]>::try_from(b).ok())
@@ -42,26 +42,31 @@ pub(crate) fn parse_outpoint(s: &str) -> Option<([u8; 32], u32)> {
     Some((<[u8; 32]>::try_from(hex::decode(t).ok()?).ok()?, v.parse().ok()?))
 }
 
-fn splices_file(data_dir: &std::path::Path) -> std::path::PathBuf {
-    data_dir.join("seat_splices.json")
-}
+/// The splice-ins named for our first rotations, by ledger.
+const SEAT_SPLICES: &str = "seat_splices.json";
+/// The splice-ins named for removals we may record (§6), by ledger.
+pub(super) const REMOVAL_SPLICES: &str = "removal_splices.json";
 
-fn read_splices(data_dir: &std::path::Path) -> std::collections::BTreeMap<String, SeatSplice> {
-    std::fs::read(splices_file(data_dir))
+pub(super) fn read_splices(
+    data_dir: &std::path::Path,
+    file: &str,
+) -> std::collections::BTreeMap<String, SeatSplice> {
+    std::fs::read(data_dir.join(file))
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or_default()
 }
 
-fn write_splices(
+pub(super) fn write_splices(
     data_dir: &std::path::Path,
+    file: &str,
     all: &std::collections::BTreeMap<String, SeatSplice>,
 ) -> Result<(), String> {
-    let path = splices_file(data_dir);
+    let path = data_dir.join(file);
     let tmp = path.with_extension("json.tmp");
     std::fs::write(&tmp, serde_json::to_vec_pretty(all).map_err(|e| e.to_string())?)
         .and_then(|_| std::fs::rename(&tmp, &path))
-        .map_err(|e| format!("seat_splices.json: {e}"))
+        .map_err(|e| format!("{file}: {e}"))
 }
 
 /// The unsigned rungs of the rotation we are recording on a ledger, which its cosigners
@@ -325,7 +330,7 @@ impl super::Node {
         if !state.seated.as_ref().is_some_and(|s| self.is_me(&s.key)) {
             return Err("we hold no seat on this ledger that awaits its first rotation".into());
         }
-        let mut all = read_splices(&self.data_dir);
+        let mut all = read_splices(&self.data_dir, SEAT_SPLICES);
         all.insert(
             ledger_id.to_string(),
             SeatSplice {
@@ -334,20 +339,20 @@ impl super::Node {
                 collateral_msats,
             },
         );
-        write_splices(&self.data_dir, &all)?;
+        write_splices(&self.data_dir, SEAT_SPLICES, &all)?;
         let height = self.chain().height()?;
         Ok(self.first_rotation_due(&state, height))
     }
 
     /// The splice-in named for our first rotation of `ledger_id`.
     pub(crate) fn seat_splice(&self, ledger_id: &str) -> Option<SeatSplice> {
-        read_splices(&self.data_dir).remove(ledger_id)
+        read_splices(&self.data_dir, SEAT_SPLICES).remove(ledger_id)
     }
 
     fn clear_seat_splice(&self, ledger_id: &str) {
-        let mut all = read_splices(&self.data_dir);
+        let mut all = read_splices(&self.data_dir, SEAT_SPLICES);
         if all.remove(ledger_id).is_some() {
-            let _ = write_splices(&self.data_dir, &all);
+            let _ = write_splices(&self.data_dir, SEAT_SPLICES, &all);
         }
     }
 
@@ -373,7 +378,7 @@ impl super::Node {
     /// [`Self::first_rotation_due`], with the splice-in named for it. Without one named,
     /// nothing: the collateral is ours to choose.
     pub(crate) async fn drive_first_rotations(&self) {
-        let named = read_splices(&self.data_dir);
+        let named = read_splices(&self.data_dir, SEAT_SPLICES);
         if named.is_empty() {
             return;
         }

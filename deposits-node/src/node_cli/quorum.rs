@@ -13,7 +13,7 @@ use std::str::FromStr;
 pub async fn quorum_command(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     if args.is_empty() {
         eprintln!(
-            "Usage: deposits-node quorum <add|remove|join|begin|repair|refresh|request|list|form-with|show-identity|candidate> [args...]"
+            "Usage: deposits-node quorum <add|remove|join|begin|first-rotation|removal-splice|repair|refresh|request|list|form-with|show-identity|candidate> [args...]"
         );
         eprintln!("  add            Add a single quorum member to our ledger");
         eprintln!("  remove         Remove a quorum member from our ledger");
@@ -39,6 +39,7 @@ pub async fn quorum_command(args: &[String]) -> Result<(), Box<dyn std::error::E
         "join" => quorum_join_cmd(&args[1..]).await,
         "begin" => quorum_begin(&args[1..]).await,
         "first-rotation" => quorum_first_rotation(&args[1..]).await,
+        "removal-splice" => quorum_removal_splice(&args[1..]).await,
         "upgrade" => quorum_upgrade(&args[1..]).await,
         "repair" => quorum_repair(&args[1..]).await,
         "refresh" => quorum_refresh(&args[1..]).await,
@@ -50,7 +51,7 @@ pub async fn quorum_command(args: &[String]) -> Result<(), Box<dyn std::error::E
         cmd => {
             eprintln!("Unknown quorum subcommand: {}", cmd);
             eprintln!(
-                "Usage: deposits-node quorum <add|remove|join|begin|repair|refresh|request|list|form-with|show-identity|candidate> [args...]"
+                "Usage: deposits-node quorum <add|remove|join|begin|first-rotation|removal-splice|repair|refresh|request|list|form-with|show-identity|candidate> [args...]"
             );
             Ok(())
         }
@@ -666,6 +667,46 @@ async fn quorum_first_rotation(args: &[String]) -> Result<(), Box<dyn std::error
     let due = result.get("due").and_then(|v| v.as_bool()).unwrap_or(false);
     println!("Splice-in named for the first rotation of {ledger}");
     println!("  Due now: {due}");
+    Ok(())
+}
+
+/// Name the outpoint a removal we record may splice in (DEP-23 §6).
+/// Usage: quorum removal-splice <ledger_id> --splice <TXID:VOUT>
+async fn quorum_removal_splice(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    use bitcoin::hashes::Hash;
+    let mut ledger: Option<String> = None;
+    let mut splice: Option<String> = None;
+    let mut config_args = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--splice" if i + 1 < args.len() => {
+                let (t, v) = args[i + 1]
+                    .split_once(':')
+                    .ok_or("--splice expects TXID:VOUT")?;
+                let txid: bitcoin::Txid = t.parse().map_err(|_| "--splice: bad txid")?;
+                let vout: u32 = v.parse().map_err(|_| "--splice: bad vout")?;
+                splice = Some(format!("{}:{}", hex::encode(txid.to_byte_array()), vout));
+                i += 1;
+            }
+            a if a.starts_with("--") => {
+                config_args.push(args[i].clone());
+                if i + 1 < args.len() && !args[i + 1].starts_with("--") {
+                    config_args.push(args[i + 1].clone());
+                    i += 1;
+                }
+            }
+            _ if ledger.is_none() => ledger = Some(args[i].clone()),
+            _ => {}
+        }
+        i += 1;
+    }
+    let ledger = ledger.ok_or("Ledger ID required")?;
+    let splice = splice.ok_or("--splice TXID:VOUT required: the outpoint a removal may take")?;
+    let config = parse_config(&config_args)?;
+    let params = serde_json::json!({ "splice_in_outpoint": splice });
+    send_daemon_request(&config, &ledger, "removal_splice", params).await?;
+    println!("Splice-in named for a removal on {ledger}");
     Ok(())
 }
 

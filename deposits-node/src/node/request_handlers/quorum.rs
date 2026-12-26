@@ -1333,4 +1333,35 @@ impl Node {
             Err(e) => (false, None, Some(e)),
         }
     }
+
+    /// `removal_splice` (DEP-23 §6): name the outpoint of ours ("splice_in_outpoint" as
+    /// `quorum_begin` takes it) that a removal we record on a ledger whose vault we hold a key
+    /// of may splice in. Only a removal that cannot pay its way without one takes it.
+    pub(crate) async fn process_removal_splice_request(
+        &self,
+        request: &crate::nostr::LedgerRequest,
+    ) -> (bool, Option<String>, Option<String>) {
+        let ledger_id = match self.resolve_to_ledger_id(&request.ledger_id) {
+            Ok(id) => id,
+            Err(e) => return (false, None, Some(e)),
+        };
+        let Some(outpoint) = (request.params.get("splice_in_outpoint"))
+            .and_then(|v| v.as_str())
+            .and_then(crate::node::vault_rotation::parse_outpoint)
+        else {
+            return (
+                false,
+                None,
+                Some("splice_in_outpoint is <txid hex>:<vout>".to_string()),
+            );
+        };
+        match self.set_removal_splice(&ledger_id, outpoint) {
+            Ok(()) => (
+                true,
+                Some(serde_json::json!({ "status": "SUCCESS" }).to_string()),
+                None,
+            ),
+            Err(e) => (false, None, Some(e)),
+        }
+    }
 }

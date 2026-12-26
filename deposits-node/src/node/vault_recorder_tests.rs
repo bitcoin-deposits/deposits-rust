@@ -39,11 +39,17 @@ fn on(c: &Chain, by: &Keypair, seed: u8, height: u32, cosigners: &[&Keypair]) ->
 
 /// [`with_vault`], each member having named what it would take over (§8.2): enough for this
 /// vault, so all three can be drawn.
-fn vault_of_successors(net: &TestNet, by: &Keypair, name: &str, members: &[(Keypair, String)]) -> Chain {
+fn vault_of_successors(
+    net: &TestNet,
+    by: &Keypair,
+    name: &str,
+    members: &[(Keypair, String)],
+    col: u64,
+) -> Chain {
     use super::acquisition_tests::{add, begin, stage_standbys};
     use super::acquisition_tests::VaultSpec;
     use deposits_core::messages::QuorumMemberRef;
-    let mut c = Chain::open(by, name, RES, COL);
+    let mut c = Chain::open(by, name, RES, col);
     for (m, lid) in members {
         let mut op = add(&c, by, m, lid, None);
         if let LedgerOperation::QuorumAddMember { succession_max_msats, .. } = &mut op {
@@ -59,21 +65,26 @@ fn vault_of_successors(net: &TestNet, by: &Keypair, name: &str, members: &[(Keyp
         protocol_version: deposits_core::ruleset::CURRENT.into(),
     };
     let out = spec.output(&by.public_key(), bitcoin::Network::Regtest).unwrap();
-    let vault = net.chain.fund(out.script_pubkey(), (RES + COL) / 1000);
+    let vault = net.chain.fund(out.script_pubkey(), (RES + col) / 1000);
     let refs = (members.iter())
         .map(|(m, l)| QuorumMemberRef::new(m.public_key(), l.clone()))
         .collect();
-    let op = begin(out.address.to_string(), vault, &spec, refs, RES, COL);
+    let op = begin(out.address.to_string(), vault, &spec, refs, RES, col);
     let signers: Vec<&Keypair> = members.iter().map(|(m, _)| m).collect();
     c.push(by, op, 21, &signers);
     c
 }
 
 pub(super) async fn world() -> World {
+    world_with(COL, 0).await
+}
+
+/// [`world`] with a vault whose collateral is `col`, and whose first deposit holds `held`.
+async fn world_with(col: u64, held: u64) -> World {
     let net = TestNet::new(H).await;
     let op = kp(OP);
     let name = "bcrt1qrecorder";
-    let id = hex::encode(Chain::open(&op, name, RES, COL).id);
+    let id = hex::encode(Chain::open(&op, name, RES, col).id);
     let mut m = Vec::new();
     let mut seats = Vec::new();
     for seed in [31u8, 32, 33] {
@@ -89,10 +100,15 @@ pub(super) async fn world() -> World {
         seats.push((node.kp, hex::encode(own.id)));
         m.push(node);
     }
-    let c = vault_of_successors(&net, &op, name, &seats);
+    let c = vault_of_successors(&net, &op, name, &seats, col);
     let keys: Vec<&Keypair> = seats.iter().map(|(k, _)| k).collect();
     let c = on(&c, &op, 1, H, &keys[..2]);
-    let good = on(&c, &op, 2, H, &keys[..2]);
+    let mut good = on(&c, &op, 2, H, &keys[..2]);
+    if held > 0 {
+        let paid = super::batch_rules_tests::credit(1, held, "paid-in");
+        let paid = state(&good).fill_balance_commitments_at(paid, H);
+        good.push(&op, paid, H, &keys[..2]);
+    }
     assert_eq!(hex::encode(good.id), id);
     for node in &mut m {
         node.hold(&good);
@@ -408,4 +424,81 @@ async fn the_drawn_key_takes_the_seat_and_a_passed_over_one_loses_it() {
     eprintln!("seats taken: {seats:?}");
     assert_eq!(seats.len(), 2, "two of our keys were drawn in turn");
     assert!(seats[1].0 > seats[0].0 && seats[0].1 != seats[1].1);
+}
+
+/// §6: "A removal that cannot meet a MUST above needs a splice-in: any key may supply one."
+/// The vault holds what its depositors are owed and nothing more, so nothing pays the fee of
+/// the move that removes its lapsed operator. With no outpoint named the key whose turn it is
+/// records nothing and says why. With one named (its own, confirmed) the removal it records
+/// names the outpoint and its value, the vault's keys sign the record and input 0 of its move,
+/// the recorder signs input 1, and what the splice-in brought beyond the fee stays in the
+/// move's outputs. The outpoint named is spent with it. The flow is that of cl-deposits' gate
+/// "a vacant ledger with no stake: a key is removed by a removal with a splice-in".
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_removal_that_cannot_pay_its_way_takes_the_splice_in_its_recorder_named() {
+    use bitcoin::hashes::Hash;
+    let w = world_with(0, RES).await;
+    let me = &w.m[0];
+    let chain = me.node.chain();
+    let before = me.ledger(&w.id).state;
+    assert_eq!(before.total_deposit_balance(), before.reserves_amount, "all of the vault is owed");
+    assert_eq!(before.collateral_amount, 0);
+    w.net.mine(EXPIRY - H + 1, &w.nodes());
+    assert_eq!(me.node.note_absent_operators(), vec![w.id.clone()]);
+    w.net.mine(10, &w.nodes());
+    assert!(me.node.drive_removal(&w.id).await.is_none(), "nothing pays the fee: not recorded");
+    let (history, base) = me.node.removal_base(&w.id).await.unwrap();
+    let grounds = one_vault::removal_grounds(&me.node.data_dir, &w.id).expect("grounds");
+    let terms = super::vault_recorder::removal_terms(&base, &grounds, &[], chain.height().unwrap());
+    let e = me.node.record_removal(&w.id, &history, &base, &terms).await.unwrap_err();
+    assert!(
+        e.contains("it needs a splice-in, and we were named no outpoint to splice in"),
+        "{e}"
+    );
+    assert_eq!(me.ledger(&w.id).state.chain_tip_hash, w.good.tip());
+
+    // an outpoint of the recorder's own
+    let splice = w.net.chain.fund(me.script(), 2_000);
+    w.net.mine(1, &w.nodes());
+    let outpoint = (splice.txid.to_byte_array(), splice.vout);
+    me.node.set_removal_splice(&w.id, outpoint).expect("a key of the vault names a splice-in");
+    let u = me.node.drive_removal(&w.id).await.expect("the removal is recorded");
+    let LedgerOperation::QuorumRemoval {
+        splice_in_outpoint,
+        splice_in_amount,
+        amount,
+        collateral_amount,
+        vacate_reason,
+        rotation_rungs,
+        ..
+    } = LedgerOperation::tlv_decode(&u.message).unwrap()
+    else {
+        panic!("not a removal")
+    };
+    assert_eq!(vacate_reason, Some(3));
+    assert_eq!(splice_in_outpoint, Some(outpoint), "the record names the splice-in");
+    assert_eq!(splice_in_amount, Some(2_000_000), "and its value");
+    assert_eq!(u.cosignatures.len(), 3, "T of the vault's keys, ours counted");
+    assert!(w.all_hold(u.chain_hash()).await, "every replica takes it");
+    assert_eq!(collateral_amount, 0);
+    assert!(amount >= before.total_deposit_balance(), "reserves cover what is owed");
+    assert!(amount >= before.reserves_amount, "reserves fall in no case");
+
+    // the move: the vault and the splice-in, each signed by its own
+    let tx = w.net.chain.spender(w.vault()).expect("the removal's move is broadcast");
+    assert_eq!(tx.compute_txid().to_byte_array(), rotation_rungs[0]);
+    assert_eq!(tx.input.len(), 2);
+    assert_eq!(tx.input[1].previous_output, splice);
+    assert!(tx.input.iter().all(|i| i.sequence.0 == 0xffff_fffd), "both replaceable");
+    assert_eq!(tx.input[0].witness.iter().filter(|i| i.len() == 64).count(), 3, "T signatures on chain");
+    assert_eq!(tx.input[1].witness.len(), 2, "the recorder signs its splice-in");
+    assert_eq!(tx.output[0].value.to_sat() * 1000, amount, "output 0 is the next vault");
+    assert_eq!(deposits_core::onevault::anchor_of(&tx), Some(u.previous_hash));
+    let out: u64 = tx.output.iter().map(|o| o.value.to_sat()).sum();
+    let fee = before.reserves_amount / 1000 + 2_000 - out;
+    assert!(fee > 0 && fee < 2_000, "the splice-in paid the fee ({fee} sats), and the rest stays in the move");
+    assert!(me.node.removal_splice(&w.id).is_none(), "the outpoint named is spent with the removal");
+    let l = me.ledger(&w.id).state;
+    assert!(l.vacant.is_some() && l.reserves_amount == amount);
+    assert!(me.node.drive_removal(&w.id).await.is_none());
 }

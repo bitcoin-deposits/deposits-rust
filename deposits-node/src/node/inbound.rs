@@ -352,6 +352,7 @@ impl Node {
             "consent_request" => self.process_consent_request(&request).await,
             "quorum_begin" => self.process_quorum_begin_request(&request).await,
             "first_rotation" => self.process_first_rotation_request(&request).await,
+            "removal_splice" => self.process_removal_splice_request(&request).await,
             "quorum_upgrade" => self.process_quorum_upgrade_request(&request).await,
             "dormancy_offer" | "dormancy_accept" | "dormancy_notice" | "dormancy_credit" => {
                 self.process_dormancy_request(&request).await

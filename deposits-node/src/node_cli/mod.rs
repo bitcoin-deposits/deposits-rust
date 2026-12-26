@@ -142,6 +142,10 @@ QUORUM SUBCOMMANDS:
                     After taking a vacant one-vault ledger's seat (DEP-23): name the confirmed
                     P2WPKH output of our key that brings its collateral. The node records the
                     rotation once the staged quorum's notice has run.
+    quorum removal-splice <ledger_id> --splice <TXID:VOUT>
+                    As a key of a one-vault ledger's vault (DEP-23): name the confirmed P2WPKH
+                    output of our key that a removal we record may splice in. Only a removal
+                    that cannot pay its fee without one takes it.
     quorum begin [reserves_id] [--collateral-ratio <F>]
                     Activate quorum-based Taproot spending (rotates reserves into multisig).
                     Without --collateral-ratio, preserves the split from `ledger open`.
