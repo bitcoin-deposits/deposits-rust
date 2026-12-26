@@ -376,6 +376,8 @@ async fn the_drawn_key_takes_the_seat_and_a_passed_over_one_loses_it() {
         assert_eq!(l.state.seated_operator(), Some(drawn.pk()));
         assert_eq!(l.role, deposits_core::ledger::LedgerRole::Operator, "it operates from here");
         assert_eq!(other.ledger(&w.id).role, deposits_core::ledger::LedgerRole::Partner);
+        assert!(drawn.node.is_operator_of_ledger(&w.id), "and answers as its operator");
+        assert!(!other.node.is_operator_of_ledger(&w.id));
         // a restart reads the same ledger back from its log: the removal and the seat fold by
         // the keys that recorded them
         let disk = crate::handler::DepositsHandler::load_ledgers_from_disk(&drawn.node.data_dir.join("wallet"));
@@ -395,6 +397,10 @@ async fn the_drawn_key_takes_the_seat_and_a_passed_over_one_loses_it() {
                 lost.ledger(&w.id).role,
                 deposits_core::ledger::LedgerRole::Partner,
                 "the key passed over operates it no more"
+            );
+            assert!(
+                !lost.node.is_operator_of_ledger(&w.id),
+                "nor does it answer as the operator it was"
             );
         }
         seats.push((round.round, winner));

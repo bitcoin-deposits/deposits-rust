@@ -603,3 +603,62 @@ async fn the_first_rotation_pays_who_asked_to_leave_under_the_old_keys() {
         assert_eq!(s.reserves_amount, s.total_deposit_balance());
     }
 }
+
+/// DEP-20 §8: the seated operator gives a dormancy notice, and its rotation past the notice's
+/// height consumes it: the record names the notice (`consumed_notice`, without which no
+/// replica takes it), and pays every dormant deposit it spins out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rotation_past_a_dormancy_notice_names_the_notice_it_consumes() {
+    use bitcoin::hashes::{sha256, Hash};
+    let w = world().await;
+    let winner = w.seated().await;
+    let (members, standbys) = rotate_first(&w, winner, Some(150_000_000)).await;
+    w.net.mine(1, &w.nodes());
+    let id = &w.id;
+    let chain = winner.node.chain();
+    let height = chain.height().unwrap();
+    let wait = winner.ledger(id).state.dormancy_notice_blocks;
+    let notice = LedgerOperation::DormancyNotice {
+        rotation_height: height + wait,
+        migration_receiver: None,
+        manifest_hash: None,
+        migration_manifest: Vec::new(),
+        dormancy_accept: None,
+        premium: None,
+        receiver_quorum_begin: None,
+    };
+    winner.node.commit_operation(id, notice).await.expect("the notice is recorded");
+    let noticed = tip_of(winner, id);
+    let notice_id = sha256::Hash::hash(&noticed.message).to_byte_array();
+    assert!(w.all_hold(noticed.chain_hash()).await);
+    for n in &members {
+        w.stage(winner, n, 0).await.expect("a member is staged again");
+    }
+    for n in &standbys {
+        w.stage(winner, n, 1).await.expect("a standby is staged again");
+    }
+    assert_eq!(winner.ledger(id).state.consumed_notice_id(height + wait - 1), None);
+    w.net.mine(wait, &w.nodes());
+    let owed = winner.ledger(id).state;
+    assert_eq!(owed.consumed_notice_id(height + wait), Some(notice_id));
+    let (qb, rung0) = winner
+        .node
+        .rotate_one_vault(id, super::vault_rotation::RotationAsk::default())
+        .await
+        .expect("the rotation is recorded");
+    let LedgerOperation::QuorumBegin { consumed_notice, dormancy_outputs, amount, .. } =
+        LedgerOperation::tlv_decode(&qb.message).unwrap()
+    else {
+        panic!("no QuorumBegin")
+    };
+    assert_eq!(consumed_notice, Some(notice_id), "the record names the notice it consumes");
+    assert!(w.all_hold(qb.chain_hash()).await, "every replica takes the rotation");
+    assert!(rung0.is_some(), "its move is signed and broadcast");
+    let spun: u64 = dormancy_outputs.iter().map(|o| o.amount).sum();
+    assert_eq!(amount, owed.reserves_amount - spun, "reserves fall by what is spun out");
+    for n in w.nodes() {
+        let s = n.ledger(id).state;
+        assert!(s.dormancy_notice.is_none() && s.notice_id.is_none(), "the notice is consumed");
+        assert_eq!(s.total_deposit_balance(), owed.total_deposit_balance() - spun);
+    }
+}

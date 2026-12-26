@@ -196,7 +196,8 @@ impl super::Node {
                 migration_manifest: migration.0.clone(),
                 migration_receiver: migration.1,
                 migration_vout: migration.2,
-                consumed_notice: None,
+                // DEP-20 §8.3: a rotation past a notice's height consumes it, and says so
+                consumed_notice: state.consumed_notice_id(cutoff),
                 rotation_rungs: rungs,
                 max_op_expiry_blocks: Some(deposits_core::types::operator_max_op_expiry_blocks()),
                 collateral_return: None,

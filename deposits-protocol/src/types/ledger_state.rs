@@ -1057,6 +1057,15 @@ impl LedgerState {
         self.rotation_feerate() * (9 + 34)
     }
 
+    /// DEP-20 §8.3: the id (SHA256 of its operation's encoding) of the notice a rotating
+    /// `QuorumBegin` with `cutoff` consumes, which it records as `consumed_notice`.
+    pub fn consumed_notice_id(&self, cutoff: u32) -> Option<[u8; 32]> {
+        let (_, rotation_height) = self.dormancy_notice?;
+        (self.vault_current && cutoff >= rotation_height)
+            .then_some(self.notice_id)
+            .flatten()
+    }
+
     /// DEP-20 §8.2: if a rotating QuorumBegin at `height` consumes the outstanding notice, the
     /// addressable bucket deposits at or above the floor, ascending deposit id:
     /// (deposit_id, balance msat, address script).

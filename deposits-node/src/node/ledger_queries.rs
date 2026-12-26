@@ -3200,6 +3200,7 @@ impl Node {
     /// - A DisputeAcquire operation transferred custody to our node_id.
     ///
     /// Results are cached by (ledger_id, tip scanned up to): see [`operator_of_cached`].
+    /// Not on a one-vault ledger, whose seat changes hands.
     pub(crate) fn is_operator_of_ledger(&self, ledger_id: &str) -> bool {
         // Single lock: resolve canonical_id + get Arc clone
         let (canonical_id, arc) = {
@@ -3223,6 +3224,21 @@ impl Node {
                 }
             }
         };
+
+        // DEP-23 §5, §8: a one-vault ledger's operator is whoever its vault's records leave in
+        // the seat. An operator is removed and a seated key passed over, so no answer is kept:
+        // it is read off the state, and a seat we gave up (`give_up_seat`) is ours no more
+        // though no record has taken it yet.
+        {
+            let l = arc.read().unwrap();
+            if l.state.is_one_vault() {
+                use deposits_core::acceptance::same_party;
+                let ours = |k: &bitcoin::secp256k1::PublicKey| same_party(k, &self.node_id);
+                let gave_up = l.state.seated.as_ref().is_some_and(|s| ours(&s.key))
+                    && l.role != deposits_core::ledger::LedgerRole::Operator;
+                return l.state.seated_operator().is_some_and(|o| ours(&o)) && !gave_up;
+            }
+        }
 
         let cached = self
             .operator_of_cache
