@@ -156,10 +156,12 @@ impl World {
             for n in &self.keys {
                 n.node.drive_vault_duties().await;
             }
-            if let Some(s) = me.ledger(&self.id).state.seated {
-                let tip = me.ledger(&self.id).state.chain_tip_hash;
-                assert!(self.all_hold(tip).await, "every replica takes the seat");
-                return self.holder(&s.key);
+            // the key that took it holds its seat at once; the others when the relay
+            // brings it
+            let took = (self.keys.iter()).map(|n| n.ledger(&self.id).state).find(|s| s.seated.is_some());
+            if let Some(state) = took {
+                assert!(self.all_hold(state.chain_tip_hash).await, "every replica takes the seat");
+                return self.holder(&state.seated.unwrap().key);
             }
             self.net.mine(1, &self.nodes());
         }
