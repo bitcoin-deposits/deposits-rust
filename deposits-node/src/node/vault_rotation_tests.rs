@@ -5,7 +5,7 @@
 //! `inspect/first-rotation-test.lisp`.
 
 use super::acquisition_tests::{add, begin, kp, VaultSpec};
-use super::batch_rules_tests::open;
+use super::batch_rules_tests::{credit, deposit_of, open};
 use super::named_dispute_tests::state;
 use super::test_net::{Chain, TestNet, TestNode};
 use bitcoin::secp256k1::{Keypair, PublicKey};
@@ -20,6 +20,8 @@ const EXPIRY: u32 = 400;
 const RES: u64 = 20_000_000;
 const COL: u64 = 30_000_000;
 const CAP: u64 = 10 * RES;
+/// What the first deposit holds, msats.
+const HELD: u64 = 5_000_000;
 
 /// Five nodes that are the keys of one vault (`keys[..3]` its members, `keys[3..]` its
 /// standbys) and a sixth that is none (`fresh`), each with the ledger it declared when it
@@ -44,6 +46,12 @@ fn staged(c: &Chain, by: &Keypair, m: &Keypair, lid: &str, role: u8) -> LedgerOp
 }
 
 async fn world() -> World {
+    world_where(None).await
+}
+
+/// [`world`], where the first deposit has asked to leave with `leaving` (msats, and the script
+/// to pay) before any node starts.
+async fn world_where(leaving: Option<(u64, Vec<u8>)>) -> World {
     let net = TestNet::new(H).await;
     let op = kp(OP);
     let name = "bcrt1qfirstrotation";
@@ -91,6 +99,13 @@ async fn world() -> World {
     for seed in [1u8, 2] {
         let o = state(&c).fill_balance_commitments_at(open(seed), H);
         c.push(&op, o, H, &signers[..2]);
+    }
+    // the first deposit holds money: what it exits with
+    let paid = state(&c).fill_balance_commitments_at(credit(1, HELD, "paid-in"), H);
+    c.push(&op, paid, H, &signers[..2]);
+    if let Some((asked, to)) = leaving {
+        let request = state(&c).fill_balance_commitments_at(exit_request(asked, &to, H), H);
+        c.push(&op, request, H, &signers[..2]);
     }
     assert_eq!(hex::encode(c.id), id);
     let mut fresh = fresh;
@@ -365,4 +380,224 @@ async fn the_seated_key_stages_a_quorum_rotates_with_its_collateral_and_operates
     assert_eq!(read.state.chain_tip_hash, served.chain_hash());
     assert_eq!(read.role, LedgerRole::Operator);
     assert!(read.state.seated.is_none());
+}
+
+/// What is left of the succession once a key holds the seat, with nothing asserted that the
+/// test above does not: `winner` stages three members (one new to the vault) and two
+/// standbys, splices in 200000 sats, `collateral` msats of them as collateral (`None`: all),
+/// and rotates once the notice has run. Returns the members and standbys it seated.
+async fn rotate_first<'a>(
+    w: &'a World,
+    winner: &TestNode,
+    collateral: Option<u64>,
+) -> (Vec<&'a TestNode>, Vec<&'a TestNode>) {
+    let members: Vec<&TestNode> = (w.keys[..3].iter())
+        .filter(|n| n.pk() != winner.pk())
+        .chain(std::iter::once(&w.fresh))
+        .collect();
+    let standbys: Vec<&TestNode> = w.keys[3..].iter().collect();
+    for n in &members {
+        w.stage(winner, n, 0).await.expect("a member is staged");
+    }
+    for n in &standbys {
+        w.stage(winner, n, 1).await.expect("a standby is staged");
+    }
+    assert!(w.all_hold(tip_of(winner, &w.id).chain_hash()).await);
+    let splice = w.net.chain.fund(winner.script(), 200_000);
+    w.net.mine(1, &w.nodes());
+    let outpoint = (bitcoin::hashes::Hash::to_byte_array(splice.txid), splice.vout);
+    winner.node.set_seat_splice(&w.id, outpoint, collateral).expect("the splice is named");
+    w.net.mine(deposits_core::onevault::KEY_NOTICE_BLOCKS, &w.nodes());
+    winner.node.drive_vault_duties().await;
+    let qb = tip_of(winner, &w.id);
+    assert!(
+        matches!(LedgerOperation::tlv_decode(&qb.message), Ok(LedgerOperation::QuorumBegin { .. })),
+        "the first rotation is recorded: seq {}",
+        qb.sequence_number
+    );
+    assert!(w.all_hold(qb.chain_hash()).await);
+    (members, standbys)
+}
+
+/// The first deposit's signed request, made at `height`, to leave with `asked` msats paid
+/// to `to`.
+fn exit_request(asked: u64, to: &[u8], height: u32) -> LedgerOperation {
+    deposits_core::signing::sign_op(
+        LedgerOperation::ExitRequest {
+            deposit_id: deposit_of(1).1,
+            amount: asked,
+            exit_address: to.to_vec(),
+            expires_at_height: None,
+            nonce: 1,
+            expiry: height + 1_000,
+            witness: deposits_core::types::DescriptorWitness { stack: Vec::new() },
+        },
+        &kp(1).secret_key(),
+    )
+    .unwrap()
+}
+
+/// DEP-20 §3, DEP-23 §4 and §11.2 under an operator the succession seated: a depositor asks
+/// to leave with part of its balance, and the operator's next rotation pays it. The request
+/// is an ordinary update, the members' to cosign. The rotation seats the keys the vault
+/// already has, so it needs no notice and T signatures of them; its record names the exit, its
+/// move's second output pays the depositor's script what it asked less that output's own
+/// cost, reserves fall by exactly what left, and collateral by the move's fee.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rotation_of_the_seated_operator_pays_the_exit_a_depositor_asked_for() {
+    use bitcoin::hashes::Hash;
+    let w = world().await;
+    let winner = w.seated().await;
+    let (members, standbys) = rotate_first(&w, winner, Some(150_000_000)).await;
+    w.net.mine(1, &w.nodes());
+    let id = &w.id;
+    let chain = winner.node.chain();
+    let height = chain.height().unwrap();
+    let before = winner.ledger(id);
+    let deposit = deposit_of(1).1;
+    assert_eq!(before.state.deposits[&deposit].balance, HELD);
+    let vault = super::one_vault::named_vault(&*chain, &before.history).expect("a vault").outpoint;
+    let vault = bitcoin::OutPoint { txid: Hash::from_byte_array(vault.txid), vout: vault.vout };
+
+    // the request: 3000 sats to a script of the depositor's own
+    let asked = 3_000_000;
+    let to = [&[0, 20][..], &[9; 20]].concat();
+    let request = before.state.fill_balance_commitments_at(exit_request(asked, &to, height), height);
+    winner.node.commit_operation(id, request).await.expect("the operator takes the request");
+    let asked_at = tip_of(winner, id);
+    assert!(w.all_hold(asked_at.chain_hash()).await);
+    let st = winner.ledger(id).state;
+    assert_eq!(st.pending_exits.len(), 1);
+    assert_eq!(st.due_exits(height, height).len(), 1, "it is due at the next rotation");
+    assert!(w.net.chain.spender(vault).is_none());
+
+    // the vault's own keys are staged again, each in its seat: no key is new, no notice runs
+    for n in &members {
+        w.stage(winner, n, 0).await.expect("a member is staged again");
+    }
+    for n in &standbys {
+        w.stage(winner, n, 1).await.expect("a standby is staged again");
+    }
+    let owed = winner.ledger(id).state;
+    let (qb, rung0) = winner
+        .node
+        .rotate_one_vault(id, super::vault_rotation::RotationAsk::default())
+        .await
+        .expect("the rotation is recorded");
+    let LedgerOperation::QuorumBegin {
+        exit_outputs,
+        exit_cutoff_height,
+        amount,
+        collateral_amount,
+        splice_in_outpoint,
+        new_outpoint_txid,
+        ..
+    } = LedgerOperation::tlv_decode(&qb.message).unwrap()
+    else {
+        panic!("no QuorumBegin")
+    };
+    assert_eq!(exit_cutoff_height, Some(height));
+    assert_eq!(splice_in_outpoint, None);
+    assert_eq!(exit_outputs.len(), 1, "the record names the exit it pays");
+    assert_eq!(
+        (exit_outputs[0].deposit_id, exit_outputs[0].amount, exit_outputs[0].vout),
+        (deposit, asked, 1)
+    );
+    let old_keys = owed.vault_keys();
+    assert!(qb.cosignatures.len() >= 3, "T keys of the vault sign a rotation that seats no new key");
+    assert!((qb.cosignatures.iter())
+        .all(|c| old_keys.iter().any(|k| same_party(k, &c.cosigner_pubkey))));
+    assert!(!qb.cosignatures.iter().any(|c| same_party(&c.cosigner_pubkey, &winner.pk())));
+    assert!(w.all_hold(qb.chain_hash()).await, "every replica takes the rotation");
+
+    // the move: the vault, then the exit
+    let tx = w.net.chain.spender(vault).expect("rung 0 is broadcast");
+    assert_eq!(Some(tx.compute_txid().to_byte_array()), rung0);
+    assert_eq!(tx.compute_txid().to_byte_array(), new_outpoint_txid);
+    assert_eq!(tx.input.len(), 1);
+    assert_eq!(tx.input[0].witness.iter().filter(|i| i.len() == 64).count(), 3, "T signatures on chain");
+    let cost = owed.exit_cost(&to);
+    assert!(cost > 0);
+    assert_eq!(tx.output[1].script_pubkey.as_bytes(), &to[..]);
+    assert_eq!(tx.output[1].value.to_sat(), asked / 1000 - cost, "the exit bears its own output's cost");
+    assert_eq!(tx.output[0].value.to_sat(), (amount + collateral_amount) / 1000);
+    assert_eq!(amount, owed.reserves_amount - asked, "reserves fall by the exit and no more");
+    let fee = (owed.reserves_amount + owed.collateral_amount) / 1000
+        - tx.output.iter().map(|o| o.value.to_sat()).sum::<u64>();
+    assert_eq!(
+        collateral_amount,
+        owed.collateral_amount - 1000 * (fee - cost),
+        "collateral pays the move's fee, less what the exit paid of it"
+    );
+    w.net.mine(1, &w.nodes());
+    for n in w.nodes() {
+        let s = n.ledger(id).state;
+        assert!(s.pending_exits.is_empty(), "the exit is settled");
+        let d = &s.deposits[&deposit];
+        assert_eq!((d.balance, d.locked_balance), (HELD - asked, 0));
+        assert_eq!(s.reserves_amount, amount);
+        assert_eq!(s.total_deposit_balance(), owed.total_deposit_balance() - asked);
+        assert_eq!(s.seated_operator(), Some(winner.pk()));
+        assert_eq!(s.vault_keys().len(), 5);
+    }
+    // a restart reads the same ledger back from its log
+    let disk = crate::handler::DepositsHandler::load_ledgers_from_disk(&winner.node.data_dir.join("wallet"));
+    let read = disk[id].read().unwrap();
+    assert_eq!(read.state.chain_tip_hash, qb.chain_hash());
+    assert!(read.state.pending_exits.is_empty());
+}
+
+/// DEP-23 §4: "Every exit requested by the cutoff is paid by that rotation, so a depositor
+/// that does not accept the new keys leaves under the old ones." A request made under the
+/// operator that was removed waits through the vacancy, when the vault holds exactly what is
+/// owed and the seated key records nothing but its establishment. The seated key brings its
+/// splice-in as collateral, all of it, and its first rotation pays the exit: reserves fall by
+/// it, to exactly what is still owed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_first_rotation_pays_who_asked_to_leave_under_the_old_keys() {
+    use bitcoin::hashes::Hash;
+    let (asked, to) = (3_000_000, [&[0, 20][..], &[9; 20]].concat());
+    let w = world_where(Some((asked, to.clone()))).await;
+    let winner = w.seated().await;
+    let id = &w.id;
+    let chain = winner.node.chain();
+    let owed = winner.ledger(id);
+    assert_eq!(owed.state.pending_exits.len(), 1, "the request outlives the removal");
+    assert_eq!(
+        owed.state.reserves_amount,
+        owed.state.total_deposit_balance(),
+        "the removal left reserves of what is owed"
+    );
+    let another = owed.state.fill_balance_commitments_at(
+        exit_request(1_000_000, &to, chain.height().unwrap()),
+        chain.height().unwrap(),
+    );
+    let e = winner.node.commit_operation(id, another).await.unwrap_err().to_string();
+    assert!(e.contains("awaiting_first_rotation"), "a seated key takes no request before it rotates: {e}");
+    let vault = super::one_vault::named_vault(&*chain, &owed.history).expect("a vault").outpoint;
+    let vault = bitcoin::OutPoint { txid: Hash::from_byte_array(vault.txid), vout: vault.vout };
+    let owed = owed.state;
+
+    rotate_first(&w, winner, None).await;
+    let qb = tip_of(winner, id);
+    let LedgerOperation::QuorumBegin { exit_outputs, amount, collateral_amount, .. } =
+        LedgerOperation::tlv_decode(&qb.message).unwrap()
+    else {
+        unreachable!()
+    };
+    assert_eq!(exit_outputs.len(), 1);
+    assert_eq!(amount, owed.reserves_amount - asked, "reserves fall by the exit");
+    assert_eq!(amount, owed.total_deposit_balance() - asked, "to what is still owed");
+    assert!(collateral_amount > 0 && collateral_amount < 200_000_000);
+    let tx = w.net.chain.spender(vault).expect("rung 0 is broadcast");
+    assert_eq!(tx.output[1].script_pubkey.as_bytes(), &to[..]);
+    assert_eq!(tx.output[1].value.to_sat(), asked / 1000 - owed.exit_cost(&to));
+    assert_eq!(tx.output[0].value.to_sat(), (amount + collateral_amount) / 1000);
+    w.net.mine(1, &w.nodes());
+    for n in w.nodes() {
+        let s = n.ledger(id).state;
+        assert!(s.pending_exits.is_empty() && s.seated.is_none());
+        assert_eq!(s.deposits[&deposit_of(1).1].balance, HELD - asked);
+        assert_eq!(s.reserves_amount, s.total_deposit_balance());
+    }
 }

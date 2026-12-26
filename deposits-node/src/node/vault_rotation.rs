@@ -228,7 +228,11 @@ impl super::Node {
         }
         let total = 1000 * new as i128;
         let reserves = total - collateral;
-        if reserves < state.total_deposit_balance() as i128 {
+        // what the rotation pays out leaves the ledger's obligations with it
+        let paid: i128 = (exit_outputs.iter().map(|e| e.amount as i128).sum::<i128>())
+            + dormancy_outputs.iter().map(|e| e.amount as i128).sum::<i128>()
+            + migration.0.iter().map(|e| e.amount as i128).sum::<i128>();
+        if reserves < state.total_deposit_balance() as i128 - paid {
             return Err(format!(
                 "the rotation would leave reserves of {reserves} msat under what the ledger owes"
             ));
