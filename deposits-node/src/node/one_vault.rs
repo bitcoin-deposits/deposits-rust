@@ -1532,7 +1532,11 @@ impl super::Node {
         proof: Option<[u8; 32]>,
         reason: Option<&str>,
     ) {
-        let height = self.wallet.get_block_height().unwrap_or(0);
+        // the height the recorder counts its turn against (`drive_removal`): the chain's own, not
+        // the wallet's last sync, which a burst of blocks leaves behind, and a wait counted from
+        // a height that lags is over before its time
+        let height = (self.chain().height())
+            .unwrap_or_else(|_| self.wallet.get_block_height().unwrap_or(0));
         let held_tip = (self.handler.ledgers.lock().unwrap().get(ledger_id))
             .map_or(last_valid_seq, |a| {
                 a.read().unwrap().next_sequence().saturating_sub(1)
