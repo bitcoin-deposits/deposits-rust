@@ -6,7 +6,9 @@
 # nothing and is passed over SUCCESSION blocks later.  Seated, the Rust key stages a quorum of
 # 3 + 2 without its own key (the cl keys consent and cosign), names the outpoint that brings its
 # collateral, rotates the vault once the new key's notice has run (§8.5), and then serves the
-# ledger: a credit and a transfer, the cl members cosigning.
+# ledger: a credit and a transfer, the cl members cosigning.  Last a wallet asks to leave: the
+# Rust key stages the vault's own keys again and rotates, and the rotation it built, signed by cl
+# keys alone, pays the exit on chain (DEP-20 §3, DEP-23 §4, §11.2).
 
 SUCCESSION=144
 rust_logged() { rust_log | grep -q "$1"; }
@@ -145,4 +147,42 @@ check "its tip is cosigned by a majority of the members the Rust key seated, and
 rust_at() { [ "$(rust_tip)" = "$SEQH $RPK" ]; }
 check "the Rust replica's tip is its own update at sequence $SEQH" wait_for 30 rust_at
 agree() { local t; t=$(tip m1); [ -n "$t" ] && [ "$(tip m2) $(tip n1)" = "$t $t" ]; }
+check "m1, m2 and n1 agree on the tip" wait_for 60 agree
+
+step "i  an exit under the Rust operator: w2 asks to leave, and the Rust key's next rotation pays it"
+OBL1=$(lf m1 :OBLIGATIONS); RES1=$(lf m1 :RESERVES); COL1=$(lf m1 :COLLATERAL)
+EXIT2=$(wcli getnewaddress)
+check "w2 asks the Rust operator to exit 30000 sats on chain" [ -n "$(sx "$("$W" "w2-$RUN" "$L" exit "$D2" 30000000 "$EXIT2" "$(bcli getblockcount)")" ":EXIT-REQUEST")" ]
+SEQX=$((SEQH + 1)); U=$(relay_update "$SEQX" 100); need "$U" "the ExitRequest (type 100) at seq $SEQX on the relay"
+check "the request is an ordinary update: a majority of the members cosigns it, and no other key" [ "$(cosigners "$U" | grep -cE "^($NEW)$")" -ge 2 -a "$(cosigners "$U" | grep -cvE "^($NEW)$")" -eq 0 ]
+# the vault's own keys, each in its seat: none is new to the vault, so no notice runs (§4)
+for n in m1 m2 n1; do check "the Rust key stages $n as a member again" rstage "${PK[$n]}" "${OWN[$n]}" member; done
+for n in m3 s1; do check "the Rust key stages $n as a standby again" rstage "${PK[$n]}" "${OWN[$n]}" standby; done
+STAGED=$((SEQX + 5))
+for n in m1 m2 n1; do check "$n holds the ledger at sequence $STAGED with five staged" wait_for 90 staged_on "$n"; done
+QB=$(rust_cli quorum begin "$L"); QSEQ=$((STAGED + 1))
+check "the Rust key rotates the vault again" bash -c 'case "$1" in *"Quorum activated"*) exit 0;; *) echo "      $1" >&2; exit 1;; esac' _ "$QB"
+R2=$(printf '%s\n' "$QB" | sed -nE 's/^ *TXID: ([0-9a-f]{64}).*/\1/p'); need "$R2" "rung 0 of the second rotation: $QB"
+U=$(relay_update "$QSEQ" 12); need "$U" "the QuorumBegin (type 12) at seq $QSEQ on the relay"
+echo "   QuorumBegin at seq $QSEQ cosigned by: $(cosigners "$U" | cut -c1-8 | xargs)"
+VKEYS="${PK[m1]}|${PK[m2]}|${PK[n1]}|${PK[m3]}|${PK[s1]}"
+check "T = 3 keys of the vault signed the record, which seats no new key; the Rust key holds none and signed as operator only" [ "$(cosigners "$U" | grep -cE "^($VKEYS)$")" -ge 3 -a "$(cosigners "$U" | grep -cvE "^($VKEYS)$")" -eq 0 ]
+check "rung 0 is in the mempool, spending the vault of the first rotation" eq "$(spender "$R1" 0)" "$R2"
+echo "   rung 0 $R2 signed by: $(witness_signers "$R2" | tr ' ' '\n' | cut -c1-8 | xargs)"
+check "T = 3 keys signed the rungs the Rust key built, the Rust key not among them" eq "$(witness_signers "$R2" | wc -w) $(witness_signers "$R2" | tr ' ' '\n' | grep -c "^$RX$")" "3 0"
+mine 1
+check "rung 0 confirms, its one input the vault" eq "$(txj "$R2" | jq_ "print(t.get('confirmations'), len(t['vin']), t['vin'][0]['txid'], t['vin'][0]['vout'])")" "1 1 $R1 0"
+PAID=$(txj "$R2" | jq_ "print(round(t['vout'][1]['value']*1e8) if t['vout'][1]['scriptPubKey'].get('address')=='$EXIT2' else 0)")
+echo "   output 1 pays $PAID sats to $EXIT2"
+check "its second output pays w2's exit: 30000 sats less that output's own cost" [ "$PAID" -gt 29000 -a "$PAID" -lt 30000 ]
+VAULT5=$(txj "$R2" | jq_ "print(t['vout'][0]['scriptPubKey']['address'])")
+paid_on() { [ "$(lf "$1" :SEQ) $(lf "$1" :RESERVES-ID) $(lf "$1" :MEMBERS) $(lf "$1" :STANDBYS) $(lf "$1" :OPERATOR)" = "$QSEQ $VAULT5 3 2 $RPK" ]; }
+for n in m1 m2 n1; do check "$n took the rotation: rung 0's first output is the vault, the Rust key still its operator" wait_for 90 paid_on "$n"; done
+check "what the ledger owes fell by the exit" eq "$(lf m1 :OBLIGATIONS)" "$((OBL1 - 30000000))"
+check "reserves fell by the exit and no more (§11.2)" eq "$(lf m1 :RESERVES)" "$((RES1 - 30000000))"
+COL2=$(lf m1 :COLLATERAL)
+check "collateral paid the move's fee" [ "$COL2" -lt "$COL1" -a "$COL2" -gt "$((COL1 - 10000000))" ]
+check "the vault holds reserves and collateral" eq "$(txj "$R2" | jq_ "print(round(t['vout'][0]['value']*1e8)*1000)")" "$(( $(lf m1 :RESERVES) + COL2 ))"
+SEQH=$QSEQ
+check "the Rust replica's tip is its own QuorumBegin at sequence $QSEQ" wait_for 30 rust_at
 check "m1, m2 and n1 agree on the tip" wait_for 60 agree
