@@ -951,6 +951,17 @@ fn sign_with(signer: &dyn deposits_signer_api::Signer, builder: EventBuilder) ->
         .map_err(|e| Error::Nostr(format!("attach signature: {}", e)))
 }
 
+/// The tag that makes every new ledger request its own event (DEP-04): 8 random bytes, hex.
+/// Without it two requests alike in ledger, action and content, signed in one second, are one
+/// event id, and a node acts on an event id once: the second would be dropped unanswered.
+fn request_nonce_tag() -> Tag {
+    let nonce = Keys::generate().public_key().to_hex();
+    Tag::custom(
+        TagKind::SingleLetter(SingleLetterTag::lowercase(Alphabet::R)),
+        [&nonce[..16]],
+    )
+}
+
 /// What `event` says, dated now: by `operator` if it was the operator's, else by `keys`.
 fn dated_anew(event: &Event, keys: &Keys, operator: impl Fn(EventBuilder) -> Option<Event>) -> Option<Event> {
     let b = EventBuilder::new(event.kind, &event.content).tags(event.tags.iter().cloned());
@@ -3442,6 +3453,7 @@ impl NostrTransport {
                 [ledger_id],
             ))
             .tag(Tag::custom(TagKind::custom("action"), [action]))
+            .tag(request_nonce_tag())
             .sign_with_keys(&self.keys)
             .map_err(|e| Error::Nostr(format!("Failed to sign event: {}", e)))
     }
@@ -3481,7 +3493,8 @@ impl NostrTransport {
                 TagKind::SingleLetter(TAG_LEDGER_REQ),
                 [ledger_id],
             ))
-            .tag(Tag::custom(TagKind::custom("action"), [action]));
+            .tag(Tag::custom(TagKind::custom("action"), [action]))
+            .tag(request_nonce_tag());
 
         if let Some((account_xonly, attestation_sig)) = subkey_credential {
             builder = builder
@@ -3593,7 +3606,8 @@ impl NostrTransport {
                 TagKind::SingleLetter(TAG_LEDGER_REQ),
                 [ledger_id],
             ))
-            .tag(Tag::custom(TagKind::custom("action"), [action]));
+            .tag(Tag::custom(TagKind::custom("action"), [action]))
+            .tag(request_nonce_tag());
         if let Some((account_xonly, attestation_sig)) = subkey_credential {
             builder = builder
                 .tag(Tag::custom(
@@ -8291,5 +8305,33 @@ mod read_page_tests {
         tx.send(of(&id, event(1))).unwrap();
         drop(tx);
         assert!(read_page(&mut rx, &id, T).await.is_err(), "closed");
+    }
+}
+
+#[cfg(test)]
+mod request_nonce_tests {
+    use super::*;
+
+    /// DEP-04: two requests alike in ledger, action and content, signed in one second by one
+    /// key, are two events.
+    #[test]
+    fn two_requests_alike_in_one_second_are_two_events() {
+        let keys = Keys::generate();
+        let at = Timestamp::from(1_800_000_000u64);
+        let build = || {
+            EventBuilder::new(Kind::Custom(KIND_LEDGER_REQUEST), "{}")
+                .tag(Tag::custom(TagKind::SingleLetter(TAG_LEDGER_REQ), ["ab"]))
+                .tag(Tag::custom(TagKind::custom("action"), ["deposit_credit"]))
+                .tag(request_nonce_tag())
+                .custom_created_at(at)
+                .sign_with_keys(&keys)
+                .unwrap()
+        };
+        let (a, b) = (build(), build());
+        assert_ne!(a.id, b.id);
+        let r = a.tags.iter().find(|t| t.as_slice()[0] == "r").expect("the r tag");
+        let v = &r.as_slice()[1];
+        assert_eq!(v.len(), 16);
+        assert!(v.bytes().all(|c| c.is_ascii_hexdigit()));
     }
 }
