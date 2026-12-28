@@ -712,6 +712,64 @@ pub fn check_removal_move(
     Ok(ladder)
 }
 
+/// A move's witnesses for input 1, by rung: each a list of stack items.
+pub type SpliceWitnesses = Vec<Vec<Vec<u8>>>;
+
+/// `splice_witnesses` as a request carries it: for each rung, input 1's witness as an array of
+/// hex stack items.
+pub fn splice_witnesses_param(witnesses: &SpliceWitnesses) -> serde_json::Value {
+    serde_json::json!(witnesses
+        .iter()
+        .map(|w| w.iter().map(hex::encode).collect::<Vec<_>>())
+        .collect::<Vec<_>>())
+}
+
+/// DEP-23 §6: what a key checks of a splice-in before it signs the record that names it. The
+/// outpoint pays `recorder`'s own key, and `param`, the request's `splice_witnesses`, holds for
+/// every rung of `ladder` (the move we rebuilt, spending what our own chain shows) a witness
+/// that spends it as input 1. Returns the witnesses.
+pub fn check_splice_witnesses(
+    chain: &dyn Chain,
+    ladder: &Ladder,
+    recorder: &PublicKey,
+    param: Option<&serde_json::Value>,
+) -> Result<SpliceWitnesses, String> {
+    let splice = ladder.splice.as_ref().ok_or("the move has no splice-in")?;
+    if !chain.own_output(recorder, &splice.destination) {
+        return Err("the splice-in is not an output of the recorder's own key".into());
+    }
+    let given = param
+        .and_then(|v| v.as_array())
+        .filter(|a| !a.is_empty())
+        .ok_or("a removal with a splice-in is asked for with its recorder's signatures on it (splice_witnesses), and none came")?;
+    if given.len() != ladder.rungs.len() {
+        return Err(format!(
+            "splice_witnesses holds {} witnesses for the move's {} rungs",
+            given.len(),
+            ladder.rungs.len()
+        ));
+    }
+    let mut out = Vec::with_capacity(given.len());
+    for (i, (tx, w)) in ladder.rungs.iter().zip(given).enumerate() {
+        let bad = || format!("the recorder's signature on the splice-in does not verify for rung {i}");
+        let items: Vec<Vec<u8>> = w
+            .as_array()
+            .filter(|a| !a.is_empty())
+            .and_then(|a| {
+                a.iter()
+                    .map(|v| v.as_str().and_then(|h| hex::decode(h).ok()))
+                    .collect()
+            })
+            .ok_or_else(bad)?;
+        let signed = chain.with_input_witness(tx, 1, &items).map_err(|_| bad())?;
+        chain
+            .verify_own_input(&signed, 1, &ladder.spent)
+            .map_err(|_| bad())?;
+        out.push(items);
+    }
+    Ok(out)
+}
+
 /// DEP-23 §5 "the recorder": our place among the keys that may record a removal of `removed`
 /// on the tip whose chain hash is `tip`. 0 records now; each later place waits two blocks
 /// more. Every node orders the keys alike from the tip they share: by SHA256(tip ‖ key).
@@ -1100,6 +1158,7 @@ impl super::Node {
         op: &LedgerOperation,
         recorder: Option<PublicKey>,
         heard: bool,
+        splice_witnesses: Option<&serde_json::Value>,
     ) -> Result<(), String> {
         let recorder = recorder.ok_or("no recorder: a vault key records this, and is named")?;
         // §5, DEP-06 §Acting on a proof: a removal extends the last conforming update by what
@@ -1198,7 +1257,13 @@ impl super::Node {
                     .and_then(|r| r.map_err(|e| e.to_string()));
                     absence_read(read, &operator, state.chain_tip_hash)?;
                 }
-                check_removal_move(&*chain, &history, &state, op, fields.previous_hash)?;
+                let ladder =
+                    check_removal_move(&*chain, &history, &state, op, fields.previous_hash)?;
+                // §6: we are bound by the record once we sign it (§4), so input 1 is signed
+                // first, by its recorder, for every rung
+                if ladder.splice.is_some() {
+                    check_splice_witnesses(&*chain, &ladder, &recorder, splice_witnesses)?;
+                }
             }
             LedgerOperation::OperatorSeat {
                 removal_hash,

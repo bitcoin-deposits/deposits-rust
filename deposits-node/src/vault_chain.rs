@@ -222,6 +222,19 @@ pub trait VaultChain: Send + Sync {
     ) -> Result<MoveTx, String>;
     /// `tx`, signed, spends `spent` under the chain's own rules.
     fn verify_move(&self, tx: &MoveTx, spent: &[SpentOutput]) -> Result<(), String>;
+    /// DEP-23 §6: `destination` pays the key `key` itself, and nothing else can spend it (a
+    /// splice-in's script).
+    fn own_output(&self, key: &PublicKey, destination: &Destination) -> bool;
+    /// `tx` with `witness`, a list of stack items, on input `input`.
+    fn with_input_witness(
+        &self,
+        tx: &MoveTx,
+        input: usize,
+        witness: &[Vec<u8>],
+    ) -> Result<MoveTx, String>;
+    /// Input `input` of `tx`, as it is signed, spends its output of `spent` under the chain's
+    /// own rules: an output of one key's own (a splice-in), not a vault.
+    fn verify_own_input(&self, tx: &MoveTx, input: usize, spent: &[SpentOutput]) -> Result<(), String>;
 
     // ---- reading a spend ----
     /// DEP-03 §On-Chain State Anchor: the 32 bytes `tx` anchors itself to. A caller that knows
@@ -575,6 +588,47 @@ impl VaultChain for BitcoinChain {
             }
         }
         Ok(())
+    }
+
+    fn own_output(&self, key: &PublicKey, destination: &Destination) -> bool {
+        let spk = ScriptBuf::from_bytes(destination.clone());
+        // BIP-86, as §6 pays a key, or P2WPKH of the key in either form of it
+        spk == onevault::pay_to_key(key) || {
+            let mut other = key.serialize();
+            other[0] ^= 1;
+            [Some(*key), PublicKey::from_slice(&other).ok()]
+                .into_iter()
+                .flatten()
+                .any(|k| spk == ScriptBuf::new_p2wpkh(&bitcoin::CompressedPublicKey(k).wpubkey_hash()))
+        }
+    }
+
+    fn with_input_witness(
+        &self,
+        tx: &MoveTx,
+        input: usize,
+        witness: &[Vec<u8>],
+    ) -> Result<MoveTx, String> {
+        let mut t = self.tx(tx)?;
+        let i = t.input.get_mut(input).ok_or("the move has no such input")?;
+        i.witness = Witness::from_slice(witness);
+        Ok(MoveTx(bitcoin::consensus::encode::serialize(&t)))
+    }
+
+    fn verify_own_input(&self, tx: &MoveTx, input: usize, spent: &[SpentOutput]) -> Result<(), String> {
+        let t = self.tx(tx)?;
+        let prevouts = Self::prevouts(spent);
+        if prevouts.len() != t.input.len() || input >= t.input.len() {
+            return Err("a move's prevouts are one per input".into());
+        }
+        // the witness of a key's own output and no other: one signature on a key path (no
+        // annex, no script), a signature and the key on P2WPKH
+        let spk = &prevouts[input].script_pubkey;
+        let items = t.input[input].witness.len();
+        if !(spk.is_p2tr() && items == 1 || spk.is_p2wpkh() && items == 2) {
+            return Err("not the witness of a key's own output".into());
+        }
+        deposits_core::rotation_order::verify_simple_input(&t, input, &prevouts)
     }
 
     fn spend_anchor(

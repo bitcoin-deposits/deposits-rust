@@ -233,7 +233,76 @@ fn move_signatures() -> &'static std::sync::Mutex<std::collections::HashMap<Stri
     S.get_or_init(Default::default)
 }
 
+/// §6: input 1's witness for each rung of a removal we recorded, as the request to cosign the
+/// record carried them, by data directory and rung 0's id. Held in memory only: after a
+/// restart we sign again.
+fn removal_splice_witnesses(
+) -> &'static std::sync::Mutex<std::collections::HashMap<String, one_vault::SpliceWitnesses>> {
+    static S: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, one_vault::SpliceWitnesses>>,
+    > = std::sync::OnceLock::new();
+    S.get_or_init(Default::default)
+}
+
+/// A recorder that would bind the vault's keys to a move it never completes, for the tests: it
+/// sends no witness for its splice-in, or signatures that are not its own.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SpliceFault {
+    Withheld,
+    Forged,
+}
+
+#[cfg(test)]
+pub(crate) fn sent_splice_witnesses(
+    node: &super::Node,
+    rung0: &[u8; 32],
+) -> Option<one_vault::SpliceWitnesses> {
+    removal_splice_witnesses()
+        .lock()
+        .unwrap()
+        .get(&node.splice_witness_key(rung0))
+        .cloned()
+}
+
+#[cfg(test)]
+pub(crate) fn splice_faults(
+) -> &'static std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, SpliceFault>> {
+    static S: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, SpliceFault>>,
+    > = std::sync::OnceLock::new();
+    S.get_or_init(Default::default)
+}
+
 impl super::Node {
+    /// §6: our witness for input 1, the splice-in at our own key, of every rung of `ladder`.
+    fn own_splice_witnesses(
+        &self,
+        ladder: &one_vault::Ladder,
+    ) -> Result<one_vault::SpliceWitnesses, String> {
+        let s = ladder.splice.as_ref().ok_or("the move has no splice-in")?;
+        let prevout = bitcoin::TxOut {
+            value: bitcoin::Amount::from_sat(s.amount),
+            script_pubkey: bitcoin::ScriptBuf::from_bytes(s.destination.clone()),
+        };
+        ladder
+            .rungs
+            .iter()
+            .map(|tx| {
+                let t: bitcoin::Transaction = bitcoin::consensus::encode::deserialize(&tx.0)
+                    .map_err(|e| format!("the rung does not parse: {e}"))?;
+                let w = self
+                    .own_p2wpkh_witness(&t, 1, &prevout)
+                    .map_err(|e| format!("splice-in: {e}"))?;
+                Ok(w.iter().map(|i| i.to_vec()).collect())
+            })
+            .collect()
+    }
+
+    fn splice_witness_key(&self, rung0: &[u8; 32]) -> String {
+        format!("{}|{}", self.data_dir.display(), hex::encode(rung0))
+    }
+
     /// Our key as the vault of `state` writes it, when we hold one (we know ourselves by x,
     /// and write our key as the ledger names it).
     pub(crate) fn vault_key_in(&self, state: &LedgerState) -> Option<PublicKey> {
@@ -270,13 +339,15 @@ impl super::Node {
 
     /// Chain `op`, a record a vault key writes (§4), onto `history` (which folds to `state`)
     /// with our key: checked as we would check another key's, signed by us and by the vault's
-    /// keys to its requirement, taken by our replica and published.
+    /// keys to its requirement, taken by our replica and published. `extra` is more for the
+    /// request that asks them (a removal's `splice_witnesses`, §6).
     pub(crate) async fn commit_vault_record(
         &self,
         ledger_id: &str,
         history: &[SignedLedgerUpdate],
         state: &LedgerState,
         op: LedgerOperation,
+        extra: &[(&str, serde_json::Value)],
     ) -> Result<SignedLedgerUpdate, String> {
         use deposits_signer_api::{SigPurpose, SignContext};
         let me = self
@@ -356,8 +427,17 @@ impl super::Node {
         let mut entries = vec![mine];
         if wanted > 0 {
             entries.extend(
-                self.ask_vault_keys(ledger_id, history, &update, &cosign_data, &me, others, wanted)
-                    .await?,
+                self.ask_vault_keys(
+                    ledger_id,
+                    history,
+                    &update,
+                    &cosign_data,
+                    &me,
+                    others,
+                    wanted,
+                    extra,
+                )
+                .await?,
             );
         }
         entries.sort_by(|a, b| {
@@ -433,6 +513,7 @@ impl super::Node {
         me: &PublicKey,
         others: Vec<PublicKey>,
         wanted: usize,
+        extra: &[(&str, serde_json::Value)],
     ) -> Result<Vec<CosignEntry>, String> {
         use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
         let previous: Vec<String> =
@@ -449,6 +530,9 @@ impl super::Node {
         });
         if !previous.is_empty() {
             params["previous_updates"] = serde_json::json!(previous);
+        }
+        for (name, value) in extra {
+            params[*name] = value.clone();
         }
         let collector =
             (self.cosign_rounds.lock().unwrap()).begin(cosign_data, wanted, std::time::Instant::now());
@@ -571,8 +655,47 @@ impl super::Node {
             built => built?,
         };
         // what a signer checks of the move, before anyone is asked
-        one_vault::check_removal_move(&*chain, history, state, &op, state.chain_tip_hash)?;
-        let update = self.commit_vault_record(ledger_id, history, state, op).await?;
+        let ladder =
+            one_vault::check_removal_move(&*chain, history, state, &op, state.chain_tip_hash)?;
+        // §6: input 1 is ours to sign, for every rung, before any key signs the record
+        let mut extra = Vec::new();
+        if ladder.splice.is_some() {
+            #[allow(unused_mut)]
+            let mut witnesses = self.own_splice_witnesses(&ladder)?;
+            one_vault::check_splice_witnesses(
+                &*chain,
+                &ladder,
+                &me,
+                Some(&one_vault::splice_witnesses_param(&witnesses)),
+            )
+            .map_err(|e| {
+                format!("the outpoint named for the splice-in is not one our key spends alone ({e}): we record no removal that names it")
+            })?;
+            let rung0 = chain.tx_id(&ladder.rungs[0])?;
+            removal_splice_witnesses()
+                .lock()
+                .unwrap()
+                .insert(self.splice_witness_key(&rung0), witnesses.clone());
+            #[cfg(test)]
+            match splice_faults().lock().unwrap().get(&self.data_dir).copied() {
+                Some(SpliceFault::Withheld) => witnesses.clear(),
+                Some(SpliceFault::Forged) => {
+                    for w in &mut witnesses {
+                        w[0][10] ^= 1;
+                    }
+                }
+                None => {}
+            }
+            if !witnesses.is_empty() {
+                extra.push((
+                    "splice_witnesses",
+                    one_vault::splice_witnesses_param(&witnesses),
+                ));
+            }
+        }
+        let update = self
+            .commit_vault_record(ledger_id, history, state, op, &extra)
+            .await?;
         if let Some(sats) = spliced {
             tracing::warn!(
                 "removal on {}… takes the splice-in of {sats} sats named for it (§6)",
@@ -876,6 +999,18 @@ impl super::Node {
                 sigs.len()
             ));
         }
+        // §6: a removal's splice-in carries the witnesses its request did, which the keys
+        // verified before they signed the record
+        let sent = (!rotation)
+            .then(|| {
+                removal_splice_witnesses()
+                    .lock()
+                    .unwrap()
+                    .get(&self.splice_witness_key(&ids[0]))
+                    .cloned()
+            })
+            .flatten()
+            .filter(|w| w.len() == ladder.rungs.len());
         // the threshold and no more
         let chosen = &sigs[sigs.len() - need..];
         let mut signed: Vec<MoveTx> = Vec::new();
@@ -883,7 +1018,9 @@ impl super::Node {
             let per: Vec<(ChainKey, Vec<u8>)> =
                 chosen.iter().map(|(k, s)| (k.clone(), s[i].clone())).collect();
             let mut s = chain.assemble(tx, 0, vault, &per)?;
-            if let Some(prevout) = &splice_prevout {
+            if let (Some(w), true) = (sent.as_ref().map(|w| &w[i]), splice_prevout.is_some()) {
+                s = chain.with_input_witness(&s, 1, w)?;
+            } else if let Some(prevout) = &splice_prevout {
                 let mut t: bitcoin::Transaction = bitcoin::consensus::encode::deserialize(&s.0)
                     .map_err(|e| format!("the assembled {what} does not parse: {e}"))?;
                 let w = self
@@ -1096,7 +1233,9 @@ impl super::Node {
             deciding_block_hash: hash,
             deciding_block_height: round.deciding,
         };
-        let update = self.commit_vault_record(ledger_id, &history, &state, op).await?;
+        let update = self
+            .commit_vault_record(ledger_id, &history, &state, op, &[])
+            .await?;
         tracing::warn!(
             "we took the seat of {}… in round {} (deciding block {}), at seq {}",
             &ledger_id[..16.min(ledger_id.len())],

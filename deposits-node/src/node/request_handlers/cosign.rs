@@ -664,7 +664,14 @@ impl Node {
                 .and_then(|h| hex::decode(h).ok())
                 .and_then(|b| PublicKey::from_slice(&b).ok());
             if let Err(e) = self
-                .check_vault_record(&request.ledger_id, &fields, op, recorder, heard)
+                .check_vault_record(
+                    &request.ledger_id,
+                    &fields,
+                    op,
+                    recorder,
+                    heard,
+                    request.params.get("splice_witnesses"),
+                )
                 .await
             {
                 tracing::warn!(

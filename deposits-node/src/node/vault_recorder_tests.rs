@@ -365,7 +365,7 @@ async fn the_drawn_key_takes_the_seat_and_a_passed_over_one_loses_it() {
                 deciding_block_hash: hash,
                 deciding_block_height: round.deciding,
             };
-            let e = other.node.commit_vault_record(&w.id, &history, &st, op).await.unwrap_err();
+            let e = other.node.commit_vault_record(&w.id, &history, &st, op, &[]).await.unwrap_err();
             assert!(e.starts_with("0 of the 2 other signatures"), "{e}");
             assert_eq!(drawn.ledger(&w.id).state.chain_tip_hash, st.chain_tip_hash);
         }
@@ -502,3 +502,67 @@ async fn a_removal_that_cannot_pay_its_way_takes_the_splice_in_its_recorder_name
     assert!(l.vacant.is_some() && l.reserves_amount == amount);
     assert!(me.node.drive_removal(&w.id).await.is_none());
 }
+
+/// §6 and §4: a key that signs a `QuorumRemoval` is bound to it, so it signs one with a
+/// splice-in only when the recorder's witness for input 1, for every rung, came with the
+/// request and verifies against the rung the key rebuilds and the outpoint its own chain
+/// shows. A recorder that sends none, or signatures that are not its own, gathers no
+/// signature: nothing is recorded and no key is bound. With them, the record is signed and
+/// the move is assembled with the very witness the request carried. The flow is that of
+/// cl-deposits' gate "a vacant ledger with no stake: a key is removed by a removal with a
+/// splice-in".
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_keys_sign_a_removal_with_a_splice_in_only_when_its_recorder_signed_input_1() {
+    use super::vault_recorder::{splice_faults, SpliceFault};
+    use bitcoin::hashes::Hash;
+    let w = world_with(0, RES).await;
+    let me = &w.m[0];
+    let chain = me.node.chain();
+    w.net.mine(EXPIRY - H + 1, &w.nodes());
+    assert_eq!(me.node.note_absent_operators(), vec![w.id.clone()]);
+    w.net.mine(10, &w.nodes());
+    let splice = w.net.chain.fund(me.script(), 2_000);
+    w.net.mine(1, &w.nodes());
+    let outpoint = (splice.txid.to_byte_array(), splice.vout);
+    me.node.set_removal_splice(&w.id, outpoint).expect("a key of the vault names a splice-in");
+    let tip = w.good.tip();
+
+    for fault in [SpliceFault::Withheld, SpliceFault::Forged] {
+        splice_faults().lock().unwrap().insert(me.node.data_dir.clone(), fault);
+        let (history, base) = me.node.removal_base(&w.id).await.unwrap();
+        let grounds = one_vault::removal_grounds(&me.node.data_dir, &w.id).expect("grounds");
+        let terms =
+            super::vault_recorder::removal_terms(&base, &grounds, &[], chain.height().unwrap());
+        let e = me.node.record_removal(&w.id, &history, &base, &terms).await.unwrap_err();
+        assert!(
+            e.starts_with("0 of the 2 other signatures the record needs"),
+            "{fault:?}: no key signs the record: {e}"
+        );
+        for m in &w.m {
+            assert_eq!(m.ledger(&w.id).state.chain_tip_hash, tip, "{fault:?}: nothing is recorded");
+        }
+        assert!(w.net.chain.spender(w.vault()).is_none(), "{fault:?}: and nothing spends the vault");
+        assert!(me.node.removal_splice(&w.id).is_some(), "the outpoint is still named");
+    }
+    splice_faults().lock().unwrap().remove(&me.node.data_dir);
+
+    let u = me.node.drive_removal(&w.id).await.expect("with its witnesses the removal is recorded");
+    assert_eq!(u.cosignatures.len(), 3, "T of the vault's keys, ours counted");
+    assert!(w.all_hold(u.chain_hash()).await, "every replica takes it");
+    let LedgerOperation::QuorumRemoval { splice_in_outpoint, rotation_rungs, .. } =
+        LedgerOperation::tlv_decode(&u.message).unwrap()
+    else {
+        panic!("not a removal")
+    };
+    assert_eq!(splice_in_outpoint, Some(outpoint));
+    let tx = w.net.chain.spender(w.vault()).expect("the removal's move is broadcast");
+    assert_eq!(tx.compute_txid().to_byte_array(), rotation_rungs[0]);
+    let sent = super::vault_recorder::sent_splice_witnesses(&me.node, &rotation_rungs[0])
+        .expect("the recorder kept what its request carried");
+    assert_eq!(
+        tx.input[1].witness.iter().map(|i| i.to_vec()).collect::<Vec<_>>(),
+        sent[0],
+        "input 1 carries the witness the keys verified before they signed the record"
+    );
+}
+
