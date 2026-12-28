@@ -449,3 +449,192 @@ fn a_record_short_of_its_signatures_is_a_draft() {
         "every case, the drafts among them, and the one record that convicts"
     );
 }
+
+/// DEP-23 §5 and §6, DEP-20 §4 (`removal_splice.json`): a removal on a vacant ledger with no
+/// stake, whose move takes a splice-in from the key that records it. From the file's ledger
+/// and removal alone this rebuilds the rung, byte for byte, and what its signatures commit to
+/// (the vault's output and the splice-in's), as cl-deposits' gate "one-vault vectors: a removal
+/// with a splice-in and its move" does.
+#[test]
+fn a_removal_with_a_splice_in_and_its_move() {
+    use bitcoin::hashes::Hash;
+    use onevault::{RemovalCase, SpliceIn, Vault};
+    let v: Value = serde_json::from_str(include_str!("vectors/removal_splice.json")).unwrap();
+    let history = updates(&v["ledger"]);
+    let mut l = replay(&history);
+    let r = update(&v["removal"]);
+    let (sv, sp) = (&v["spent_vault"], &v["splice_in"]);
+    let h32 = |v: &Value| -> [u8; 32] {
+        hex::decode(v.as_str().unwrap()).unwrap().try_into().unwrap()
+    };
+    let strs = |v: &Value| -> Vec<String> {
+        (v.as_array().unwrap().iter())
+            .map(|s| s.as_str().unwrap().to_string())
+            .collect()
+    };
+    let hexes = |ks: &[PublicKey]| -> Vec<String> {
+        ks.iter().map(|k| hex::encode(k.serialize())).collect()
+    };
+    assert_eq!(l.ledger_id_hex(), v["ledger_id"].as_str().unwrap());
+    assert!(
+        l.vacant.is_some() && l.seated_operator().is_none() && l.collateral_amount == 0,
+        "the ledger is vacant, with no collateral"
+    );
+    assert_eq!(l.reserves_amount, l.total_deposit_balance(), "its reserves are what it owes");
+    assert_eq!(r.previous_hash, l.chain_tip_hash, "the removal extends its last update");
+    assert_eq!(hex::encode(r.operator_id.serialize()), v["recorder"].as_str().unwrap());
+    assert!(l.vault_keys().contains(&r.operator_id), "recorded by a key of the vault");
+    let need = l.cosign_requirement(&op(&r), r.block_height);
+    assert_eq!(need.required, 3);
+    r.verify_operator_signature().unwrap();
+    r.verify_cosign_signatures(&need.signers, need.required).unwrap();
+
+    let LedgerOperation::QuorumRemoval {
+        quorum_members,
+        quorum_standbys,
+        ledger_hash,
+        reserves_id,
+        amount,
+        collateral_amount,
+        removed_keys,
+        rotation_rungs,
+        vacate_reason,
+        splice_in_outpoint,
+        splice_in_amount,
+        new_outpoint_txid,
+        ..
+    } = op(&r)
+    else {
+        panic!("not a QuorumRemoval");
+    };
+    assert_eq!(vacate_reason, None, "it vacates nothing");
+    assert_eq!(hexes(&removed_keys), strs(&v["removed_keys"]));
+    assert!(removed_keys.iter().all(|k| l.vault_keys().contains(k)));
+    let refs = |ms: &[deposits_protocol::messages::QuorumMemberRef]| -> Vec<PublicKey> {
+        ms.iter().map(|m| m.pubkey).collect()
+    };
+    assert_eq!(hexes(&refs(&quorum_members)), strs(&v["quorum_members"]));
+    assert_eq!(hexes(&refs(&quorum_standbys)), strs(&v["quorum_standbys"]));
+    assert_eq!((quorum_members.len(), quorum_standbys.len()), (3, 1), "the keys left are four");
+    assert_eq!(
+        (amount, collateral_amount),
+        (
+            v["reserves_amount_msats"].as_u64().unwrap(),
+            v["collateral_amount_msats"].as_u64().unwrap()
+        )
+    );
+
+    // the splice-in the record names: the outpoint, its value, and a script of the recorder's key
+    let splice_sats = sp["sats"].as_u64().unwrap();
+    assert_eq!(
+        splice_in_outpoint,
+        Some((h32(&sp["txid"]), sp["vout"].as_u64().unwrap() as u32))
+    );
+    assert_eq!(splice_in_amount, Some(1000 * splice_sats));
+    let splice_script = onevault::pay_to_key(&r.operator_id);
+    assert_eq!(
+        hex::encode(splice_script.as_bytes()),
+        sp["script"].as_str().unwrap(),
+        "the splice-in is the key-path output of the recorder's key"
+    );
+
+    // the vault the ledger names: the last record that made one
+    let spent_vault = (history.iter().rev())
+        .find_map(|u| match op(u) {
+            LedgerOperation::QuorumBegin { quorum_members, quorum_standbys, ledger_hash, .. }
+            | LedgerOperation::QuorumRemoval { quorum_members, quorum_standbys, ledger_hash, .. } => {
+                let keys: Vec<PublicKey> =
+                    quorum_members.iter().chain(&quorum_standbys).map(|m| m.pubkey).collect();
+                Some(Vault::build(&keys, ledger_hash).unwrap())
+            }
+            _ => None,
+        })
+        .unwrap();
+    let outpoint = l.vault_outpoint.clone().unwrap();
+    assert_eq!(u64::from(outpoint.vout), sv["vout"].as_u64().unwrap());
+    assert!(outpoint.txids.iter().any(|t| hex::encode(t) == sv["txid"].as_str().unwrap()));
+    // what the move's signatures commit to: the vault's output and the splice-in's
+    let prevouts = [
+        ((l.reserves_amount + l.collateral_amount) / 1000, spent_vault.script_pubkey()),
+        (splice_in_amount.unwrap() / 1000, splice_script.clone()),
+    ];
+    let want_prevouts = [sv, sp].map(|o| {
+        (o["sats"].as_u64().unwrap(), o["script"].as_str().unwrap().to_string())
+    });
+    assert_eq!(
+        prevouts.clone().map(|(sats, s)| (sats, hex::encode(s.as_bytes()))),
+        want_prevouts
+    );
+
+    // §6: the amounts, and the one rung they give
+    let left = quorum_members.len() + quorum_standbys.len();
+    let case = l.removal_case(vacate_reason);
+    assert_eq!(case, RemovalCase::Vacant);
+    assert!(
+        l.removal_plan(case, &[], left, 0, None).is_err(),
+        "without the splice-in the vault cannot pay the fee: the amounts need one"
+    );
+    let plan = l.removal_plan(case, &[], left, 1000 * splice_sats, None).unwrap();
+    assert_eq!((plan.reserves_msats, plan.collateral_msats), (amount, 0));
+    assert!(amount >= l.total_deposit_balance(), "reserves cover what is owed");
+    let want = v["rungs"].as_array().unwrap();
+    assert_eq!((plan.rungs.len(), want.len()), (1, 1), "one rung");
+    let left_keys: Vec<PublicKey> =
+        refs(&quorum_members).into_iter().chain(refs(&quorum_standbys)).collect();
+    let next = Vault::build(&left_keys, ledger_hash).unwrap();
+    assert!(next.is_named(&reserves_id), "reserves_id is the vault of the keys left");
+    let tx = onevault::build_removal(
+        bitcoin::OutPoint {
+            txid: bitcoin::Txid::from_byte_array(h32(&sv["txid"])),
+            vout: sv["vout"].as_u64().unwrap() as u32,
+        },
+        Some(&SpliceIn {
+            outpoint: bitcoin::OutPoint {
+                txid: bitcoin::Txid::from_byte_array(h32(&sp["txid"])),
+                vout: sp["vout"].as_u64().unwrap() as u32,
+            },
+            sats: splice_sats,
+        }),
+        &next.script_pubkey(),
+        &[],
+        &plan.rungs[0],
+        &r.previous_hash,
+    )
+    .unwrap();
+    let id = onevault::txid_bytes(&tx.compute_txid());
+    assert_eq!(hex::encode(id), want[0]["txid"].as_str().unwrap());
+    assert_eq!(rotation_rungs, vec![id], "rotation_rungs is its txid");
+    assert_eq!(new_outpoint_txid, id);
+    let outs: Vec<(u64, String)> = (tx.output.iter())
+        .map(|o| (o.value.to_sat(), hex::encode(o.script_pubkey.as_bytes())))
+        .collect();
+    let want_outs: Vec<(u64, String)> = (want[0]["outputs"].as_array().unwrap().iter())
+        .map(|o| (o["sats"].as_u64().unwrap(), o["script"].as_str().unwrap().to_string()))
+        .collect();
+    assert_eq!(outs, want_outs, "the rung's outputs are the file's");
+    assert_eq!(tx.input.len(), 2, "the vault and the splice-in");
+    assert!(tx.input.iter().all(|i| i.sequence.0 == 0xffff_fffd), "both replaceable");
+    assert_eq!(
+        tx.output[0].value.to_sat(),
+        prevouts[0].0 + prevouts[1].0 - 2 * (46 + 30 * 5 + 43 + 43 + 68),
+        "output 0 = V + X - fee_0"
+    );
+    assert_eq!(onevault::anchor_of(&tx), Some(r.previous_hash));
+    // the file's transaction carries an empty witness per input; without them, the same bytes
+    let theirs: bitcoin::Transaction = bitcoin::consensus::deserialize(
+        &hex::decode(want[0]["tx"].as_str().unwrap()).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(bitcoin::consensus::serialize(&tx), {
+        let mut t = theirs.clone();
+        t.input.iter_mut().for_each(|i| i.witness.clear());
+        bitcoin::consensus::serialize(&t)
+    });
+
+    // the fold takes the removal: the ledger is vacant still, and its vault the four keys left
+    apply(&mut l, &r).unwrap();
+    assert!(l.vacant.is_some());
+    assert_eq!(l.vault_keys().len(), 4);
+    assert!(!l.vault_keys().contains(&removed_keys[0]));
+    assert_eq!(l.reserves_amount, amount);
+}
