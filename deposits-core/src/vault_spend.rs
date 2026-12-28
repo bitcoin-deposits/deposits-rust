@@ -1,27 +1,26 @@
-//! Unauthorised vault spend (DEP-06, `FraudProofType::UnauthorizedVaultSpend`).
+//! Unauthorised vault spend (DEP-06, `FraudProofType::UnauthorizedVaultSpend`) under DEP-23's
+//! one vault.
 //!
-//! The protocol-layer dispatch settles the chain facts (the spent ledger is
-//! known, the spend's block is in our chain); this module does the rest from
-//! the spent ledger's own history: rebuild the reserves tapscript tree from the
-//! operator in force there and the `QuorumBegin` at the governing sequence, find
-//! the witness on the vault input, and verify the Schnorr signatures over the
-//! BIP-341 script-path sighash. Mirrors cl-deposits'
-//! `verify-unauthorized-vault-spend`.
+//! The protocol-layer dispatch settles the chain facts (the spent ledger is known, the spend's
+//! block is in our chain); this module does the rest from the spent ledger's own history:
+//! rebuild the vault of the record at the governing sequence (a `QuorumBegin` or a
+//! `QuorumRemoval`: one `T`-of-`N` of the keys it seats), find the witness on the vault input,
+//! and verify the Schnorr signatures over the BIP-341 script-path sighash. A spend is authorised
+//! by the ledger record it anchors (DEP-23 §4), so an anchored spend is proven only by a
+//! challenge nobody answered. Mirrors cl-deposits' `verify-unauthorized-vault-spend`.
 
 use bitcoin::consensus::deserialize;
 use bitcoin::hashes::Hash;
 use bitcoin::secp256k1::{schnorr::Signature, Message, PublicKey, Secp256k1, XOnlyPublicKey};
-use bitcoin::sighash::{Prevouts, SighashCache, TapSighashType};
-use bitcoin::taproot::{LeafVersion, TapLeafHash};
-use bitcoin::{Amount, Network, ScriptBuf, Transaction, TxOut};
+use bitcoin::{Amount, ScriptBuf, Transaction, TxOut};
 use deposits_protocol::fraud::{BlockOracle, ChainOutput, FraudEvidence, FraudProof};
 use deposits_protocol::messages::LedgerOperation;
+use deposits_protocol::onevault::Vault;
 use deposits_protocol::tlv::TlvDecode;
 use deposits_protocol::types::SignedLedgerUpdate;
 
-use crate::custody::Custody;
 use crate::ruleset;
-use crate::tapscript_reserves::{TapscriptReservesBuilder, VoterSet};
+use crate::tapscript_reserves::TapscriptReservesBuilder;
 
 /// The ruleset a `QuorumBegin` without a `protocol_version` was written under
 /// is `legacy` in the reference; cl-deposits defaults to `cltv-offset-v2`
@@ -35,6 +34,12 @@ pub const QUORUM_BEGIN: u8 = 12;
 pub const DISPUTE_ENTER: u8 = 54;
 /// `LedgerOperation` discriminant of `DisputeAcquire`.
 pub const DISPUTE_ACQUIRE: u8 = 55;
+/// `LedgerOperation` discriminant of `LedgerOpen`.
+pub const LEDGER_OPEN: u8 = 1;
+/// `LedgerOperation` discriminant of `QuorumRemoval` (DEP-23 §5).
+pub const QUORUM_REMOVAL: u8 = 120;
+/// `LedgerOperation` discriminant of `OperatorSeat` (DEP-23 §8.4).
+pub const OPERATOR_SEAT: u8 = 121;
 
 /// Whether the `LedgerOperation` TLV `message` is the operation with `discriminant`, read from
 /// its first record without decoding the rest. A prefilter, exact: a message decodes as that
@@ -80,195 +85,6 @@ pub fn authorised_spend_txids(history: &[SignedLedgerUpdate]) -> Vec<[u8; 32]> {
     out
 }
 
-/// The operator whose key the vault of the `QuorumBegin` at `seq` holds: the custodian in force
-/// when that quorum began (DEP-06 §Phase 4 "The acquirer's rotation"), so the one `LedgerOpen`
-/// names until custody has changed hands. `None` without the `LedgerOpen`.
-fn vault_operator(
-    custody: &Custody,
-    updates: &[SignedLedgerUpdate],
-    seq: u64,
-) -> Option<PublicKey> {
-    let opened = |u: &SignedLedgerUpdate| {
-        u.sequence_number == 0
-            && matches!(
-                LedgerOperation::tlv_decode(&u.message),
-                Ok(LedgerOperation::LedgerOpen { .. })
-            )
-    };
-    updates
-        .iter()
-        .any(opened)
-        .then(|| custody.operator_before(seq))
-}
-
-/// Whether `u` can be the spent ledger's `QuorumBegin` at `seq`. Once custody has changed hands a
-/// list of everyone's updates can hold two at one sequence (the deposed operator signed on past the
-/// fork point), and only the ledger's own created the vault.
-fn governs(custody: &Custody, u: &SignedLedgerUpdate, seq: u64) -> bool {
-    u.sequence_number == seq && (!custody.changed() || custody.on_chain(u))
-}
-
-/// DEP-06 §Spend challenge: the update among `updates` that answers an anchored spend `txid` of
-/// the vault the `QuorumBegin` at `governing_seq` of `spent_history` created, as a rotation: a
-/// `QuorumBegin` whose `previous_hash` is `anchor`, signed by the ledger's operator, whose rungs
-/// include `txid`, and whose signatures by keys of tier `tier_index` (the tier the spend's witness
-/// uses) reach its threshold: valid cosignatures over it, and the operator's own signature when the
-/// operator's key is one of the tier's (none needed at the operator's solo tier). `updates` is whatever the judge holds of the ledger, any order, any
-/// fork. Mirrors cl-deposits' `rotation-answer`; vector `tests/vectors/vault_spend_anchor.txt`.
-pub fn rotation_answer<'a>(
-    updates: &'a [SignedLedgerUpdate],
-    spent_history: &[SignedLedgerUpdate],
-    governing_seq: u64,
-    anchor: &[u8; 32],
-    txid: &[u8; 32],
-    tier_index: usize,
-) -> Option<&'a SignedLedgerUpdate> {
-    #[cfg(feature = "twins")]
-    let outermost = deposits_protocol::twins::enter();
-    let plain = rotation_answer_plain(updates, spent_history, governing_seq, anchor, txid, tier_index);
-    #[cfg(feature = "twins")]
-    if outermost.is_some() {
-        let v = |a: Option<&SignedLedgerUpdate>| {
-            a.map(|u| hex::encode(u.content_hash)).unwrap_or_else(|| "refuses".into())
-        };
-        deposits_protocol::twins::again("rotation_answer", None, true, &v(plain), &|_, m| {
-            let (us, hist) = (
-                deposits_protocol::twins::updates(updates, m),
-                deposits_protocol::twins::updates(spent_history, m),
-            );
-            v(rotation_answer_plain(&us, &hist, governing_seq, anchor, txid, tier_index))
-        });
-    }
-    plain
-}
-
-/// `history` with every header key in its party's one form (`acceptance::key_forms`), borrowed
-/// when it already is: what the relay funnels hand a judge, for a verifier handed a set nobody
-/// restored. Custody is read from header keys, so a spent ledger held as parity copies named no
-/// custodian's vault (review 2026-12-23, condition 92).
-fn in_form(history: &[SignedLedgerUpdate]) -> std::borrow::Cow<'_, [SignedLedgerUpdate]> {
-    let forms = crate::acceptance::key_forms(history);
-    let whole = crate::acceptance::opener(history).is_some();
-    let form = |k: &bitcoin::secp256k1::PublicKey| {
-        let x = k.x_only_public_key().0;
-        forms.get(&x).copied().unwrap_or_else(|| {
-            if whole {
-                x.public_key(bitcoin::secp256k1::Parity::Even)
-            } else {
-                *k
-            }
-        })
-    };
-    let is = |u: &SignedLedgerUpdate| {
-        form(&u.operator_id) == u.operator_id
-            && u.cosignatures.iter().all(|c| form(&c.cosigner_pubkey) == c.cosigner_pubkey)
-    };
-    if history.iter().all(is) {
-        std::borrow::Cow::Borrowed(history)
-    } else {
-        std::borrow::Cow::Owned(
-            history
-                .iter()
-                .map(|u| crate::acceptance::restored_update(u.clone(), &forms, whole))
-                .collect(),
-        )
-    }
-}
-
-fn rotation_answer_plain<'a>(
-    updates: &'a [SignedLedgerUpdate],
-    spent_history: &[SignedLedgerUpdate],
-    governing_seq: u64,
-    anchor: &[u8; 32],
-    txid: &[u8; 32],
-    tier_index: usize,
-) -> Option<&'a SignedLedgerUpdate> {
-    let spent_history = &in_form(spent_history)[..];
-    let (builder, config, operator) = governing_reserves(spent_history, governing_seq).ok()?;
-    let tier = config.tiers.get(tier_index)?;
-    let (keys, needed) = answer_cosign_need(&builder, tier, &operator)?;
-    updates.iter().find(|u| {
-        let Ok(op) = LedgerOperation::tlv_decode(&u.message) else {
-            return false;
-        };
-        matches!(op, LedgerOperation::QuorumBegin { .. })
-            && u.previous_hash == *anchor
-            // by x: a parity copy of the answer is the answer (DEP-02 "Keys are compared by x")
-            && deposits_protocol::fraud::same_x(&u.operator_id, &operator)
-            && quorum_begin_rungs(&op).contains(txid)
-            && u.verify_operator_signature().is_ok()
-            && (tier_cosignatures(u, &keys) >= needed
-                || recorded_threshold_met(u, &op, spent_history, governing_seq))
-    })
-}
-
-/// DEP-06 §Spend challenge, `strict-lottery-v8` (ruled 2026-11-19): a rotating `QuorumBegin`
-/// `u` (decoded `op`) that names a ruleset with the recorded-threshold answer also answers when
-/// its valid cosignatures by the governing quorum's members reach what the ledger itself required
-/// of it at the height it was recorded (its signed header's block height): DEP-05's establishment
-/// requirement in the lifecycle tier of that height. The spent tier's floor
-/// ([`answer_cosign_need`]) is still what an operator must reach before recording; this answers
-/// rotations recorded below it before that floor was enforced (signet ledger C, 2653505d). It
-/// cannot answer with fewer cosignatures than the ledger demanded: such a `QuorumBegin` was never
-/// final, and naming `strict-lottery-v8` does not lower the count. Mirrors cl-deposits'
-/// `fr:recorded-threshold-met-p`; vector `tests/vectors/rotation_answer_floor.json`.
-pub fn recorded_threshold_met(
-    u: &SignedLedgerUpdate,
-    op: &LedgerOperation,
-    spent_history: &[SignedLedgerUpdate],
-    governing_seq: u64,
-) -> bool {
-    let LedgerOperation::QuorumBegin {
-        protocol_version, ..
-    } = op
-    else {
-        return false;
-    };
-    if !protocol_version
-        .as_deref()
-        .is_some_and(deposits_protocol::types::ruleset_recorded_threshold_answer)
-        || u.block_height == 0
-    {
-        return false;
-    }
-    let Some((members, expiry, ruleset)) = governing_quorum(spent_history, governing_seq) else {
-        return false;
-    };
-    let keys: Vec<XOnlyPublicKey> = members.iter().map(|m| m.x_only_public_key().0).collect();
-    !keys.is_empty()
-        && tier_cosignatures(u, &keys)
-            >= deposits_protocol::cosign_threshold::establishment_requirement(
-                keys.len(),
-                Some(expiry),
-                &ruleset,
-                u.block_height,
-            )
-}
-
-/// The members, quorum_expiry and ruleset name (the default when it names none) of the
-/// `QuorumBegin` at `seq` of `history`.
-fn governing_quorum(
-    history: &[SignedLedgerUpdate],
-    seq: u64,
-) -> Option<(Vec<bitcoin::secp256k1::PublicKey>, u32, String)> {
-    history
-        .iter()
-        .filter(|u| u.sequence_number == seq)
-        .find_map(|u| match LedgerOperation::tlv_decode(&u.message) {
-            Ok(LedgerOperation::QuorumBegin {
-                quorum_members,
-                quorum_expiry,
-                protocol_version,
-                ..
-            }) => Some((
-                quorum_members.iter().map(|m| m.pubkey).collect(),
-                quorum_expiry,
-                protocol_version.unwrap_or_else(|| DEFAULT_RULESET.to_string()),
-            )),
-            _ => None,
-        })
-}
-
 /// DEP-06 §Spend challenge, the answer floor: the x-only keys of `tier` (of the reserves `builder`
 /// builds) and how many valid cosignatures by them a `QuorumBegin` must carry to answer a spend at
 /// that tier. The operator's own signature counts when its key is the tier's; the operator's solo
@@ -295,18 +111,6 @@ pub fn answer_cosign_need(
     Some((keys, needed))
 }
 
-/// The DEP-06 answer floor of the vault the `QuorumBegin` at `governing_seq` of `spent_history`
-/// created, at `tier_index`: [`answer_cosign_need`] from the ledger's own history, as a judge
-/// derives it. Vector `tests/vectors/rotation_answer_floor.json`.
-pub fn answer_floor(
-    spent_history: &[SignedLedgerUpdate],
-    governing_seq: u64,
-    tier_index: usize,
-) -> Option<(Vec<XOnlyPublicKey>, usize)> {
-    let (builder, config, operator) = governing_reserves(spent_history, governing_seq).ok()?;
-    answer_cosign_need(&builder, config.tiers.get(tier_index)?, &operator)
-}
-
 /// How many distinct, valid cosignatures on `u` are by `keys` (x-only): one per party, by x. The
 /// same signature under both parity forms verifies twice and counted twice towards a tier (review
 /// 2026-12-23, a QuorumBegin seating one party in both forms). Mirrors cl-deposits'
@@ -331,49 +135,6 @@ pub fn tier_cosignatures(u: &SignedLedgerUpdate, keys: &[XOnlyPublicKey]) -> usi
         })
         .filter(|c| seen.insert(c.cosigner_pubkey.x_only_public_key().0))
         .count()
-}
-
-/// The reserves the `QuorumBegin` at `seq` built, from the ledger's operator: (builder, tier
-/// config, operator).
-fn governing_reserves(
-    history: &[SignedLedgerUpdate],
-    seq: u64,
-) -> Result<
-    (
-        TapscriptReservesBuilder,
-        crate::tapscript_reserves::ThresholdConfig,
-        bitcoin::secp256k1::PublicKey,
-    ),
-    String,
-> {
-    const NO_OPEN: &str = "no LedgerOpen on the spent ledger";
-    let custody = Custody::of(history).ok_or(NO_OPEN)?;
-    let operator = vault_operator(&custody, history, seq).ok_or(NO_OPEN)?;
-    let qb = history
-        .iter()
-        .filter(|u| governs(&custody, u, seq))
-        .find_map(|u| match LedgerOperation::tlv_decode(&u.message) {
-            Ok(op @ LedgerOperation::QuorumBegin { .. }) => Some(op),
-            _ => None,
-        })
-        .ok_or("no such QuorumBegin on the spent ledger")?;
-    let LedgerOperation::QuorumBegin {
-        quorum_expiry,
-        ledger_hash,
-        quorum_members,
-        protocol_version,
-        ..
-    } = qb
-    else {
-        unreachable!()
-    };
-    let rs = ruleset::lookup(protocol_version.as_deref().unwrap_or(DEFAULT_RULESET))
-        .ok_or("unknown ruleset")?;
-    let voters = VoterSet::new(operator, quorum_members.iter().map(|m| m.pubkey).collect());
-    let config = (rs.tier_config_factory)(voters.total_count(), quorum_expiry);
-    let builder =
-        TapscriptReservesBuilder::new(voters, config.clone(), Network::Bitcoin, ledger_hash);
-    Ok((builder, config, operator))
 }
 
 /// The script of the vault the `QuorumBegin` `u` declares: DEP-23 §3's one vault of the keys it
@@ -433,177 +194,255 @@ fn leaf_keys(leaf: &ScriptBuf) -> Vec<XOnlyPublicKey> {
         .collect()
 }
 
-/// The keys whose Schnorr signatures on the tier witness of the input that
-/// spends the governing `QuorumBegin`'s vault outpoint verify, provided they
-/// reach the tier's threshold. `Err` when the transaction does not spend that
-/// vault or carries no verifying tier witness (a rotation's sweep of it by
-/// someone who merely holds the outpoint, for example).
-pub fn vault_spend_signers(
-    spent_history: &[SignedLedgerUpdate],
-    governing_quorumbegin_seq: u64,
-    tx: &Transaction,
-    prevouts: &[TxOut],
-) -> Result<Vec<XOnlyPublicKey>, String> {
-    tier_signers_at(spent_history, governing_quorumbegin_seq, tx, prevouts, None).map(|(s, _)| s)
-}
-
-/// As [`vault_spend_signers`], with the tier index the witness uses.
-/// DEP-18: the ruleset that judges spends of the vault created by the `QuorumBegin` at
-/// `governing_seq` (the one it names; `""` when it names none or is absent). Proof 10 and spend
-/// challenges exist only where it is `anchor-ladder-v5`.
-pub fn vault_ruleset(spent_history: &[SignedLedgerUpdate], governing_seq: u64) -> String {
-    spent_history
-        .iter()
-        .filter(|u| u.sequence_number == governing_seq)
-        .find_map(|u| match LedgerOperation::tlv_decode(&u.message) {
-            Ok(LedgerOperation::QuorumBegin {
-                protocol_version, ..
-            }) => Some(protocol_version.unwrap_or_default()),
-            _ => None,
-        })
-        .unwrap_or_default()
-}
-
-/// Whether spends of that vault are provable at all (DEP-18).
-pub fn vault_spends_provable(spent_history: &[SignedLedgerUpdate], governing_seq: u64) -> bool {
-    deposits_protocol::types::ruleset_proves_vault_spends(&vault_ruleset(
-        spent_history,
-        governing_seq,
-    ))
-}
-
-pub fn vault_spend_witness(
-    spent_history: &[SignedLedgerUpdate],
-    governing_quorumbegin_seq: u64,
-    tx: &Transaction,
-    prevouts: &[TxOut],
-) -> Result<(Vec<XOnlyPublicKey>, usize), String> {
-    tier_signers_at(spent_history, governing_quorumbegin_seq, tx, prevouts, None)
-}
-
-/// As [`vault_spend_signers`], for input `idx` (or, with `None`, the input spending the vault:
-/// output 0 of any rung, DEP-03 §Fee ladder): DEP-20 §8.3 a migration output at the vault's
-/// script is spent through a tier too. (signers, tier index).
-pub fn tier_signers_at(
-    spent_history: &[SignedLedgerUpdate],
-    governing_quorumbegin_seq: u64,
-    tx: &Transaction,
-    prevouts: &[TxOut],
-    input: Option<usize>,
-) -> Result<(Vec<XOnlyPublicKey>, usize), String> {
-    if prevouts.len() != tx.input.len() {
-        return Err("prevouts do not match the inputs".into());
+/// The txids of the rungs of a record that makes a vault, rung 0 first (DEP-03 §Fee ladder): a
+/// `QuorumBegin`'s or a `QuorumRemoval`'s `rotation_rungs`, or, when it carries none, its
+/// `new_outpoint_txid`. Empty for any other operation. Mirrors cl-deposits' `rotation-rungs`.
+pub fn vault_record_rungs(op: &LedgerOperation) -> Vec<[u8; 32]> {
+    match op {
+        LedgerOperation::QuorumBegin {
+            rotation_rungs,
+            new_outpoint_txid,
+            ..
+        }
+        | LedgerOperation::QuorumRemoval {
+            rotation_rungs,
+            new_outpoint_txid,
+            ..
+        } => {
+            if rotation_rungs.is_empty() {
+                vec![*new_outpoint_txid]
+            } else {
+                rotation_rungs.clone()
+            }
+        }
+        _ => Vec::new(),
     }
-    // Reserves from the operator in force at the governing QuorumBegin, and that QuorumBegin.
-    let mut ordered: Vec<&SignedLedgerUpdate> = spent_history.iter().collect();
-    ordered.sort_by_key(|u| u.sequence_number);
-    let custody = Custody::of(spent_history).ok_or("no such QuorumBegin on the spent ledger")?;
-    let operator = vault_operator(&custody, spent_history, governing_quorumbegin_seq);
-    let mut qb = None;
-    for u in ordered {
-        match LedgerOperation::tlv_decode(&u.message) {
-            Ok(op @ LedgerOperation::QuorumBegin { .. })
-                if governs(&custody, u, governing_quorumbegin_seq) =>
-            {
-                qb = Some(op)
+}
+
+/// The vault a record of a ledger made, as a judge of its spends rebuilds it (DEP-23 §3): one
+/// `T`-of-`N` of the keys the record seats, members and standbys, with no key of the operator's.
+#[derive(Clone, Debug)]
+pub struct SpentVault {
+    pub vault: Vault,
+    /// The txids of the record's rungs: the vault is output `vout` of whichever confirmed.
+    pub rungs: Vec<[u8; 32]>,
+    pub vout: u32,
+    /// The ledger's operator at the record: the key seated last at or below it (DEP-23 §8.4),
+    /// else the one its `LedgerOpen` names.
+    pub operator: PublicKey,
+    /// The ruleset that judges spends of the vault (DEP-18): the one the record names, or, for
+    /// a `QuorumRemoval`, the one the `QuorumBegin` before it names. `None` when none is named.
+    pub ruleset: Option<String>,
+}
+
+impl SpentVault {
+    /// The vault's x-only keys, in the order its leaf lists them.
+    pub fn keys(&self) -> &[XOnlyPublicKey] {
+        &self.vault.chain_keys
+    }
+
+    /// `T`: how many of the keys a spend, or a final record, needs (DEP-23 §3).
+    pub fn threshold(&self) -> usize {
+        self.vault.threshold
+    }
+}
+
+/// The vault the record at `governing_seq` of `history` made (`history`: the spent ledger's
+/// updates, any order). The record is a `QuorumBegin`, or a `QuorumRemoval`, which makes a
+/// vault too, of the keys it leaves (DEP-23 §5). Mirrors cl-deposits' `spent-vault`.
+pub fn spent_vault(history: &[SignedLedgerUpdate], governing_seq: u64) -> Result<SpentVault, String> {
+    const NONE: &str = "no such QuorumBegin on the spent ledger";
+    let mut operator: Option<PublicKey> = None;
+    let mut record: Option<LedgerOperation> = None;
+    let mut prior: Option<(u64, LedgerOperation)> = None;
+    let mut seat: Option<&SignedLedgerUpdate> = None;
+    for u in history {
+        // only the updates it needs are decoded whole
+        let first = u.message.get(..3);
+        let is = |d: u8| first == Some(&[0u8, 1, d][..]);
+        if !(is(LEDGER_OPEN) || is(QUORUM_BEGIN) || is(QUORUM_REMOVAL) || is(OPERATOR_SEAT)) {
+            continue;
+        }
+        let Ok(op) = LedgerOperation::tlv_decode(&u.message) else {
+            continue;
+        };
+        match op {
+            LedgerOperation::LedgerOpen { operator_id, .. } => {
+                if operator.is_none() && u.sequence_number == 0 {
+                    operator = Some(operator_id);
+                }
+            }
+            // DEP-23 §8.4: the key seated last at or below the governing record operates its vault
+            LedgerOperation::OperatorSeat { .. } => {
+                if u.sequence_number <= governing_seq
+                    && seat.is_none_or(|s| u.sequence_number > s.sequence_number)
+                {
+                    seat = Some(u);
+                }
+            }
+            LedgerOperation::QuorumBegin { .. } => {
+                if record.is_none() && u.sequence_number == governing_seq {
+                    record = Some(op);
+                } else if u.sequence_number < governing_seq
+                    && prior.as_ref().is_none_or(|(s, _)| u.sequence_number > *s)
+                {
+                    // the QuorumBegin a removal's vault takes its ruleset from
+                    prior = Some((u.sequence_number, op));
+                }
+            }
+            LedgerOperation::QuorumRemoval { .. } => {
+                if record.is_none() && u.sequence_number == governing_seq {
+                    record = Some(op);
+                }
             }
             _ => {}
         }
     }
-    let (
-        Some(operator),
-        Some(
-            qb @ LedgerOperation::QuorumBegin {
-                new_outpoint_vout,
-                quorum_expiry,
-                ledger_hash,
-                ..
-            },
-        ),
-    ) = (operator, qb)
-    else {
-        return Err("no such QuorumBegin on the spent ledger".into());
+    if let Some(s) = seat {
+        operator = Some(s.operator_id);
+    }
+    let (Some(record), Some(operator)) = (record, operator) else {
+        return Err(NONE.into());
     };
-    let rungs = quorum_begin_rungs(&qb);
-    let LedgerOperation::QuorumBegin {
-        quorum_members,
-        protocol_version,
-        ..
-    } = qb
-    else {
-        unreachable!()
+    let named = |op: &LedgerOperation| match op {
+        LedgerOperation::QuorumBegin {
+            protocol_version, ..
+        } => protocol_version.clone(),
+        _ => None,
     };
-    let rs = ruleset::lookup(protocol_version.as_deref().unwrap_or(DEFAULT_RULESET))
-        .ok_or("unknown ruleset")?;
-    let voters = VoterSet::new(operator, quorum_members.iter().map(|m| m.pubkey).collect());
-    let config = (rs.tier_config_factory)(voters.total_count(), quorum_expiry);
-    let builder =
-        TapscriptReservesBuilder::new(voters, config.clone(), Network::Bitcoin, ledger_hash);
-    let output = builder.build().map_err(|e| e.to_string())?;
+    let ruleset = named(&record).or_else(|| prior.as_ref().and_then(|(_, op)| named(op)));
+    if let Some(name) = &ruleset {
+        ruleset::lookup(name).ok_or_else(|| format!("unknown ruleset {name:?}"))?;
+    }
+    let (members, standbys, ledger_hash, vout) = match &record {
+        LedgerOperation::QuorumBegin {
+            quorum_members,
+            quorum_standbys,
+            ledger_hash,
+            new_outpoint_vout,
+            ..
+        }
+        | LedgerOperation::QuorumRemoval {
+            quorum_members,
+            quorum_standbys,
+            ledger_hash,
+            new_outpoint_vout,
+            ..
+        } => (quorum_members, quorum_standbys, *ledger_hash, *new_outpoint_vout),
+        _ => unreachable!("a QuorumBegin or a QuorumRemoval"),
+    };
+    let keys: Vec<PublicKey> = members.iter().chain(standbys).map(|m| m.pubkey).collect();
+    Ok(SpentVault {
+        vault: Vault::build(&keys, ledger_hash)?,
+        rungs: vault_record_rungs(&record),
+        vout,
+        operator,
+        ruleset,
+    })
+}
 
-    // The input spending the vault, and its witness [sig_{n-1}..sig_0, leaf, control].
-    let idx = match input {
-        Some(i) if i < tx.input.len() => i,
-        Some(_) => return Err("no such input".into()),
-        None => tx
-            .input
+/// DEP-06 §Spend challenge, DEP-23 §4: the update among `updates` that could answer an anchored
+/// spend `txid` of `vault`: a `QuorumBegin` or a `QuorumRemoval` whose `previous_hash` is
+/// `anchor`, whose rungs include `txid`, and that is final by the vault's keys (`T` valid
+/// cosignatures by them, one per key). A `QuorumBegin` is signed by the ledger's operator at
+/// that update too: `seats` are the ledger's `OperatorSeat`s, and a key seated after the vault
+/// was made (DEP-23 §8.4) rotates it, so the operator at a `QuorumBegin` is the recorder of the
+/// seat last below it, else the vault's. `updates` is whatever the judge holds of the ledger,
+/// any order, any fork. A candidate only: the record names the spend, and a record that only
+/// names a txid excuses nothing; the judge rebuilds the spend from it (DEP-23 §4). Mirrors
+/// cl-deposits' `rotation-answer`; vector `tests/vectors/vault_spend_anchor.txt`.
+pub fn rotation_answer<'a>(
+    updates: &'a [SignedLedgerUpdate],
+    anchor: &[u8; 32],
+    txid: &[u8; 32],
+    vault: &SpentVault,
+    seats: &[SignedLedgerUpdate],
+) -> Option<&'a SignedLedgerUpdate> {
+    #[cfg(feature = "twins")]
+    let outermost = deposits_protocol::twins::enter();
+    let plain = rotation_answer_plain(updates, anchor, txid, vault, seats);
+    #[cfg(feature = "twins")]
+    if outermost.is_some() {
+        let v = |a: Option<&SignedLedgerUpdate>| {
+            a.map(|u| hex::encode(u.content_hash)).unwrap_or_else(|| "refuses".into())
+        };
+        deposits_protocol::twins::again("rotation_answer", None, true, &v(plain), &|_, m| {
+            let (us, ss) = (
+                deposits_protocol::twins::updates(updates, m),
+                deposits_protocol::twins::updates(seats, m),
+            );
+            v(rotation_answer_plain(&us, anchor, txid, vault, &ss))
+        });
+    }
+    plain
+}
+
+fn rotation_answer_plain<'a>(
+    updates: &'a [SignedLedgerUpdate],
+    anchor: &[u8; 32],
+    txid: &[u8; 32],
+    vault: &SpentVault,
+    seats: &[SignedLedgerUpdate],
+) -> Option<&'a SignedLedgerUpdate> {
+    let operator_at = |u: &SignedLedgerUpdate| {
+        seats
             .iter()
-            .position(|i| {
-                rungs.contains(&i.previous_output.txid.to_byte_array())
-                    && i.previous_output.vout == new_outpoint_vout
-            })
-            .ok_or("the spend does not spend the vault outpoint")?,
+            .filter(|s| op_is(&s.message, OPERATOR_SEAT) && s.sequence_number < u.sequence_number)
+            .max_by_key(|s| s.sequence_number)
+            .map_or(vault.operator, |s| s.operator_id)
     };
+    updates.iter().find(|u| {
+        if u.previous_hash != *anchor
+            || !(op_is(&u.message, QUORUM_BEGIN) || op_is(&u.message, QUORUM_REMOVAL))
+        {
+            return false;
+        }
+        let Ok(op) = LedgerOperation::tlv_decode(&u.message) else {
+            return false;
+        };
+        vault_record_rungs(&op).contains(txid)
+            && (matches!(op, LedgerOperation::QuorumRemoval { .. })
+                // by x: a parity copy of the answer is the answer (DEP-02 "Keys are compared by x")
+                || (deposits_protocol::fraud::same_x(&u.operator_id, &operator_at(u))
+                    && u.verify_operator_signature().is_ok()))
+            && tier_cosignatures(u, vault.keys()) >= vault.threshold()
+    })
+}
+
+/// The keys whose Schnorr signatures in the witness of the input of `tx` that spends `vault`
+/// (output `vault.vout` of one of its rungs) verify over the script-path sighash, with the index
+/// of that input, provided at least the vault's threshold did; else `None`. Mirrors cl-deposits'
+/// `vault-spend-signers`.
+pub fn vault_spend_signers(
+    tx: &Transaction,
+    prevouts: &[TxOut],
+    vault: &SpentVault,
+) -> Option<(Vec<XOnlyPublicKey>, usize)> {
+    let idx = tx.input.iter().position(|i| {
+        vault.rungs.contains(&i.previous_output.txid.to_byte_array())
+            && i.previous_output.vout == vault.vout
+    })?;
     let stack: Vec<&[u8]> = tx.input[idx].witness.iter().collect();
     let n = stack.len();
-    if n < 3 {
-        return Err("no tier witness on the vault input".into());
+    if n < 3
+        || stack[n - 2] != vault.vault.leaf.as_bytes()
+        || stack[n - 1] != vault.vault.control_block().serialize()
+    {
+        return None;
     }
-    let (leaf_bytes, control_bytes) = (stack[n - 2], stack[n - 1]);
-    let leaf = ScriptBuf::from_bytes(leaf_bytes.to_vec());
-    let mut tier = None;
-    for (i, t) in config.tiers.iter().enumerate() {
-        let script = builder.build_threshold_leaf(t).map_err(|e| e.to_string())?;
-        if script == leaf {
-            tier = Some((i, t));
-            break;
-        }
-    }
-    let (tier_index, tier) = tier.ok_or("the witness leaf is no tier of the reserves")?;
-    let control = output
-        .control_block_for_tier(tier_index)
-        .ok_or("no control block for the tier")?;
-    if control.serialize() != control_bytes {
-        return Err("the witness control block is not the reserves'".into());
-    }
-
-    let sighash = SighashCache::new(tx)
-        .taproot_script_spend_signature_hash(
-            idx,
-            &Prevouts::All(prevouts),
-            TapLeafHash::from_script(&leaf, LeafVersion::TapScript),
-            TapSighashType::Default,
-        )
-        .map_err(|e| format!("sighash: {:?}", e))?;
-    let msg = Message::from_digest(sighash.to_byte_array());
+    let sighash = vault.vault.sighash(tx, idx, prevouts).ok()?;
+    let msg = Message::from_digest(sighash);
     let secp = Secp256k1::verification_only();
-    let keys = leaf_keys(&leaf);
-    let sigs = stack[..n - 2].iter().rev();
-    let signers: Vec<XOnlyPublicKey> = keys
-        .iter()
-        .zip(sigs)
+    let signers: Vec<XOnlyPublicKey> = (vault.keys().iter())
+        .zip(stack[..n - 2].iter().rev())
         .filter(|(k, sig)| {
+            // 64 bytes: the default hash type, the only one a vault's signers use
             sig.len() == 64
-                && Signature::from_slice(sig)
-                    .map(|s| secp.verify_schnorr(&s, &msg, k).is_ok())
-                    .unwrap_or(false)
+                && Signature::from_slice(sig).is_ok_and(|s| secp.verify_schnorr(&s, &msg, k).is_ok())
         })
         .map(|(k, _)| *k)
         .collect();
-    if signers.len() < tier.threshold {
-        return Err("no tier witness on the vault input verifies".into());
-    }
-    Ok((signers, tier_index))
+    (signers.len() >= vault.threshold()).then_some((signers, idx))
 }
 
 /// DEP-06 §Spend challenge: the spent ledger's service window `w` at the governing `QuorumBegin`
@@ -614,31 +453,72 @@ pub fn spend_window(spent_history: &[SignedLedgerUpdate], governing_seq: u64) ->
     deposits_protocol::fraud::governing_service_response_blocks(&sorted, governing_seq)
 }
 
-/// DEP-06 `UnauthorizedVaultSpend`. The accused must have signed (to the tier's threshold) a spend
-/// of the vault (output 0 of a rung of the governing `QuorumBegin`) that `chain`, the verifier's
-/// own, holds in the block the proof names: that block's height is where the spend is judged (the
-/// eligibility cut of a confiscation, the start of a challenge's window), so a block the prover
-/// chose is never taken for the spend's, and a chain that did not answer is no verdict (an error
-/// starting [`NO_VERDICT`]). Unanchored form: the spend carries no anchor. Lapsed form: its anchor
-/// `H` was challenged by `challenge_update` (a signed `QuorumChallenge` of this spend and anchor)
-/// and `lapse_block_hash` is a block at least `w` past the later of the challenge's signed height
-/// and the spend's. `answered(txid, anchor, tier_index)` is true when the verifier knows an answer
-/// (a rotation or an authorised confiscation); a known answer rebuts the lapsed form. Mirrors
-/// cl-deposits' `verify-unauthorized-vault-spend`; vector `tests/vectors/vault_spend_anchor.txt`.
-/// Judges as a verifier that could read every place answers go; see
-/// [`verify_unauthorized_vault_spend_read`].
+/// What a judge knows of an answer to an anchored spend: `answered(txid, anchor, vault,
+/// spend_height)` is `Ok(true)` when it holds one (a `QuorumBegin` or `QuorumRemoval` that
+/// rebuilds the spend), `Ok(false)` when it found none, and `Err` when it could not tell (it
+/// does not hold the ledger the move is rebuilt from): no verdict.
+pub type Answered<'a> = dyn Fn(&[u8; 32], &[u8; 32], &SpentVault, u32) -> Result<bool, String> + 'a;
+
+/// How a vault-spend proof is judged (DEP-06 §Spend challenge, DEP-23 §5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Judging {
+    /// False when the verifier could not read every place DEP-06 says answers go (the relays and
+    /// its own store): a lapsed form with no answer found is then no verdict (an error starting
+    /// [`NO_VERDICT`]), never a conviction. A lapse asserts that no answer exists, which only a
+    /// judge that reads where answers go can say.
+    pub answers_readable: bool,
+    /// The proof is judged as a final `QuorumRemoval` carries it (DEP-23 §5). Its keys signed it
+    /// once the challenge's window had ended, and it is conforming whatever is published
+    /// afterwards: the lapsed form is then judged by the spend, the challenge and the lapse
+    /// alone, and no answer, found or unread, rebuts it.
+    pub standing: bool,
+}
+
+impl Judging {
+    /// A received proof, judged by a verifier that could read every place answers go.
+    pub const READ: Judging = Judging {
+        answers_readable: true,
+        standing: false,
+    };
+}
+
+/// DEP-06 `UnauthorizedVaultSpend` under DEP-23's one vault. `spent_history` is what the judge
+/// holds of the spent ledger (any order). The accused must have signed, with at least the
+/// vault's threshold of its keys, a spend of the vault (output `vout` of a rung of the governing
+/// record) that `chain`, the verifier's own, holds in the block the proof names: that block's
+/// height is where the spend is judged (the start of a challenge's window), so a block the
+/// prover chose is never taken for the spend's, and a chain that did not answer is no verdict
+/// (an error starting [`NO_VERDICT`]). Unanchored form: the spend carries no anchor. Lapsed
+/// form: its anchor `H` was challenged by `challenge_update` (a signed `QuorumChallenge` of
+/// this spend and anchor) and `lapse_block_hash` is a block at least `w` past the later of the
+/// challenge's signed height and the spend's; a known answer ([`Answered`]) rebuts it, unless
+/// the proof stands in a final removal ([`Judging::standing`]). Every key whose signature is in
+/// the witness is convicted by its own copy of the proof (DEP-23 §10;
+/// `FraudProof::accused_keys`). Mirrors cl-deposits' `verify-unauthorized-vault-spend`; vector
+/// `tests/vectors/vault_spend_anchor.txt`.
 pub fn verify_unauthorized_vault_spend(
     proof: &FraudProof,
     spent_history: &[SignedLedgerUpdate],
     chain: &dyn BlockOracle,
-    answered: &dyn Fn(&[u8; 32], &[u8; 32], usize) -> bool,
+    answered: &Answered<'_>,
+    how: Judging,
 ) -> Result<(), String> {
-    verify_unauthorized_vault_spend_read(proof, spent_history, chain, answered, true)
+    #[cfg(feature = "twins")]
+    let outermost = deposits_protocol::twins::enter();
+    let plain = verify_unauthorized_vault_spend_plain(proof, spent_history, chain, answered, how);
+    #[cfg(feature = "twins")]
+    if outermost.is_some() {
+        deposits_protocol::twins::again("verify_unauthorized_vault_spend", Some(proof), true, &deposits_protocol::twins::verdict(&plain), &|p, m| {
+            let got = verify_unauthorized_vault_spend_plain(p.unwrap_or(proof), &deposits_protocol::twins::updates(spent_history, m), chain, answered, how);
+            deposits_protocol::twins::verdict(&got)
+        });
+    }
+    plain
 }
 
 /// DEP-06: the height at which the verifier's own chain holds the spend `txid` in the block a
 /// proof names (every transaction has an output 0). The errors are the verdicts of
-/// [`verify_unauthorized_vault_spend_read`]: absent or on no block of ours rejects, a chain that
+/// [`verify_unauthorized_vault_spend`]: absent or on no block of ours rejects, a chain that
 /// did not answer is no verdict.
 pub fn spend_height_on_chain(
     chain: &dyn BlockOracle,
@@ -656,42 +536,16 @@ pub fn spend_height_on_chain(
     }
 }
 
-/// The prefix of the error a lapsed form with no answer found gets from a verifier that could not
-/// read the places answers go: no verdict, never a conviction (DEP-06 §Spend challenge).
+/// The prefix of the error of a proof that cannot be judged yet: no verdict, never a conviction
+/// (DEP-06 §Spend challenge).
 pub const NO_VERDICT: &str = deposits_protocol::fraud::NO_VERDICT;
 
-/// [`verify_unauthorized_vault_spend`], told whether the verifier could read every place DEP-06
-/// says answers go (the relays and its own store). Where it could not, a lapsed form with no
-/// answer found is no verdict (an error starting [`NO_VERDICT`]): a lapse asserts that no answer
-/// exists, which only a judge that reads where answers go can say.
-pub fn verify_unauthorized_vault_spend_read(
+fn verify_unauthorized_vault_spend_plain(
     proof: &FraudProof,
     spent_history: &[SignedLedgerUpdate],
     chain: &dyn BlockOracle,
-    answered: &dyn Fn(&[u8; 32], &[u8; 32], usize) -> bool,
-    answers_readable: bool,
-) -> Result<(), String> {
-    #[cfg(feature = "twins")]
-    let outermost = deposits_protocol::twins::enter();
-    let plain = verify_unauthorized_vault_spend_read_plain(proof, spent_history, chain, answered, answers_readable);
-    #[cfg(feature = "twins")]
-    if outermost.is_some() {
-        deposits_protocol::twins::again("verify_unauthorized_vault_spend_read", Some(proof), true, &deposits_protocol::twins::verdict(&plain), &|p, m| {
-            let _ = (&p, &m);
-            let got = verify_unauthorized_vault_spend_read_plain(p.unwrap_or(proof), &deposits_protocol::twins::updates(spent_history, m), chain, answered, answers_readable);
-            deposits_protocol::twins::verdict(&got)
-        });
-    }
-    plain
-}
-
-#[allow(clippy::too_many_arguments)]
-fn verify_unauthorized_vault_spend_read_plain(
-    proof: &FraudProof,
-    spent_history: &[SignedLedgerUpdate],
-    chain: &dyn BlockOracle,
-    answered: &dyn Fn(&[u8; 32], &[u8; 32], usize) -> bool,
-    answers_readable: bool,
+    answered: &Answered<'_>,
+    how: Judging,
 ) -> Result<(), String> {
     let FraudEvidence::UnauthorizedVaultSpend {
         spent_ledger_id,
@@ -709,17 +563,24 @@ fn verify_unauthorized_vault_spend_read_plain(
     let tx: Transaction = deserialize(&hex::decode(spend_tx_hex).map_err(|e| e.to_string())?)
         .map_err(|e| format!("spend tx: {}", e))?;
     let txid = tx.compute_txid().to_byte_array();
+    let anchor = deposits_protocol::onevault::anchor_of(&tx);
     let prevouts = parse_prevouts(prevouts)?;
-    let (signers, tier_index) =
-        vault_spend_witness(spent_history, *governing_quorumbegin_seq, &tx, &prevouts)?;
-    // DEP-18: proof 10 is a rule of anchor-ladder-v5, judged under the vault's ruleset.
-    if !vault_spends_provable(spent_history, *governing_quorumbegin_seq) {
-        let rs = vault_ruleset(spent_history, *governing_quorumbegin_seq);
+    let vault = spent_vault(spent_history, *governing_quorumbegin_seq)?;
+    // DEP-18: proof 10 is a gated rule, judged under the vault's ruleset.
+    if !vault.ruleset.as_deref().is_some_and(|rs| {
+        deposits_protocol::types::ruleset_one_vault(rs)
+            && deposits_protocol::types::ruleset_proves_vault_spends(rs)
+    }) {
         return Err(format!(
             "the vault's ruleset ({}) has no UnauthorizedVaultSpend",
-            if rs.is_empty() { "none" } else { &rs }
+            vault.ruleset.as_deref().unwrap_or("none")
         ));
     }
+    if prevouts.len() != tx.input.len() {
+        return Err("prevouts do not match the inputs".into());
+    }
+    let (signers, _) = vault_spend_signers(&tx, &prevouts, &vault)
+        .ok_or("no witness on the vault input verifies")?;
     let accused = hex::decode(&proof.accused).map_err(|e| format!("accused hex: {}", e))?;
     let accused = bitcoin::secp256k1::PublicKey::from_slice(&accused)
         .map_err(|e| format!("accused pubkey: {}", e))?
@@ -730,7 +591,7 @@ fn verify_unauthorized_vault_spend_read_plain(
     }
     // What the accused signed is settled; now the chain: the spend is in the block the proof names.
     let spend_height = spend_height_on_chain(chain, &txid, spend_block_hash)?;
-    let Some(anchor) = crate::tapscript_reserves::anchor_of(&tx) else {
+    let Some(anchor) = anchor else {
         return match challenge_update {
             Some(_) => Err("an unanchored spend needs no challenge".into()),
             None => Ok(()),
@@ -774,10 +635,14 @@ fn verify_unauthorized_vault_spend_read_plain(
             w
         ));
     }
-    if answered(&txid, &anchor, tier_index) {
+    // a final removal stands, whatever was published since
+    if how.standing {
+        return Ok(());
+    }
+    if answered(&txid, &anchor, &vault, spend_height).map_err(|e| format!("{NO_VERDICT}{e}"))? {
         return Err("the spend is answered".into());
     }
-    if !answers_readable {
+    if !how.answers_readable {
         return Err(format!(
             "{}the places answers go could not be read",
             NO_VERDICT

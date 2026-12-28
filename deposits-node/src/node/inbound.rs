@@ -1485,12 +1485,11 @@ impl Node {
             }
         }
 
-        // DEP-06 §Spend challenge: what answers the spend, gathered before the (sync) verdict. The
-        // confiscation the rules rebuild from public state (whoever we are and whatever we saw),
-        // or the QuorumBegin that is the child of the spend's anchor and names it, found among
-        // our replica, the relay's copies and the answers published to challenges. Finding
-        // nothing proves nothing here: the proof itself must be unanchored or lapsed.
-        let mut confiscation_answer = false;
+        // DEP-06 §Spend challenge, DEP-23 §4: what answers the spend, gathered before the (sync)
+        // verdict: the QuorumBegin or QuorumRemoval that is the child of the spend's anchor and
+        // names it, found among our replica, the relay's copies and the answers published to
+        // challenges. Finding nothing proves nothing here: the proof itself must be unanchored
+        // or lapsed.
         let mut spend_read: Option<([u8; 32], [u8; 32], deposits_core::fraud::ChainOutput)> = None;
         let mut answers_readable = true;
         let mut answer_pool: Vec<deposits_core::types::SignedLedgerUpdate> = Vec::new();
@@ -1833,62 +1832,93 @@ impl Node {
             self.nobody_unheard(broadcast).await?;
         }
 
-        // WinnerCollateralDeviation's evidence is the on-chain claim TX,
-        // which the pure verifier can't fetch. The type is self-evident, so
-        // no embedding check stands in for it: both the receive path and the
-        // confiscation resolver must run this step.
-        // UnauthorizedVaultSpend's witness check needs the reserves tapscript
-        // tree, which lives in deposits-core: run it here against the spent
-        // ledger's replica. Excused: the recorded rotations, and a confiscation
-        // we built ourselves (no QuorumBegin records it).
+        // UnauthorizedVaultSpend's witness check needs the vault, which is rebuilt in
+        // deposits-core from the spent ledger's own records: run it here against the spent
+        // ledger's replica. DEP-23 §4: a spend is authorised by the record it anchors, so what
+        // excuses it is a QuorumBegin or a QuorumRemoval, the child of its anchor, final by the
+        // vault's keys, from which we rebuild the spend ([`Self::answer_rebuilds`]).
+        let mut lapsed_window = None;
         if let deposits_core::fraud::FraudEvidence::UnauthorizedVaultSpend {
-            spent_ledger_id, ..
+            spent_ledger_id,
+            governing_quorumbegin_seq,
+            spend_tx_hex,
+            challenge_update,
+            ..
         } = &broadcast.proof.evidence
         {
             use deposits_core::fraud::LedgerProvider;
+            use deposits_core::vault_spend::{op_is, OPERATOR_SEAT};
             let history = provider
                 .ledger_history(spent_ledger_id)
                 .ok_or("UnauthorizedVaultSpend: spent ledger not available")?;
-            let governing = match &broadcast.proof.evidence {
-                deposits_core::fraud::FraudEvidence::UnauthorizedVaultSpend {
-                    governing_quorumbegin_seq,
-                    ..
-                } => *governing_quorumbegin_seq,
-                _ => 0,
-            };
+            let governing = *governing_quorumbegin_seq;
             // The spend as it was read when its answer was looked for (above), so the verdict
             // and the answer rest on one reading of the chain.
             let chain = SpendRead {
                 chain: &*self.wallet,
                 read: spend_read.as_ref(),
             };
-            let answered = |txid: &[u8; 32], anchor: &[u8; 32], tier: usize| {
-                confiscation_answer
-                    || deposits_core::vault_spend::rotation_answer(
-                        &answer_pool,
-                        &history,
-                        governing,
-                        anchor,
-                        txid,
-                        tier,
-                    )
-                    .is_some()
+            let spend: Option<bitcoin::Transaction> = hex::decode(spend_tx_hex)
+                .ok()
+                .and_then(|b| bitcoin::consensus::deserialize(&b).ok());
+            let answered = |txid: &[u8; 32],
+                            anchor: &[u8; 32],
+                            vault: &deposits_core::vault_spend::SpentVault,
+                            _spend_height: u32|
+             -> Result<bool, String> {
+                // DEP-06: a QuorumBegin answers when the ledger's operator at that update signed
+                // it. The seats are our replica's; where it does not reach the anchor, those
+                // found with the answer too, which lead to no verdict (the rebuild says so).
+                let reaches = history.iter().any(|u| u.chain_hash() == *anchor);
+                let seats: Vec<deposits_core::types::SignedLedgerUpdate> = history
+                    .iter()
+                    .chain(answer_pool.iter().filter(|_| !reaches))
+                    .filter(|u| op_is(&u.message, OPERATOR_SEAT))
+                    .cloned()
+                    .collect();
+                let found = deposits_core::vault_spend::rotation_answer(
+                    &answer_pool,
+                    anchor,
+                    txid,
+                    vault,
+                    &seats,
+                );
+                match (found, &spend) {
+                    (Some(answer), Some(tx)) => self.answer_rebuilds(spent_ledger_id, answer, tx),
+                    _ => Ok(false),
+                }
             };
-            deposits_core::vault_spend::verify_unauthorized_vault_spend_read(
+            deposits_core::vault_spend::verify_unauthorized_vault_spend(
                 &broadcast.proof,
                 &history,
                 &chain,
                 &answered,
-                answers_readable,
+                deposits_core::vault_spend::Judging {
+                    answers_readable,
+                    // Every proof judged here is a received one, or one a removal we are asked
+                    // to sign carries: judged as it stands now, answers included (DEP-23 §5).
+                    standing: false,
+                },
             )
             .map_err(|e| format!("UnauthorizedVaultSpend: {}", e))?;
-            lapse_stands = matches!(
-                &broadcast.proof.evidence,
-                deposits_core::fraud::FraudEvidence::UnauthorizedVaultSpend { challenge_update: Some(_), .. }
-            );
+            lapse_stands = challenge_update.is_some();
+            if lapse_stands {
+                lapsed_window = Some(deposits_core::vault_spend::spend_window(&history, governing));
+            }
         }
         if lapse_stands {
             self.nobody_unheard(broadcast).await?;
+        }
+        // DEP-06 §Spend challenge, "The window is the judge's own": that the challenge went
+        // unanswered is its challenger's word, at a date of its choosing.
+        if let Some(w) = lapsed_window {
+            if let Some(until) = self.may_still_answer(&broadcast.proof, w).await {
+                return Err(format!(
+                    "UnauthorizedVaultSpend: {}{}{until}",
+                    deposits_core::fraud::NO_VERDICT,
+                    super::own_window::MAY_ANSWER
+                ));
+            }
         }
 
         if matches!(

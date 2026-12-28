@@ -607,6 +607,12 @@ pub struct Node {
     pub(crate) expiry_stand_down_running: std::sync::atomic::AtomicBool,
     /// One pass at a time of what a vault key does on its own (DEP-23 §5, §8).
     pub(crate) vault_duties_running: std::sync::atomic::AtomicBool,
+    /// What a vault key's duties were last seen to rest on (`vault_watch`).
+    pub(crate) vault_watch: Mutex<vault_watch::Watched>,
+    /// A read of the chain's tip for the watch is in flight.
+    pub(crate) tip_watch_running: std::sync::atomic::AtomicBool,
+    /// Until when the signers of each challenged spend may answer (`own_window`).
+    pub(crate) answer_by: Mutex<own_window::AnswerBy>,
 
     /// Last-broadcast timestamp per `(ledger_id, from_seq)` rolled-back
     /// resync range. The relay's pub/sub fans a single broadcast out
@@ -1001,6 +1007,7 @@ pub(crate) mod vault_recorder;
 pub(crate) mod vault_rotation;
 #[cfg(test)]
 mod vault_recorder_tests;
+mod vault_watch;
 #[cfg(test)]
 mod vault_rotation_tests;
 pub mod operations;
@@ -1016,6 +1023,7 @@ pub mod rung_signatures;
 pub mod write_ahead;
 mod lasting_events;
 pub mod advert_store;
+mod own_window;
 mod relays_gone;
 #[cfg(test)]
 mod advert_retract_tests;

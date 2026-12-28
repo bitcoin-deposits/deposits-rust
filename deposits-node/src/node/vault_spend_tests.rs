@@ -5,18 +5,15 @@ use std::sync::atomic::Ordering;
 
 use bitcoin::hashes::Hash;
 use bitcoin::secp256k1::{Keypair, Message, Secp256k1};
-use bitcoin::sighash::{Prevouts, SighashCache, TapSighashType};
-use bitcoin::taproot::{LeafVersion, TapLeafHash};
-use bitcoin::{Amount, Network, OutPoint, ScriptBuf, Transaction, TxIn, TxOut, Witness};
+use bitcoin::{Amount, OutPoint, ScriptBuf, Transaction, TxIn, TxOut};
 use deposits_core::fraud::{FraudBroadcast, FraudEvidence, FraudProof, FraudProofType};
 use deposits_core::messages::LedgerOperation;
-use deposits_core::tapscript_reserves::{TapscriptReservesBuilder, VoterSet};
 
 use super::acquisition_tests::kp;
 use super::offer_evidence_tests::World;
 use super::test_net::{Chain, FakeChain, TestNet};
 
-/// A spend of the vault of `w`'s ledger to a key of nobody's, signed on tier 0 by every voter, with
+/// A spend of the vault of `w`'s ledger to a key of nobody's, signed by its three members, with
 /// no anchor: theft on its face. (the spend, its prevouts as a proof carries them, the QuorumBegin's
 /// sequence)
 fn theft(w: &World) -> (Transaction, Vec<String>, u64) {
@@ -25,43 +22,17 @@ fn theft(w: &World) -> (Transaction, Vec<String>, u64) {
 
 /// [`theft`], or with `anchor` the same spend committed to a place on the ledger's chain.
 fn spend(w: &World, anchor: Option<[u8; 32]>) -> (Transaction, Vec<String>, u64) {
-    let (seq, qb) = w
-        .chain
-        .updates
-        .iter()
-        .zip(w.chain.ops())
+    let seq = (w.chain.updates.iter().zip(w.chain.ops()))
         .find(|(_, op)| matches!(op, LedgerOperation::QuorumBegin { .. }))
-        .map(|(u, op)| (u.sequence_number, op))
+        .map(|(u, _)| u.sequence_number)
         .unwrap();
-    let LedgerOperation::QuorumBegin {
-        new_outpoint_txid,
-        new_outpoint_vout,
-        quorum_members,
-        quorum_expiry,
-        ledger_hash,
-        protocol_version,
-        ..
-    } = qb
-    else {
-        unreachable!()
-    };
-    let voters = VoterSet::new(
-        kp(1).public_key(),
-        quorum_members.iter().map(|m| m.pubkey).collect(),
-    );
-    let rs = deposits_core::ruleset::lookup(protocol_version.as_deref().unwrap()).unwrap();
-    let config = (rs.tier_config_factory)(voters.total_count(), quorum_expiry);
-    let builder =
-        TapscriptReservesBuilder::new(voters, config.clone(), Network::Bitcoin, ledger_hash);
-    let out = builder.build().unwrap();
-    let leaf = builder.build_threshold_leaf(&config.tiers[0]).unwrap();
-    let vault = OutPoint::new(
-        bitcoin::Txid::from_byte_array(new_outpoint_txid),
-        new_outpoint_vout,
-    );
+    // DEP-23 §3: the one vault of the keys the QuorumBegin seats, the operator's not among them
+    let made = deposits_core::vault_spend::spent_vault(&w.chain.updates, seq).unwrap();
+    assert!(!made.keys().contains(&kp(1).x_only_public_key().0));
+    let vault = OutPoint::new(bitcoin::Txid::from_byte_array(made.rungs[0]), made.vout);
     let prevout = TxOut {
         value: Amount::from_sat(50_000_000),
-        script_pubkey: out.script_pubkey(),
+        script_pubkey: made.vault.script_pubkey(),
     };
     let mut tx = Transaction {
         version: bitcoin::transaction::Version::TWO,
@@ -86,40 +57,19 @@ fn spend(w: &World, anchor: Option<[u8; 32]>) -> (Transaction, Vec<String>, u64)
             script_pubkey: ScriptBuf::new_op_return(h),
         });
     }
-    let sighash = SighashCache::new(&tx)
-        .taproot_script_spend_signature_hash(
-            0,
-            &Prevouts::All(&[prevout.clone()]),
-            TapLeafHash::from_script(&leaf, LeafVersion::TapScript),
-            TapSighashType::Default,
-        )
-        .unwrap();
-    let msg = Message::from_digest(sighash.to_byte_array());
+    let sighash = made.vault.sighash(&tx, 0, &[prevout.clone()]).unwrap();
+    let msg = Message::from_digest(sighash);
     let secp = Secp256k1::new();
-    let signers: Vec<Keypair> = vec![kp(1), w.m.kp, kp(11), kp(12)];
-    // The leaf's keys in script order; the stack carries their signatures last key first.
-    let keys: Vec<[u8; 32]> = leaf
-        .instructions()
-        .filter_map(|i| match i {
-            Ok(bitcoin::script::Instruction::PushBytes(b)) if b.len() == 32 => {
-                Some(b.as_bytes().try_into().unwrap())
-            }
-            _ => None,
+    let signers: Vec<Keypair> = vec![w.m.kp, kp(11), kp(12)];
+    // parallel to the leaf's keys; the witness carries them last key first
+    let signatures: Vec<Option<[u8; 64]>> = (made.keys().iter())
+        .map(|k| {
+            (signers.iter().find(|s| s.x_only_public_key().0 == *k))
+                .map(|s| secp.sign_schnorr_no_aux_rand(&msg, s).serialize())
         })
         .collect();
-    let mut witness = Witness::new();
-    for k in keys.iter().rev() {
-        match signers
-            .iter()
-            .find(|s| s.x_only_public_key().0.serialize() == *k)
-        {
-            Some(s) => witness.push(secp.sign_schnorr_no_aux_rand(&msg, s).serialize()),
-            None => witness.push([]),
-        }
-    }
-    witness.push(leaf.as_bytes());
-    witness.push(out.control_block_for_tier(0).unwrap().serialize());
-    tx.input[0].witness = witness;
+    assert!(signatures.iter().flatten().count() >= made.threshold());
+    tx.input[0].witness = made.vault.witness(&signatures);
     let prevouts = vec![format!(
         "{}:{}",
         prevout.value.to_sat(),

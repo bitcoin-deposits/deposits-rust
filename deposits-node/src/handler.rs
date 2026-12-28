@@ -449,6 +449,9 @@ pub struct DepositsHandler {
     /// DEP-03 §Rotation ordering: per ledger we operate, the members' signatures on its recorded
     /// rotation's rungs, gathered across `rotation_sign` rounds (late answers included).
     pub rung_signatures: Mutex<HashMap<String, crate::node::rung_signatures::RungSigAccumulator>>,
+    /// Something a vault key acts on changed (grounds for a removal, a block, a ledger's tip):
+    /// a pass of its duties is due now, not at the next periodic turn (`node::vault_watch`).
+    pub vault_duties_wanted: std::sync::atomic::AtomicBool,
     /// Per ledger whose latest `QuorumBegin` has left the in-memory history: that update, read
     /// once from the disk log (a newer one would be in memory).
     pub latest_quorum_begins: Mutex<HashMap<String, Option<SignedLedgerUpdate>>>,
@@ -811,6 +814,7 @@ impl DepositsHandler {
             inflight_rotations: Mutex::new(HashMap::new()),
             pending_rotation_plans: Mutex::new(HashMap::new()),
             rung_signatures: Mutex::new(HashMap::new()),
+            vault_duties_wanted: std::sync::atomic::AtomicBool::new(false),
             latest_quorum_begins: Mutex::new(HashMap::new()),
             old_custody_rows: Mutex::new(HashMap::new()),
             #[cfg(test)]
@@ -892,6 +896,13 @@ impl DepositsHandler {
             .clone();
         let _creating = lock.lock().unwrap_or_else(|e| e.into_inner());
         f()
+    }
+
+    /// Ask for a pass of a vault key's duties now (DEP-23 §5, §8): the main loop starts one at
+    /// its next turn, or again after the pass that is running.
+    pub fn want_vault_duties(&self) {
+        self.vault_duties_wanted
+            .store(true, std::sync::atomic::Ordering::Release);
     }
 
     /// Whether `k` is this node's key, in either form (DEP-02 "Keys are compared by x").

@@ -14,7 +14,6 @@ use deposits_core::rotation_order::{
 };
 use deposits_core::tapscript_reserves::{anchor_of, TapscriptReservesBuilder, VoterSet};
 use deposits_core::types::LedgerState;
-use deposits_core::vault_spend::rotation_answer;
 use deposits_core::{SignedLedgerUpdate, TlvDecode};
 use serde_json::Value;
 

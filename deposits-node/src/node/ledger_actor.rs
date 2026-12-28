@@ -253,6 +253,8 @@ impl LedgerActor {
                         );
                     }
                     crate::node::one_vault::clear_removal_grounds(self.handler.node_dir(), &self.ledger_id);
+                    // a removal opens a succession, a seat ends a round: a vault key looks now
+                    self.handler.want_vault_duties();
                     tracing::info!(
                         "LedgerActor[{}…] took the vault's record at seq {}: the replica follows it",
                         &self.ledger_id[..16.min(self.ledger_id.len())],

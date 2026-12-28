@@ -1510,6 +1510,55 @@ impl super::Node {
     }
 }
 
+impl super::Node {
+    /// DEP-23 §4: the record `answer` (a `QuorumBegin` or a `QuorumRemoval`) excuses the vault
+    /// spend `tx` only when the move the rules build from the ledger as it stood before the
+    /// record is `tx`, byte for byte (witness aside). A record that names `tx`'s txid and does
+    /// not rebuild it excuses nothing. `Err` when we do not hold the ledger up to the record's
+    /// parent, or cannot build its move from what our chain shows: no verdict, the caller judges
+    /// later. Mirrors cl-deposits' `answer-rebuilds-p`.
+    pub(crate) fn answer_rebuilds(
+        &self,
+        ledger_id: &str,
+        answer: &SignedLedgerUpdate,
+        tx: &bitcoin::Transaction,
+    ) -> Result<bool, String> {
+        let short = &ledger_id[..8.min(ledger_id.len())];
+        let seq = answer.sequence_number;
+        let (history, state) = replica_before(&self.handler, ledger_id, seq).map_err(|e| {
+            format!(
+                "we do not hold {short} up to seq {}: its move cannot be rebuilt ({e})",
+                seq.saturating_sub(1)
+            )
+        })?;
+        let anchor = answer.previous_hash;
+        if state.chain_tip_hash != anchor {
+            return Ok(false);
+        }
+        let Ok(op) = LedgerOperation::tlv_decode(&answer.message) else {
+            return Ok(false);
+        };
+        let chain = self.chain();
+        let ladder = match &op {
+            LedgerOperation::QuorumRemoval { .. } => {
+                removal_ladder(&*chain, &history, &state, &op, anchor)
+            }
+            LedgerOperation::QuorumBegin { .. } => {
+                rotation_ladder(&*chain, &history, &state, &op, answer.block_height, anchor)
+            }
+            _ => return Ok(false),
+        }
+        .map_err(|e| format!("the move of {short}'s record at seq {seq} was not rebuilt: {e}"))?;
+        let spend = chain.tx_unsigned_bytes(&MoveTx(bitcoin::consensus::serialize(tx)))?;
+        for rung in &ladder.rungs {
+            if chain.tx_unsigned_bytes(rung)? == spend {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
 /// How long a signer waits for the relays' answer before it attests an operator absent.
 const ABSENCE_READ: std::time::Duration = std::time::Duration::from_secs(15);
 
@@ -1762,6 +1811,9 @@ impl super::Node {
             _ => {}
         }
         keep_grounds(&self.data_dir, &pending);
+        // grounds, or more of them: the removal is ours to record when our turn comes, and it
+        // may have come
+        self.handler.want_vault_duties();
         if fresh {
             tracing::warn!(
                 "Grounds for a removal on {} (last conforming seq {}{}): no dispute fork under \

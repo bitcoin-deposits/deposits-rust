@@ -1952,6 +1952,7 @@ impl Node {
 
         // Track last periodic tasks time (wallet sync, auto-complete deposits, etc.)
         let mut last_periodic = tokio::time::Instant::now();
+        let mut last_vault_watch = tokio::time::Instant::now();
         let periodic_interval = if self.fast_poll {
             tokio::time::Duration::from_secs(5)
         } else {
@@ -2046,6 +2047,21 @@ impl Node {
                 last_gap_check = Some(tokio::time::Instant::now());
             }
 
+            // DEP-23 §5, §8: a vault key acts when its grounds and its turn arrive (a proof, a
+            // block, a ledger's tip), not at the next periodic turn. The watch looks at what
+            // its duties rest on; a pass is started when something asked for one.
+            if last_vault_watch.elapsed() >= super::vault_watch::WATCH_EVERY {
+                self.watch_vault_duties();
+                last_vault_watch = tokio::time::Instant::now();
+            }
+            if self
+                .handler
+                .vault_duties_wanted
+                .load(std::sync::atomic::Ordering::Acquire)
+            {
+                self.start_vault_duties();
+            }
+
             // Periodic tasks (every 5s fast / 60s normal)
             if last_periodic.elapsed() >= periodic_interval {
                 let periodic_start = std::time::Instant::now();
@@ -2082,19 +2098,9 @@ impl Node {
                     });
                 }
 
-                // DEP-23 §5, §8: what a key of a vault does on its own. Its rounds wait on other
-                // keys' answers, so it runs beside the loop that routes them, one pass at a time.
-                if !self
-                    .vault_duties_running
-                    .swap(true, std::sync::atomic::Ordering::AcqRel)
-                {
-                    let node = Arc::clone(self);
-                    tokio::spawn(async move {
-                        node.drive_vault_duties().await;
-                        node.vault_duties_running
-                            .store(false, std::sync::atomic::Ordering::Release);
-                    });
-                }
+                // DEP-23 §5, §8: what a key of a vault does on its own, whatever the watch
+                // below saw or missed: the fallback of every pass it asks for.
+                self.start_vault_duties();
 
                 // Spawn cosign-heavy periodic tasks as background work so the main
                 // loop stays free to pump events and route cosign responses.

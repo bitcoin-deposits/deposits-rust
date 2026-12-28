@@ -1108,7 +1108,10 @@ impl super::Node {
     /// is ours to record now. One recorder at a time, in the order [`one_vault::removal_turn`]
     /// gives from the tip the keys share: two removals at one sequence split the vault's
     /// signatures.
-    pub(crate) async fn drive_removal(&self, ledger_id: &str) -> Option<SignedLedgerUpdate> {
+    pub(crate) async fn drive_removal(
+        self: &std::sync::Arc<Self>,
+        ledger_id: &str,
+    ) -> Option<SignedLedgerUpdate> {
         let grounds = one_vault::removal_grounds(&self.data_dir, ledger_id)?;
         let short = &ledger_id[..16.min(ledger_id.len())];
         let live = {
@@ -1123,6 +1126,7 @@ impl super::Node {
         if self.vault_key_in(&live).is_none() {
             // convicted and removed, or never a key of it: nothing is ours to record
             one_vault::clear_removal_grounds(&self.data_dir, ledger_id);
+            self.removal_settled(ledger_id);
             return None;
         }
         let chain = self.chain();
@@ -1131,6 +1135,8 @@ impl super::Node {
             Ok(base) => base,
             Err(e) => {
                 tracing::warn!("grounds for a removal on {short}…, not recording yet: {e}");
+                // what it extends may be on its way (a relay's answer, a branch we lack)
+                self.retry_removal_soon(ledger_id);
                 return None;
             }
         };
@@ -1169,10 +1175,14 @@ impl super::Node {
                         u.sequence_number
                     );
                 }
+                self.removal_settled(ledger_id);
                 Some(u)
             }
             Err(e) => {
                 tracing::warn!("removal on {short}… not recorded: {e}");
+                // our turn has come and the record is not made: a key that had yet to hear
+                // the proof may sign the next time it is asked
+                self.retry_removal_soon(ledger_id);
                 None
             }
         }
@@ -1229,7 +1239,7 @@ impl super::Node {
     }
 
     /// What a key of a vault does on its own, one pass: the main loop's periodic step.
-    pub(crate) async fn drive_vault_duties(&self) {
+    pub(crate) async fn drive_vault_duties(self: &std::sync::Arc<Self>) {
         self.drive_removals().await;
         self.drive_seats().await;
         self.drive_first_rotations().await;
@@ -1361,7 +1371,7 @@ impl super::Node {
 
     /// The watch's step: every pending removal whose turn has come, and every move of a
     /// removal we recorded that still lacks signatures.
-    pub(crate) async fn drive_removals(&self) {
+    pub(crate) async fn drive_removals(self: &std::sync::Arc<Self>) {
         self.note_absent_operators();
         for id in one_vault::grounds_held(&self.data_dir) {
             self.drive_removal(&id).await;
