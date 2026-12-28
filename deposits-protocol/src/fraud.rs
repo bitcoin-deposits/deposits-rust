@@ -3113,9 +3113,60 @@ pub fn proves_non_conformance(v: &crate::types::ConformanceViolation) -> bool {
     }
 }
 
+/// Why a draft proves nothing ([`record_is_draft`]).
+pub const DRAFT_NO_PROOF: &str =
+    "a record short of its signatures is a draft: not an update, and no proof";
+
+/// DEP-23 §4, §10: `update` is a record of DEP-23 (a `QuorumBegin`, a `QuorumRemoval` or an
+/// `OperatorSeat`) that carries fewer signatures than `state`, the ledger before it, asks of it:
+/// verified cosignatures by distinct keys of the set it is judged against. Such a record is a
+/// draft. It is refused, it is not an update, and it proves nothing against whoever signed it:
+/// only a record that has its signatures and breaks a rule is non-conforming. Mirrors
+/// cl-deposits' `record-draft-p`; vector `tests/vectors/record_drafts.json`.
+pub fn record_is_draft(
+    state: &crate::types::LedgerState,
+    op: &crate::messages::LedgerOperation,
+    update: &crate::types::SignedLedgerUpdate,
+) -> bool {
+    use crate::messages::LedgerOperation;
+    if !crate::types::is_record(op) {
+        return false;
+    }
+    let one_vault = match op {
+        LedgerOperation::QuorumBegin {
+            protocol_version: Some(v),
+            ..
+        } => crate::types::ruleset_one_vault(v),
+        _ => state.is_one_vault(),
+    };
+    if !one_vault {
+        return false;
+    }
+    let need = state.cosign_requirement(op, update.block_height);
+    let mut signed: Vec<bitcoin::secp256k1::XOnlyPublicKey> = Vec::new();
+    for c in &update.cosignatures {
+        let x = c.cosigner_pubkey.x_only_public_key().0;
+        if signed.contains(&x) || !need.signers.iter().any(|k| same_x(k, &c.cosigner_pubkey)) {
+            continue;
+        }
+        let mut only = update.clone();
+        only.cosignatures = vec![c.clone()];
+        if only
+            .verify_cosign_signatures(&[c.cosigner_pubkey], 1)
+            .is_ok()
+        {
+            signed.push(x);
+        }
+    }
+    signed.len() < need.required
+}
+
 /// What [`judge_in_place`] made of an update.
 enum Judged {
     Conforms,
+    /// A record short of its signatures ([`record_is_draft`]): refused, and no evidence against
+    /// anyone. The state is as it was.
+    Draft,
     /// Applied, and it breaks a rule.
     Breaks(String),
     /// The state machine refuses it: the state is as it was.
@@ -3152,6 +3203,10 @@ fn judge_in_place(
             ))
         }
     };
+    // DEP-23 §4: a record short of its signatures is a draft, and nobody is accused of one
+    if record_is_draft(state, &op, update) {
+        return Ok(Judged::Draft);
+    }
     let before = state.before(&op);
     if let Err(e) = state.apply_update_in_place(update) {
         return Ok(Judged::Refused(
@@ -3184,6 +3239,7 @@ fn fault_rejection(
     Ok(
         match judge_in_place(&mut state.clone(), predecessor, fault, authorizer)? {
             Judged::Conforms => None,
+            Judged::Draft => return Err(DRAFT_NO_PROOF.into()),
             Judged::Breaks(why) | Judged::Refused(why) => Some(why),
         },
     )
@@ -3321,6 +3377,8 @@ fn first_rule_break<'a>(
         // Refused, or not decoded, it ends the search: the chain can't be replayed past it.
         match judge_in_place(&mut state, Some(chain[seq - 1]), u, authorizer).ok()? {
             Judged::Conforms => {}
+            // a draft is not an update: nothing follows it, and it is nobody's fault
+            Judged::Draft => return None,
             Judged::Breaks(reason) => {
                 if eligible(u) && confirm(u) {
                     return Some((u, reason));

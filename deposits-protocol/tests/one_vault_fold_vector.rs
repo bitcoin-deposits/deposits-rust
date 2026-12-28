@@ -337,3 +337,115 @@ fn a_replica_follows_the_vector_ledgers() {
         follow(&updates(prefix));
     }
 }
+
+/// DEP-23 §4, §10: a record short of its signatures is a draft. It is refused and nobody is
+/// accused; a record that carries its signatures and breaks a rule is non-conforming, and its
+/// signers provable.
+#[test]
+fn a_record_short_of_its_signatures_is_a_draft() {
+    use deposits_protocol::fraud::{
+        record_is_draft, verify_non_conforming_cosignature, verify_non_conforming_update,
+        FraudEvidence, FraudProof, FraudProofType,
+    };
+    use deposits_protocol::tlv::TlvEncode;
+    use deposits_protocol::types::AllowAll;
+
+    let v: Value = serde_json::from_str(include_str!("vectors/record_drafts.json")).unwrap();
+    let cases = v["cases"].as_array().unwrap();
+    let (mut drafts, mut proven) = (0, 0);
+    for c in cases {
+        let name = c["name"].as_str().unwrap();
+        let prefix = updates(&v["prefixes"][c["prefix"].as_str().unwrap()]);
+        let state = replay(&prefix);
+        let u = update(&c["update"]);
+        let o = op(&u);
+        let is_final = c["final"].as_bool().unwrap();
+        let conforming = c["conforming"].as_bool().unwrap();
+        u.verify_operator_signature()
+            .unwrap_or_else(|e| panic!("{name}: signed by its recorder: {e}"));
+        let record = match o {
+            LedgerOperation::QuorumBegin { .. } => "quorum_begin",
+            LedgerOperation::QuorumRemoval { .. } => "quorum_removal",
+            LedgerOperation::OperatorSeat { .. } => "operator_seat",
+            _ => "another",
+        };
+        assert_eq!(record, c["record"].as_str().unwrap(), "{name}");
+        assert_eq!(u.block_height as u64, c["block_height"].as_u64().unwrap());
+        let need = state.cosign_requirement(&o, u.block_height);
+        assert_eq!(
+            need.required as u64,
+            c["required"].as_u64().unwrap(),
+            "{name}: what it needs"
+        );
+        assert_eq!(
+            record_is_draft(&state, &o, &u),
+            !is_final,
+            "{name}: a draft is one that is not final"
+        );
+        if is_final {
+            assert_eq!(
+                apply(&mut state.clone(), &u).is_ok(),
+                conforming,
+                "{name}: whether the ledger's rules take it"
+            );
+        } else {
+            drafts += 1;
+        }
+        let Some(want) = c["operator_proof"].as_str() else {
+            continue;
+        };
+        let mut history = prefix.clone();
+        history.push(u.clone());
+        let against_recorder = FraudProof {
+            proof_type: FraudProofType::NonConformingUpdate,
+            accused: hex::encode(u.operator_id.serialize()),
+            ledger_id: hex::encode(u.ledger_id),
+            evidence: FraudEvidence::NonConformingUpdate {
+                fault_sequence: u.sequence_number,
+                fault_update_hex: hex::encode(u.tlv_encode()),
+            },
+        };
+        let got = verify_non_conforming_update(&against_recorder, &prefix, &AllowAll);
+        assert_eq!(
+            if got.is_ok() { "proven" } else { "invalid" },
+            want,
+            "{name}: a NonConformingUpdate against its recorder: {got:?}"
+        );
+        assert_eq!(
+            got.is_ok(),
+            is_final && !conforming,
+            "{name}: proven only when it is final and breaks a rule"
+        );
+        if !is_final {
+            assert!(
+                got.as_ref().unwrap_err().contains("is a draft"),
+                "{name}: {got:?}"
+            );
+        }
+        proven += usize::from(got.is_ok());
+        if let Some(cosigner) = c["cosigner"].as_str() {
+            let against_cosigner = FraudProof {
+                proof_type: FraudProofType::NonConformingCosignature,
+                accused: cosigner.to_string(),
+                ledger_id: hex::encode(u.ledger_id),
+                evidence: FraudEvidence::NonConformingCosignature {
+                    fault_ledger_id: hex::encode(u.ledger_id),
+                    fault_sequence: u.sequence_number,
+                    governing_quorumbegin_seq: c["governing_seq"].as_u64().unwrap(),
+                    fault_update_hex: hex::encode(u.tlv_encode()),
+                },
+            };
+            let got = verify_non_conforming_cosignature(&against_cosigner, &prefix, &AllowAll);
+            assert_eq!(
+                if got.is_ok() { "proven" } else { "invalid" },
+                c["cosigner_proof"].as_str().unwrap(),
+                "{name}: a NonConformingCosignature against a key that cosigned it: {got:?}"
+            );
+        }
+    }
+    assert_eq!(
+        (cases.len(), drafts, proven),
+        (13, 7, 1),
+        "every case, the drafts among them, and the one record that convicts"
+    );
+}
