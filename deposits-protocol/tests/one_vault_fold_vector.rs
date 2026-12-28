@@ -638,3 +638,189 @@ fn a_removal_with_a_splice_in_and_its_move() {
     assert!(!l.vault_keys().contains(&removed_keys[0]));
     assert_eq!(l.reserves_amount, amount);
 }
+
+/// DEP-23 §5, §8.4, §10; DEP-06 "For `NonConformingUpdate`": a `QuorumRemoval` or an
+/// `OperatorSeat` that carries its signatures and breaks a rule is non-conforming, and a
+/// `NonConformingUpdate` against its recorder convicts the recorder and every key that signed
+/// it. The same file as cl-deposits' `inspect/vectors/record_faults.json`, byte for byte.
+#[test]
+fn a_record_that_breaks_a_rule_convicts_its_recorder_and_its_signers() {
+    use deposits_protocol::fraud::{
+        is_no_verdict, verify_non_conforming_cosignature, verify_non_conforming_update_with,
+        FraudEvidence, FraudProof, FraudProofType,
+    };
+    use deposits_protocol::tlv::TlvEncode;
+    use deposits_protocol::types::AllowAll;
+
+    let v: Value = serde_json::from_str(include_str!("vectors/record_faults.json")).unwrap();
+    let cases = v["cases"].as_array().unwrap();
+    let (mut refused, mut proven, mut unknown) = (0, 0, 0);
+    for c in cases {
+        let name = c["name"].as_str().unwrap();
+        let prefix = updates(&v["prefixes"][c["prefix"].as_str().unwrap()]);
+        let state = replay(&prefix);
+        let u = update(&c["update"]);
+        u.verify_operator_signature()
+            .unwrap_or_else(|e| panic!("{name}: signed by its recorder: {e}"));
+        let record = match op(&u) {
+            LedgerOperation::QuorumRemoval { .. } => "quorum_removal",
+            LedgerOperation::OperatorSeat { .. } => "operator_seat",
+            _ => "another",
+        };
+        assert_eq!(record, c["record"].as_str().unwrap(), "{name}");
+        assert_eq!(u.block_height as u64, c["block_height"].as_u64().unwrap());
+        let folds = c["fold"].as_bool().unwrap();
+        assert_eq!(
+            apply(&mut state.clone(), &u).err(),
+            c["rule"].as_str().map(str::to_string),
+            "{name}: whether the fold takes it, and the rule it breaks"
+        );
+        assert_eq!(folds, c["rule"].is_null(), "{name}");
+        refused += usize::from(!folds);
+        let against = |key: String| FraudProof {
+            proof_type: FraudProofType::NonConformingUpdate,
+            accused: key,
+            ledger_id: hex::encode(u.ledger_id),
+            evidence: FraudEvidence::NonConformingUpdate {
+                fault_sequence: u.sequence_number,
+                fault_update_hex: hex::encode(u.tlv_encode()),
+            },
+        };
+        let proof = against(hex::encode(u.operator_id.serialize()));
+        let w = c["spend_window"].as_u64().map(|w| w as u32);
+        let got = verify_non_conforming_update_with(&proof, &prefix, None, &AllowAll, Some(&|_| w));
+        let verdict = match &got {
+            Ok(()) => "proven",
+            Err(e) if is_no_verdict(e) => "no verdict",
+            Err(_) => "invalid",
+        };
+        assert_eq!(
+            verdict,
+            c["recorder_proof"].as_str().unwrap(),
+            "{name}: a NonConformingUpdate against its recorder: {got:?}"
+        );
+        proven += usize::from(verdict == "proven");
+        unknown += usize::from(verdict == "no verdict");
+        if let Some(convicts) = c["convicts"].as_array() {
+            let mut keys: Vec<String> = proof
+                .accused_keys()
+                .iter()
+                .map(|k| hex::encode(k.serialize()))
+                .collect();
+            keys.sort();
+            let want: Vec<&str> = convicts.iter().map(|k| k.as_str().unwrap()).collect();
+            assert_eq!(keys, want, "{name}: it convicts its recorder and every key that signed it");
+        }
+        if let Some(cosigner) = c["cosigner"].as_str() {
+            let against_cosigner = FraudProof {
+                proof_type: FraudProofType::NonConformingCosignature,
+                accused: cosigner.to_string(),
+                ledger_id: hex::encode(u.ledger_id),
+                evidence: FraudEvidence::NonConformingCosignature {
+                    fault_ledger_id: hex::encode(u.ledger_id),
+                    fault_sequence: u.sequence_number,
+                    governing_quorumbegin_seq: c["governing_seq"].as_u64().unwrap(),
+                    fault_update_hex: hex::encode(u.tlv_encode()),
+                },
+            };
+            let got = verify_non_conforming_cosignature(&against_cosigner, &prefix, &AllowAll);
+            assert_eq!(
+                if got.is_ok() { "proven" } else { "invalid" },
+                c["cosigner_proof"].as_str().unwrap(),
+                "{name}: a NonConformingCosignature against a key that cosigned it: {got:?}"
+            );
+        }
+        // a proof against a key that did not record it convicts nobody
+        let other = "02".to_string() + &"11".repeat(32);
+        let got = verify_non_conforming_update_with(&against(other), &prefix, None, &AllowAll, None);
+        assert!(got.is_err(), "{name}: the same evidence against another key is no proof");
+    }
+    assert_eq!(
+        (cases.len(), refused, proven, unknown),
+        (21, 11, 12, 1),
+        "every case; those the fold refuses, those proven and those with no verdict"
+    );
+}
+
+/// The case of `record_faults.json` whose name starts with `start`: the ledger before it, and
+/// its record.
+fn fault_case(start: &str) -> (LedgerState, SignedLedgerUpdate) {
+    let v: Value = serde_json::from_str(include_str!("vectors/record_faults.json")).unwrap();
+    let c = (v["cases"].as_array().unwrap().iter())
+        .find(|c| c["name"].as_str().unwrap().starts_with(start))
+        .unwrap_or_else(|| panic!("no case {start}"));
+    let prefix = updates(&v["prefixes"][c["prefix"].as_str().unwrap()]);
+    (replay(&prefix), update(&c["update"]))
+}
+
+/// DEP-23 §5 check 1: "A removal that carries a proof that a spend challenge lapsed is signed
+/// at or past the end of the window that proof states." The proof's challenge is signed at 300
+/// and the spent ledger's window is 72: the removal signed at 372 is in time, the one at 371
+/// is early, and a verifier that cannot tell the window says neither. The fold, which reads
+/// no other ledger, takes both.
+#[test]
+fn a_removal_on_a_lapsed_proof_is_signed_at_or_past_the_end_of_its_window() {
+    use deposits_protocol::fraud::{removal_lapse_fault, FraudProof};
+    let (state, at_end) = fault_case("a QuorumRemoval of key 3 on a proof that a challenge");
+    let (_, before) = fault_case("the same signed at 371, a block before the window ends");
+    assert_eq!((at_end.block_height, before.block_height), (372, 371));
+    for u in [&at_end, &before] {
+        apply(&mut state.clone(), u).expect("the fold reads no window");
+    }
+    let w = |blocks: u32| move |_: &FraudProof| Some(blocks);
+    assert_eq!(removal_lapse_fault(&op(&at_end), 372, Some(&w(72))), Ok(None));
+    let why = removal_lapse_fault(&op(&before), 371, Some(&w(72))).unwrap().expect("early");
+    assert!(why.contains("signed at 371") && why.contains("ends at 372"), "{why}");
+    assert!(removal_lapse_fault(&op(&at_end), 372, Some(&w(73))).unwrap().is_some());
+    assert_eq!(removal_lapse_fault(&op(&before), 371, None), Err(()), "no window told");
+    assert_eq!(removal_lapse_fault(&op(&before), 371, Some(&|_| None)), Err(()));
+    // a removal that carries no such proof has no window to wait for
+    let (_, plain) = fault_case("a QuorumRemoval of the inactive operator, signed at 264");
+    assert_eq!(removal_lapse_fault(&op(&plain), 0, None), Ok(None));
+}
+
+/// DEP-23 §5: a winner seated and convicted before it is passed over is removed as the
+/// operator it is, by a removal for fraud (`vacate_reason` 1) that removes its key. The ledger
+/// is vacant again from that removal, nobody is seated, the stake the removed operator left
+/// stays whole (the winner brought none), and the key is in the vault no more. Passed over, it
+/// is the operator no longer: its key leaves as any key does.
+#[test]
+fn a_seated_winner_convicted_leaves_by_a_removal_for_fraud() {
+    use deposits_protocol::onevault::RemovalCase;
+    let (state, u) = fault_case("a QuorumRemoval for fraud (vacate_reason 1) of the seated winner");
+    let winner = state.seated.clone().expect("a winner is seated").key;
+    assert!(state.vacant.is_none() && state.vault_keys().contains(&winner));
+    assert_eq!(state.seated_operator(), Some(winner));
+    assert_eq!(state.removal_case(Some(1)), RemovalCase::Vacant, "no stake to split");
+    let LedgerOperation::QuorumRemoval {
+        vacate_reason,
+        removed_keys,
+        collateral_amount,
+        uncredited,
+        ..
+    } = op(&u)
+    else {
+        panic!("a removal");
+    };
+    assert_eq!((vacate_reason, removed_keys.clone()), (Some(1), vec![winner]));
+    assert!(uncredited.is_empty());
+    let mut after = state.clone();
+    apply(&mut after, &u).expect("the fold takes it");
+    let vacant = after.vacant.clone().expect("vacant again");
+    assert_eq!((vacant.seq, vacant.height), (u.sequence_number, u.block_height));
+    assert!(after.seated.is_none() && after.seated_operator().is_none());
+    assert!(!after.vault_keys().contains(&winner), "its key left the vault");
+    assert_eq!(after.vault_keys().len() + 1, state.vault_keys().len());
+    assert_eq!(collateral_amount, after.collateral_amount);
+    assert_eq!(after.collateral_amount, state.collateral_amount, "the stake held is not split");
+    // the two ways to get it wrong, and what follows once the winner is passed over
+    for (start, rule) in [
+        ("the same with no vacate_reason", Some("seated-winner")),
+        ("a QuorumRemoval for fraud of the seated winner that leaves its key", Some("seated-winner")),
+        ("the winner passed over at 414", None),
+        ("and a removal for fraud of it then finds no operator", Some("ledger-vacant")),
+    ] {
+        let (state, u) = fault_case(start);
+        assert_eq!(apply(&mut state.clone(), &u).err().as_deref(), rule, "{start}");
+    }
+}

@@ -68,7 +68,22 @@ pub(crate) fn removal_terms(
 ) -> RemovalTerms {
     // an operator that sits: not vacant, and not a drawn key yet to rotate
     let sits = state.vacant.is_none() && state.seated.is_none();
-    let reason = if sits && proofs.iter().any(|p| accuses_operator(p, state)) {
+    let convicted = |p: &FraudProof, k: &PublicKey| {
+        p.accused_keys().contains(&k.x_only_public_key().0)
+    };
+    let removed: Vec<PublicKey> = state
+        .vault_keys()
+        .into_iter()
+        .filter(|k| proofs.iter().any(|p| convicted(p, k)))
+        .collect();
+    // §5: a winner seated and not yet passed over is the operator. Convicted, it leaves by a
+    // removal for fraud, which removes its key.
+    let winner = (state.seated.as_ref())
+        .filter(|_| state.seat_lapse(height.max(state.last_height)).is_none())
+        .map(|s| s.key);
+    let reason = if winner.is_some_and(|w| removed.contains(&w)) {
+        Some(1)
+    } else if sits && proofs.iter().any(|p| accuses_operator(p, state)) {
         Some(1)
     } else if sits && grounds.expired && state.quorum_expiry.is_some_and(|e| height >= e) {
         Some(3)
@@ -80,14 +95,6 @@ pub(crate) fn removal_terms(
     } else {
         None
     };
-    let convicted = |p: &FraudProof, k: &PublicKey| {
-        p.accused_keys().contains(&k.x_only_public_key().0)
-    };
-    let removed: Vec<PublicKey> = state
-        .vault_keys()
-        .into_iter()
-        .filter(|k| proofs.iter().any(|p| convicted(p, k)))
-        .collect();
     // carry what convicts: every proof against a key removed, and (reason 1) against the
     // operator; and the fork under each, which a proof of two updates that extend different
     // updates is read against
@@ -1130,6 +1137,15 @@ impl super::Node {
         let me = self.vault_key_in(&state)?;
         let terms = removal_terms(&state, &grounds, &held_proofs(&grounds.proofs), height);
         if terms.removed.is_empty() && terms.reason.is_none() {
+            return None;
+        }
+        // §5 check 1: a removal on a lapsed spend proof is not signed below the end of the
+        // window the proof states
+        if let Err(e) = self
+            .removal_not_early(&removal_draft(&state, &terms), height)
+            .await
+        {
+            tracing::warn!("grounds for a removal on {short}…, not recording yet: {e}");
             return None;
         }
         let turn = one_vault::removal_turn(&state, &state.chain_tip_hash, &terms.removed, &me)?;

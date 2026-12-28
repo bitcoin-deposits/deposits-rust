@@ -338,8 +338,11 @@ impl LedgerState {
     }
 
     /// Which of §6's four cases a `QuorumRemoval` with this `vacate_reason` is on this ledger.
+    /// A seated winner has brought no collateral yet (§8.5): its removal for fraud splits no
+    /// stake, and the amounts are those of a ledger already vacant.
     pub fn removal_case(&self, vacate_reason: Option<u8>) -> RemovalCase {
         match vacate_reason {
+            Some(1) if self.seated.is_some() => RemovalCase::Vacant,
             Some(1) => RemovalCase::Fraud,
             Some(_) => RemovalCase::Absent,
             None if self.vacant.is_none() && self.seated.is_none() => RemovalCase::Stays,
@@ -422,6 +425,10 @@ impl LedgerState {
                 "removed_keys names each of the vault's keys at most once, and no other",
             );
         }
+        // §5, §8.5: a winner seated and not yet rotated; passed over once its round has ended (§8.1)
+        let seated = self.seated.is_some();
+        let passed = self.seat_lapse(ctx.height).is_some();
+        let winner_leaves = (self.seated.as_ref()).is_some_and(|s| removed_keys.contains(&s.key));
         match vacate_reason {
             None if removed_keys.is_empty() => {
                 return fail(
@@ -429,10 +436,31 @@ impl LedgerState {
                     "a QuorumRemoval removes a key or the operator",
                 )
             }
+            // §5: a seated winner convicted before it is passed over is the operator, and
+            // leaves as one
+            None if winner_leaves && !passed => {
+                return fail(
+                    "seated_winner",
+                    "a seated winner's key leaves by a removal for fraud (vacate_reason 1)",
+                )
+            }
             None => {}
             Some(r) if !(1..=4).contains(r) => return fail("vacate_reason", r.to_string()),
             Some(_) if self.vacant.is_some() => {
                 return fail("ledger_vacant", "there is no operator to remove")
+            }
+            // §7: passed over, it is the operator no longer; its key leaves as any key does
+            Some(1) if passed => {
+                return fail(
+                    "ledger_vacant",
+                    "the seated winner was passed over: there is no operator to remove",
+                )
+            }
+            Some(1) if seated && !winner_leaves => {
+                return fail(
+                    "seated_winner",
+                    "a removal of a seated winner for fraud removes its key",
+                )
             }
             Some(_) => {}
         }
@@ -475,6 +503,12 @@ impl LedgerState {
         if !uncredited.is_empty() && *vacate_reason != Some(1) {
             return fail("uncredited", "only a removal for fraud credits payments");
         }
+        if !uncredited.is_empty() && seated {
+            return fail(
+                "uncredited",
+                "a seated winner has brought no stake to credit a payment from",
+            );
+        }
         if !removed_keys.is_empty() || *vacate_reason == Some(1) {
             let Some(text) = removal_proofs else {
                 return fail(
@@ -482,7 +516,14 @@ impl LedgerState {
                     "a removed key, and an operator removed for fraud, need a proof",
                 );
             };
-            self.removal_proofs_convict(text, removed_keys, *vacate_reason == Some(1), uncredited)?;
+            // a seated winner's key is among the removed: the proof that convicts the key is
+            // the one against it
+            self.removal_proofs_convict(
+                text,
+                removed_keys,
+                *vacate_reason == Some(1) && !seated,
+                uncredited,
+            )?;
         }
         let (members_left, standbys_left) = onevault::keys_left(&members, &standbys, removed_keys);
         if ref_keys(quorum_members) != members_left || ref_keys(quorum_standbys) != standbys_left {
@@ -591,9 +632,39 @@ impl LedgerState {
         operator_accused: bool,
         uncredited: &[(crate::types::DepositId, u64)],
     ) -> DepositsResult<()> {
+        let unread = || {
+            serde_json::from_str::<Vec<serde_json::Value>>(text).is_ok_and(|a| {
+                a.into_iter()
+                    .any(|p| serde_json::from_value::<crate::fraud::FraudProof>(p).is_err())
+            })
+        };
+        match self.removal_proofs_read(text, removed, operator_accused, uncredited) {
+            // the proofs do not say it, and one of them is not read as a proof here: what this
+            // program cannot read it does not judge
+            Err(DepositsError::ProtocolViolation { violation_type, .. })
+                if violation_type == "removal_proofs" && unread() =>
+            {
+                fail(
+                    "removal_proofs_unread",
+                    "removal_proofs holds a proof this program does not read",
+                )
+            }
+            r => r,
+        }
+    }
+
+    fn removal_proofs_read(
+        &self,
+        text: &str,
+        removed: &[PublicKey],
+        operator_accused: bool,
+        uncredited: &[(crate::types::DepositId, u64)],
+    ) -> DepositsResult<()> {
         let proofs: Vec<serde_json::Value> = match serde_json::from_str(text) {
             Ok(serde_json::Value::Array(a)) => a,
-            _ => return fail("removal_proofs", "removal_proofs is not a JSON array"),
+            // not something read as proofs: refused, and (`fraud::RECORD_RULES`) no verdict on
+            // its signers
+            _ => return fail("removal_proofs_unread", "removal_proofs is not a JSON array"),
         };
         let field = |p: &serde_json::Value, k: &str| -> String {
             p.get(k)
@@ -606,13 +677,13 @@ impl LedgerState {
             .any(|p| field(p, "proof_type").is_empty() || field(p, "accused").is_empty())
         {
             return fail(
-                "removal_proofs",
+                "removal_proofs_unread",
                 "removal_proofs holds something that is not a proof",
             );
         }
         // DEP-23 §5, DEP-06 §Proof Construction: a proof with an upper-case hex digit is no proof
         if proofs.iter().any(crate::fraud::has_upper_case_hex) {
-            return fail("removal_proofs", crate::fraud::UPPER_CASE_HEX);
+            return fail("removal_proofs_unread", crate::fraud::UPPER_CASE_HEX);
         }
         // a proof names its accused by its 33-byte key; a key is convicted by its x-only key.
         // Its evidence convicts more: the signers of a faulty update, the keys that signed both

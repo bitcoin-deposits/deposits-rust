@@ -674,3 +674,104 @@ async fn a_splice_in_is_asked_for_the_policy_depth_before_a_record_names_it() {
     assert_eq!(u.cosignatures.len(), 3, "T of the vault's keys, ours counted");
     depth(&w.nodes(), None);
 }
+
+/// DEP-23 §5: a key that holds a proof against a winner seated and not yet passed over asks
+/// for a removal for fraud (`vacate_reason` 1) that removes the winner's key, and the record
+/// it drafts is the one of the shared vector (`record_faults.json`). Once the winner is passed
+/// over the same proof asks for its key alone.
+#[test]
+fn a_convicted_seated_winner_is_removed_for_fraud_with_its_key() {
+    use deposits_core::fraud::FraudProof;
+    let v: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../deposits-protocol/tests/vectors/record_faults.json"
+    ))
+    .unwrap();
+    let update = |x: &serde_json::Value| {
+        SignedLedgerUpdate::tlv_decode(&hex::decode(x.as_str().unwrap()).unwrap()).unwrap()
+    };
+    let c = (v["cases"].as_array().unwrap().iter())
+        .find(|c| c["name"].as_str().unwrap().starts_with("a QuorumRemoval for fraud (vacate_reason 1)"))
+        .unwrap();
+    let prefix: Vec<SignedLedgerUpdate> =
+        v["prefixes"]["seated"].as_array().unwrap().iter().map(update).collect();
+    let state = deposits_core::chain::verified_ledger(&prefix, &hex::encode(prefix[0].ledger_id))
+        .expect("the prefix is a ledger")
+        .state;
+    let winner = state.seated.clone().expect("a winner is seated").key;
+    let record = update(&c["update"]);
+    let LedgerOperation::QuorumRemoval {
+        removal_proofs: Some(text),
+        removed_keys,
+        vacate_reason,
+        quorum_members,
+        quorum_standbys,
+        ..
+    } = LedgerOperation::tlv_decode(&record.message).unwrap()
+    else {
+        panic!("a removal that carries its proofs");
+    };
+    let proofs: Vec<FraudProof> = serde_json::from_str(&text).unwrap();
+    let grounds = one_vault::RemovalGrounds {
+        since: record.block_height,
+        last_valid_seq: state.sequence,
+        held_tip: state.sequence,
+        proofs: proofs.iter().map(|p| p.same_fault()).collect(),
+        reason: None,
+        expired: false,
+        inactive: false,
+    };
+    let terms =
+        super::vault_recorder::removal_terms(&state, &grounds, &proofs, record.block_height);
+    assert_eq!((terms.reason, terms.removed.clone()), (Some(1), vec![winner]));
+    assert_eq!((vacate_reason, removed_keys), (Some(1), vec![winner]));
+    let LedgerOperation::QuorumRemoval {
+        quorum_members: members,
+        quorum_standbys: standbys,
+        vacate_reason: reason,
+        removal_proofs: carried,
+        ..
+    } = super::vault_recorder::removal_draft(&state, &terms)
+    else {
+        panic!("a removal");
+    };
+    let keys = |set: &[deposits_core::messages::QuorumMemberRef]| -> Vec<_> {
+        set.iter().map(|m| m.pubkey).collect()
+    };
+    assert_eq!(
+        (keys(&members), keys(&standbys), reason),
+        (keys(&quorum_members), keys(&quorum_standbys), Some(1)),
+        "the keys left are the vector's"
+    );
+    assert_eq!(carried, Some(text), "the proofs it carries are the vector's, byte for byte");
+    // passed over at D + s (it staged nothing): the operator no longer, a key like any other
+    let d = state.seated.as_ref().unwrap().height;
+    let late = d + deposits_core::onevault::SUCCESSION_BLOCKS;
+    let terms = super::vault_recorder::removal_terms(&state, &grounds, &proofs, late);
+    assert_eq!((terms.reason, terms.removed), (None, vec![winner]));
+}
+
+/// DEP-23 §5 check 1: a key neither records nor signs a removal on a lapsed spend proof below
+/// the end of the window the proof states, and tells that window by its own whole copy of the
+/// spent ledger. Holding none it signs nothing; a removal with no such proof waits for nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_key_signs_no_removal_on_a_lapsed_proof_whose_window_it_cannot_tell() {
+    let v: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../deposits-protocol/tests/vectors/record_faults.json"
+    ))
+    .unwrap();
+    let record = |start: &str| {
+        let c = (v["cases"].as_array().unwrap().iter())
+            .find(|c| c["name"].as_str().unwrap().starts_with(start))
+            .unwrap();
+        let u = SignedLedgerUpdate::tlv_decode(&hex::decode(c["update"].as_str().unwrap()).unwrap())
+            .unwrap();
+        (LedgerOperation::tlv_decode(&u.message).unwrap(), u.block_height)
+    };
+    let net = TestNet::new(H).await;
+    let node = net.node(41).await;
+    let (lapsed, at) = record("a QuorumRemoval of key 3 on a proof that a challenge");
+    let e = node.node.removal_not_early(&lapsed, at).await.unwrap_err();
+    assert!(e.contains("no whole copy of the spent ledger"), "{e}");
+    let (plain, at) = record("a QuorumRemoval of the inactive operator, signed at 264");
+    node.node.removal_not_early(&plain, at).await.expect("no lapsed proof, no window");
+}

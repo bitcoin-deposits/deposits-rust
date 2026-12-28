@@ -141,7 +141,7 @@ fn upper_case_hex_is_no_proof_in_a_removal() {
     shouted[0]["accused"] = accused.into();
     let why = folded(&l, &r, &removal_with(&r, serde_json::to_string(&shouted).unwrap(), false))
         .unwrap_err();
-    assert!(why.starts_with("removal_proofs: ") && why.contains("lower-case"), "{why}");
+    assert!(why.starts_with("removal_proofs_unread: ") && why.contains("lower-case"), "{why}");
 }
 
 /// §5: the operator a removal for fraud accuses is found by x, as every accused is.

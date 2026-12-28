@@ -1399,6 +1399,52 @@ impl super::Node {
     /// by what the key holds after judging those proofs"). Where that update is on a branch
     /// our copy did not take, or runs past it, our copy takes it. Mirrors cl-deposits'
     /// `hear-removal-proofs` and `settle-equivocation`.
+    /// DEP-23 §5 check 1: a `QuorumRemoval` that carries a proof that a spend challenge lapsed
+    /// is signed at or past the end of the window the proof states, its challenge's signed
+    /// height plus the spent ledger's window, which our whole copy of that ledger tells.
+    /// Without that copy we cannot tell, and neither record nor sign it. Mirrors the lapse
+    /// check of cl-deposits' `check-removal-proofs`.
+    pub(crate) async fn removal_not_early(
+        &self,
+        op: &LedgerOperation,
+        height: u32,
+    ) -> Result<(), String> {
+        use deposits_core::fraud::{FraudEvidence, FraudProof};
+        let named = |p: &FraudProof| match &p.evidence {
+            FraudEvidence::UnauthorizedVaultSpend {
+                spent_ledger_id,
+                governing_quorumbegin_seq,
+                challenge_update: Some(_),
+                ..
+            } => Some((spent_ledger_id.clone(), *governing_quorumbegin_seq)),
+            _ => None,
+        };
+        let mut windows: std::collections::HashMap<(String, u64), u32> =
+            std::collections::HashMap::new();
+        for (id, seq) in deposits_core::fraud::carried_proofs(op).iter().filter_map(named) {
+            let held = self.handler.ledgers.lock().unwrap().contains_key(&id);
+            if !held {
+                continue;
+            }
+            let mut whole = self.whole_replica(&id).await;
+            whole.sort_by_key(|u| u.sequence_number);
+            if whole.first().is_some_and(|u| u.sequence_number == 0) {
+                let w = deposits_core::fraud::governing_service_response_blocks(&whole, seq);
+                windows.insert((id, seq), w);
+            }
+        }
+        let window = |p: &FraudProof| named(p).and_then(|k| windows.get(&k).copied());
+        match deposits_core::fraud::removal_lapse_fault(op, height, Some(&window)) {
+            Ok(None) => Ok(()),
+            Ok(Some(why)) => Err(why),
+            Err(()) => Err(
+                "the removal carries a lapsed spend proof, and we hold no whole copy of the \
+                 spent ledger to tell its window by"
+                    .into(),
+            ),
+        }
+    }
+
     pub(crate) async fn hear_removal(
         &self,
         ledger_id: &str,
@@ -1457,6 +1503,8 @@ impl super::Node {
                 }
             }
         }
+        // after its proofs are judged: judging one fetches the ledgers it names
+        self.removal_not_early(op, fields.block_height).await?;
         self.settle_removal_anchor(ledger_id, anchor, fields.previous_hash, took)
             .await
     }

@@ -2255,13 +2255,22 @@ fn verify_non_conforming_cosignature_rooted_plain(
     //     at that sequence: an update anyone else signed is not the ledger's.
     // DEP-23 §4: a key of the vault records a removal and takes the seat; those are the
     // ledger's updates too.
-    let recorded_by_vault_key = state.is_one_vault()
-        && matches!(
-            fault_op,
-            Some(LedgerOperation::QuorumRemoval { .. } | LedgerOperation::OperatorSeat { .. })
-        )
-        && state.vault_keys().contains(&fault_update.operator_id);
-    if !same_x(&state.parent_pubkey, &fault_update.operator_id) && !recorded_by_vault_key {
+    // Such a record is judged as a `NonConformingUpdate` against its recorder judges it
+    // ([`verify_recorded_fault`]): a key that cosigned it is convicted by what convicts its
+    // recorder, and by nothing else.
+    if let Some(op) = recorded_op(&state, &fault_update) {
+        return verify_recorded_fault(
+            &state,
+            linked,
+            &fault_update,
+            &op,
+            fault_history,
+            root,
+            authorizer,
+            None,
+        );
+    }
+    if !same_x(&state.parent_pubkey, &fault_update.operator_id) {
         return Err(format!(
             "the fault update's signer does not operate the ledger at seq {}: \
              its operator there is {} — not this ledger's update, fail closed",
@@ -2448,6 +2457,30 @@ fn verify_non_conforming_update_rooted_plain(
     root: Option<&crate::types::LedgerState>,
     authorizer: &impl crate::types::Authorizer,
 ) -> Result<(), String> {
+    non_conforming_update_rooted(proof, history, root, authorizer, None)
+}
+
+/// [`verify_non_conforming_update_rooted`] for a verifier that can tell the window of a ledger
+/// whose vault a lapsed vault-spend proof says was spent (`spend_window`, see
+/// [`removal_lapse_fault`]): what a `QuorumRemoval` that carries such a proof is judged by
+/// (DEP-23 §5 check 1). Without it such a removal has no verdict.
+pub fn verify_non_conforming_update_with(
+    proof: &FraudProof,
+    history: &[crate::types::SignedLedgerUpdate],
+    root: Option<&crate::types::LedgerState>,
+    authorizer: &impl crate::types::Authorizer,
+    spend_window: SpendWindow<'_>,
+) -> Result<(), String> {
+    non_conforming_update_rooted(proof, history, root, authorizer, spend_window)
+}
+
+fn non_conforming_update_rooted(
+    proof: &FraudProof,
+    history: &[crate::types::SignedLedgerUpdate],
+    root: Option<&crate::types::LedgerState>,
+    authorizer: &impl crate::types::Authorizer,
+    spend_window: SpendWindow<'_>,
+) -> Result<(), String> {
     use crate::tlv::TlvDecode;
 
     let FraudEvidence::NonConformingUpdate {
@@ -2567,6 +2600,21 @@ fn verify_non_conforming_update_rooted_plain(
     };
     let (state, _) = index.prefix_state(anchor, &fault.ledger_id, root)?;
 
+    // (7a) DEP-23 §5, §8.4, §10: a QuorumRemoval and an OperatorSeat are recorded by a key of
+    //      the vault, not by the ledger's operator, and the proof is against that recorder.
+    if let Some(op) = recorded_op(&state, &fault) {
+        return verify_recorded_fault(
+            &state,
+            anchor,
+            &fault,
+            &op,
+            history,
+            root,
+            authorizer,
+            spend_window,
+        );
+    }
+
     // (7b) The accused operates the ledger at the fault's sequence, by the
     //      prefix it follows. Only the operator's updates can be its fault.
     check_accused_operates(&state, &fault, &fault.operator_id)?;
@@ -2582,12 +2630,21 @@ fn verify_non_conforming_update_rooted_plain(
     //     the prefix it follows replays to.
     match fault_rejection(&state, Some(anchor), &fault, authorizer)? {
         Some(_reason) => Ok(()),
-        None => Err(format!(
-            "fault update at seq {} chains onto its predecessor and applies \
-             cleanly with no conformance violation — conforming, proof not \
-             demonstrated",
-            fault.sequence_number
-        )),
+        None => Err(
+            match fault_unjudged(&state, Some(anchor), &fault, authorizer) {
+                Some(why) => format!(
+                    "fault update at seq {} chains onto its predecessor and no violation of \
+                     its is proven — {UNJUDGED_FAULT}{why}",
+                    fault.sequence_number
+                ),
+                None => format!(
+                    "fault update at seq {} chains onto its predecessor and applies \
+                     cleanly with no conformance violation — conforming, proof not \
+                     demonstrated",
+                    fault.sequence_number
+                ),
+            },
+        ),
     }
 }
 
@@ -2702,6 +2759,24 @@ fn verify_non_conforming_update_from_plain(
         j += 1;
     }
     let anchor = &segment[anchor_i];
+    // DEP-23 §5, §8.4: a record a key of the vault wrote, as `verify_non_conforming_update` (7a).
+    // What this segment cannot judge yet (it tells no ledger's window) goes to the full history.
+    if let Some(op) = recorded_op(&state, &fault) {
+        let verdict = verify_recorded_fault(
+            &state,
+            anchor,
+            &fault,
+            &op,
+            segment,
+            Some(checkpoint),
+            authorizer,
+            None,
+        );
+        return match verdict {
+            Err(e) if is_no_verdict(&e) => Err(e),
+            v => Ok(v),
+        };
+    }
     if let Err(e) = check_accused_operates(&state, &fault, &fault.operator_id) {
         return Ok(Err(e));
     }
@@ -3164,6 +3239,10 @@ pub fn record_is_draft(
 /// What [`judge_in_place`] made of an update.
 enum Judged {
     Conforms,
+    /// Applied, and the only violations found are ones this program cannot evaluate
+    /// (`ConformanceViolation::Unjudged`): not a fault that is proven, and not a conforming
+    /// update that is shown.
+    Unjudged(String),
     /// A record short of its signatures ([`record_is_draft`]): refused, and no evidence against
     /// anyone. The state is as it was.
     Draft,
@@ -3216,12 +3295,15 @@ fn judge_in_place(
     if let Some(v) = header {
         return Ok(Judged::Breaks(v));
     }
-    let proving: Vec<_> = state
-        .check_conformance(&op, &before, authorizer, update.block_height)
-        .into_iter()
-        .filter(proves_non_conformance)
-        .collect();
-    Ok(if proving.is_empty() {
+    let found = state.check_conformance(&op, &before, authorizer, update.block_height);
+    let unjudged = found
+        .iter()
+        .find(|v| matches!(v, crate::types::ConformanceViolation::Unjudged { .. }))
+        .map(|v| format!("{:?}", v));
+    let proving: Vec<_> = found.into_iter().filter(proves_non_conformance).collect();
+    Ok(if let (true, Some(why)) = (proving.is_empty(), unjudged) {
+        Judged::Unjudged(why)
+    } else if proving.is_empty() {
         Judged::Conforms
     } else {
         Judged::Breaks(format!("conformance violations: {:?}", proving))
@@ -3239,10 +3321,301 @@ fn fault_rejection(
     Ok(
         match judge_in_place(&mut state.clone(), predecessor, fault, authorizer)? {
             Judged::Conforms => None,
+            Judged::Unjudged(_) => None,
             Judged::Draft => return Err(DRAFT_NO_PROOF.into()),
             Judged::Breaks(why) | Judged::Refused(why) => Some(why),
         },
     )
+}
+
+/// How a `NonConformingUpdate` that is not proven reads when its fault applies and the only
+/// violations found are ones this program cannot evaluate ([`fault_unjudged`]).
+pub const UNJUDGED_FAULT: &str = "not judged here: ";
+
+/// Why `fault`, which [`fault_rejection`] found no proven fault in, is not shown to conform
+/// either: a violation this program cannot evaluate. `None` when it conforms.
+fn fault_unjudged(
+    state: &crate::types::LedgerState,
+    predecessor: Option<&crate::types::SignedLedgerUpdate>,
+    fault: &crate::types::SignedLedgerUpdate,
+    authorizer: &impl crate::types::Authorizer,
+) -> Option<String> {
+    match judge_in_place(&mut state.clone(), predecessor, fault, authorizer) {
+        Ok(Judged::Unjudged(why)) => Some(why),
+        _ => None,
+    }
+}
+
+/// The rules of the one-vault fold whose breach by a `QuorumRemoval` or an `OperatorSeat`
+/// convicts its signers (DEP-23 §5, §8.4, §10; DEP-06 "For `NonConformingUpdate`"): each is
+/// judged from the ledger before the record and the record alone. A refusal of any other kind
+/// (a reason this program does not implement, proofs it cannot read) is no verdict. Mirrors
+/// cl-deposits' `+record-rules+`.
+pub const RECORD_RULES: &[&str] = &[
+    "no_vault",
+    "removal_recorder",
+    "removed_keys",
+    "removal_empty",
+    "vacate_reason",
+    "ledger_vacant",
+    "seated_winner",
+    "not_inactive",
+    "not_expired",
+    "uncredited",
+    "removal_proofs",
+    "keys_left",
+    "member_ledger_ids",
+    "removal_splice",
+    "removal_amounts",
+    "not_vacant",
+    "seat_not_a_vault_key",
+    "passed_over",
+];
+
+/// The window `w` of the ledger whose vault a lapsed vault-spend proof says was spent, from the
+/// caller's copy of that ledger; `None` from a caller that cannot tell.
+pub type SpendWindow<'a> = Option<&'a dyn Fn(&FraudProof) -> Option<u32>>;
+
+/// The `QuorumRemoval` or `OperatorSeat` that `fault` is, when `state`, the ledger before it, is
+/// a one-vault ledger: a record a key of the vault writes, not the ledger's operator (DEP-23 §4).
+fn recorded_op(
+    state: &crate::types::LedgerState,
+    fault: &crate::types::SignedLedgerUpdate,
+) -> Option<crate::messages::LedgerOperation> {
+    use crate::messages::LedgerOperation;
+    use crate::tlv::TlvDecode;
+    if !state.is_one_vault() {
+        return None;
+    }
+    LedgerOperation::tlv_decode(&fault.message)
+        .ok()
+        .filter(|op| {
+            matches!(
+                op,
+                LedgerOperation::QuorumRemoval { .. } | LedgerOperation::OperatorSeat { .. }
+            )
+        })
+}
+
+/// The proofs a `QuorumRemoval` carries that this program reads as proofs.
+pub fn carried_proofs(op: &crate::messages::LedgerOperation) -> Vec<FraudProof> {
+    let crate::messages::LedgerOperation::QuorumRemoval {
+        removal_proofs: Some(text),
+        ..
+    } = op
+    else {
+        return Vec::new();
+    };
+    match serde_json::from_str(text) {
+        Ok(serde_json::Value::Array(a)) => a
+            .into_iter()
+            .filter_map(|p| serde_json::from_value::<FraudProof>(p).ok())
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// The end of the window the lapsed vault-spend `proof` states, with `w` the spent ledger's
+/// window: the signed `block_height` of the challenge it carries, plus `w`. `None` when it
+/// carries no signed challenge. Mirrors cl-deposits' `lapse-window-end`.
+pub fn lapse_window_end(proof: &FraudProof, w: u32) -> Option<u32> {
+    use crate::messages::LedgerOperation;
+    use crate::tlv::TlvDecode;
+    let FraudEvidence::UnauthorizedVaultSpend {
+        challenge_update: Some(c),
+        ..
+    } = &proof.evidence
+    else {
+        return None;
+    };
+    let cu = crate::types::SignedLedgerUpdate::tlv_decode(&hex::decode(c).ok()?).ok()?;
+    let challenges = matches!(
+        LedgerOperation::tlv_decode(&cu.message),
+        Ok(LedgerOperation::QuorumChallenge { .. })
+    );
+    (challenges && cu.verify_operator_signature().is_ok()).then(|| cu.block_height.saturating_add(w))
+}
+
+/// DEP-23 §5 check 1, for the lapsed vault-spend proofs the `QuorumRemoval` `op` carries: a
+/// removal signed at `height` (its `block_height`) is early when `height` is below the end of
+/// the window a proof states, its challenge's height plus `w` ([`lapse_window_end`]).
+/// `Ok(Some(why))` when the removal is early; `Ok(None)` when no proof makes it early and every
+/// window was told; `Err(())` when some proof's window could not be told and none was found
+/// early. Mirrors cl-deposits' `removal-lapse-fault`.
+pub fn removal_lapse_fault(
+    op: &crate::messages::LedgerOperation,
+    height: u32,
+    spend_window: SpendWindow<'_>,
+) -> Result<Option<String>, ()> {
+    let mut unknown = false;
+    for p in carried_proofs(op) {
+        if !matches!(
+            p.evidence,
+            FraudEvidence::UnauthorizedVaultSpend {
+                challenge_update: Some(_),
+                ..
+            }
+        ) {
+            continue;
+        }
+        match spend_window
+            .and_then(|f| f(&p))
+            .and_then(|w| lapse_window_end(&p, w))
+        {
+            None => unknown = true,
+            Some(end) if height < end => {
+                return Ok(Some(format!(
+                "a removal signed at {height} carries a lapsed spend proof whose window ends at {end}"
+            )))
+            }
+            Some(_) => {}
+        }
+    }
+    if unknown {
+        Err(())
+    } else {
+        Ok(None)
+    }
+}
+
+/// The proofs the `QuorumRemoval` `op` carries that are judged with it: a `NonConformingUpdate`
+/// or an `Equivocation` on the record's own ledger whose updates each follow an update of
+/// `prefix`, the chain the record extends. That chain is fixed by the record's `previous_hash`,
+/// so the verdict is a function of what the record's signers signed. `Ok(Some(why))` when one
+/// of them does not verify there (§5 check 1 fails); `Err(())` when one could not be judged yet.
+/// A proof of any other kind is not judged here. Mirrors cl-deposits' `carried-proof-fault`.
+fn carried_proof_fault(
+    op: &crate::messages::LedgerOperation,
+    ledger_id: &[u8; 32],
+    prefix: &[crate::types::SignedLedgerUpdate],
+    root: Option<&crate::types::LedgerState>,
+    authorizer: &impl crate::types::Authorizer,
+    spend_window: SpendWindow<'_>,
+) -> Result<Option<String>, ()> {
+    use crate::tlv::TlvDecode;
+    let bound = OperatorIndex::all(prefix, u64::MAX).bound_hashes_rooted(ledger_id, root);
+    let id = hex::encode(ledger_id);
+    let mut unknown = false;
+    for p in carried_proofs(op) {
+        let texts: Vec<&String> = match &p.evidence {
+            FraudEvidence::NonConformingUpdate {
+                fault_update_hex, ..
+            } => vec![fault_update_hex],
+            FraudEvidence::Equivocation {
+                update_a_hex,
+                update_b_hex,
+                ..
+            } => vec![update_a_hex, update_b_hex],
+            _ => continue,
+        };
+        if p.ledger_id != id {
+            continue;
+        }
+        let follows = texts.iter().all(|t| {
+            hex::decode(t)
+                .ok()
+                .and_then(|b| crate::types::SignedLedgerUpdate::tlv_decode(&b).ok())
+                .is_some_and(|u| u.sequence_number > 0 && bound.contains(&u.previous_hash))
+        });
+        if !follows {
+            continue;
+        }
+        let verdict = match &p.evidence {
+            FraudEvidence::Equivocation { .. } => {
+                verify_equivocation_rooted_plain(&p, prefix, root, &[])
+            }
+            _ => non_conforming_update_rooted(&p, prefix, root, authorizer, spend_window),
+        };
+        match verdict {
+            Ok(()) => {}
+            // what this program cannot evaluate, it convicts nobody on (DEP-16 §Errors)
+            Err(e) if is_no_verdict(&e) || e.contains(UNJUDGED_FAULT) => unknown = true,
+            Err(e) => {
+                return Ok(Some(format!(
+                    "a {:?} proof the removal carries does not verify: {e}",
+                    p.proof_type
+                )))
+            }
+        }
+    }
+    if unknown {
+        Err(())
+    } else {
+        Ok(None)
+    }
+}
+
+/// The verdict on a `NonConformingUpdate` (or, for a key that cosigned it, a
+/// `NonConformingCosignature`) whose `fault` is the record `op`, a `QuorumRemoval` or an
+/// `OperatorSeat`, that follows `anchor` on a one-vault ledger: `state` is that ledger after
+/// `anchor`. DEP-23 §5, §8.4, §10. It is proven only by what a verifier judges from the chain
+/// the record extends and the record's own bytes; what rests on anything else has no verdict
+/// here, and convicts nobody. Mirrors cl-deposits' `verify-recorded-fault`; vector
+/// `tests/vectors/record_faults.json`.
+#[allow(clippy::too_many_arguments)]
+fn verify_recorded_fault(
+    state: &crate::types::LedgerState,
+    anchor: &crate::types::SignedLedgerUpdate,
+    fault: &crate::types::SignedLedgerUpdate,
+    op: &crate::messages::LedgerOperation,
+    history: &[crate::types::SignedLedgerUpdate],
+    root: Option<&crate::types::LedgerState>,
+    authorizer: &impl crate::types::Authorizer,
+    spend_window: SpendWindow<'_>,
+) -> Result<(), String> {
+    // DEP-23 §4: a record short of its signatures is a draft, and nobody is accused of one
+    if record_is_draft(state, op, fault) {
+        return Err(DRAFT_NO_PROOF.into());
+    }
+    // DEP-02 §Sequence: a skip or a rewind, by the update it chains onto alone
+    if anchor.sequence_number + 1 != fault.sequence_number {
+        return Ok(());
+    }
+    if header_violation(
+        Some(anchor),
+        fault,
+        signed_header_applies(Some(state), fault),
+    )
+    .is_some()
+    {
+        return Ok(());
+    }
+    if let Err(e) = state.clone().apply_update_in_place(fault) {
+        return match &e {
+            crate::DepositsError::ProtocolViolation { violation_type, .. }
+                if RECORD_RULES.contains(&violation_type.as_str()) =>
+            {
+                Ok(())
+            }
+            _ => Err(format!(
+                "no verdict: the record is refused, by no rule that convicts its signers ({e})"
+            )),
+        };
+    }
+    if !matches!(op, crate::messages::LedgerOperation::QuorumRemoval { .. }) {
+        return Err("the record applies cleanly: conforming".into());
+    }
+    // §5 check 1, as far as this ledger and the record say it
+    let early = removal_lapse_fault(op, fault.block_height, spend_window);
+    if let Ok(Some(_)) = early {
+        return Ok(());
+    }
+    let prefix: Vec<crate::types::SignedLedgerUpdate> = history
+        .iter()
+        .filter(|u| u.sequence_number < fault.sequence_number)
+        .cloned()
+        .collect();
+    let carried = carried_proof_fault(op, &fault.ledger_id, &prefix, root, authorizer, spend_window);
+    match (early, carried) {
+        (_, Ok(Some(_))) => Ok(()),
+        (Err(()), _) | (_, Err(())) => Err(format!(
+            "{NO_VERDICT}a proof the removal carries cannot be judged here yet"
+        )),
+        _ => Err(
+            "the record applies cleanly, and nothing it carries is judged false here: no verdict"
+                .into(),
+        ),
+    }
 }
 
 /// Find an update by `operator` in `history` that a `NonConformingUpdate`
@@ -3376,7 +3749,7 @@ fn first_rule_break<'a>(
         let u = chain[seq];
         // Refused, or not decoded, it ends the search: the chain can't be replayed past it.
         match judge_in_place(&mut state, Some(chain[seq - 1]), u, authorizer).ok()? {
-            Judged::Conforms => {}
+            Judged::Conforms | Judged::Unjudged(_) => {}
             // a draft is not an update: nothing follows it, and it is nobody's fault
             Judged::Draft => return None,
             Judged::Breaks(reason) => {
@@ -3430,7 +3803,7 @@ pub fn conforming_through(
         if accepts(&state, &op, u).is_err()
             || !matches!(
                 judge_in_place(&mut state, Some(pred), u, authorizer),
-                Ok(Judged::Conforms)
+                Ok(Judged::Conforms | Judged::Unjudged(_))
             )
         {
             return good;
@@ -5715,11 +6088,27 @@ fn verify_fraud_evidence_plain(
                 )
             })?;
             let root = ledgers.ledger_checkpoint(&proof.ledger_id);
-            verify_non_conforming_update_rooted(
+            verify_non_conforming_update_with(
                 proof,
                 &accused_history,
                 root.as_ref(),
                 authorizer,
+                // DEP-23 §5 check 1: the spent ledger's window, from our copy of it
+                Some(&|carried: &FraudProof| match &carried.evidence {
+                    FraudEvidence::UnauthorizedVaultSpend {
+                        spent_ledger_id,
+                        governing_quorumbegin_seq,
+                        ..
+                    } => ledgers.ledger_history(spent_ledger_id).and_then(|mut spent| {
+                        spent.sort_by_key(|u| u.sequence_number);
+                        // a copy that does not start at the ledger's open may miss what its
+                        // members declared: it tells no window, and there is no verdict
+                        spent.first().is_some_and(|u| u.sequence_number == 0).then(|| {
+                            governing_service_response_blocks(&spent, *governing_quorumbegin_seq)
+                        })
+                    }),
+                    _ => None,
+                }),
             )?;
         }
         FraudProofType::UnhonouredObligation => {
