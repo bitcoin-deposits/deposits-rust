@@ -1,6 +1,8 @@
 # devnet/onevault-interop-act.sh — the steps of onevault-interop.sh with ACT=1, sourced by it after
 # the rotation: the Rust key, a member of the vault, acts on its own (DEP-23 §5, §8).  It records
-# the removal of the operator that signed twice, the cl keys m1 and m2 cosign it and sign its move;
+# the removal of the operator that signed twice when the first turn is its own (the ledger is
+# credited until it is; should the draw never give it, the cl key drawn records and the Rust key
+# signs), the cl keys m1 and m2 cosign it and sign its move;
 # then the succession's rounds are read off the chain until the Rust key is drawn and takes the
 # seat, m1 and m2 cosigning.  A cl key drawn first takes the seat (the Rust key cosigns), stages
 # nothing and is passed over SUCCESSION blocks later.  Seated, the Rust key stages a quorum of
@@ -12,39 +14,64 @@
 
 SUCCESSION=144
 rust_logged() { rust_log | grep -q "$1"; }
-# One recorder at a time, in the order of SHA256(base || key) over the vault's five keys, where
-# base is the update a removal extends: here the one before op's tip.  True when the Rust key
-# comes before m1 and m2 (m3 and s1 record nothing).
-rust_first() { grep '^{"type":"Update"' "$RDIR/wallet/ledgers/$L.jsonl" | tail -1 | jq_ "
+# One recorder at a time, in the order of SHA256(base || key) over the vault's five keys, two
+# blocks a place, where base is the update a removal extends: here the one before op's tip.
+# turn_order SEQ prints the keys in that order, read off the Rust replica once its tip is SEQ.
+turn_order() { grep '^{"type":"Update"' "$RDIR/wallet/ledgers/$L.jsonl" | tail -1 | jq_ "
 import hashlib
 u=t.get('update', t); base=bytes(u['previous_hash'])
-place=lambda k: hashlib.sha256(base+bytes.fromhex(k)).digest()
-sys.exit(0 if u['sequence_number']==$1 and place('$RPK') < min(place('${PK[m1]}'), place('${PK[m2]}')) else 1)"; }
+if u['sequence_number']!=$1: sys.exit(1)
+keys={'rust1':'$RPK','m1':'${PK[m1]}','m2':'${PK[m2]}','m3':'${PK[m3]}','s1':'${PK[s1]}'}
+print(' '.join(sorted(keys, key=lambda n: hashlib.sha256(base+bytes.fromhex(keys[n])).digest())))"; }
+# the key whose turn comes first among those that record (the held keys record nothing)
+first_recorder() { local n; for n in $(turn_order "$1"); do case " $MUTE " in *" $n "*) ;; *) echo "$n"; return 0;; esac; done; return 1; }
+rust_first() { [ "$(first_recorder "$1")" = rust1 ]; }
 
-step "d  the operator equivocates: the Rust key records its removal, m1 and m2 sign"
+step "d  the operator equivocates: the key whose turn is first records its removal, the others sign"
 for n in $MUTE; do check "$n will neither record nor sign a removal" okp "$(cld_ctl "$n" "(:adversary :set :hold-removals t)")"; done
-# credits to w1 until the update before op's tip is one on which the Rust key's turn comes first
-for i in $(seq 1 12); do
+# The order is a draw on the update a removal extends, and every credit draws again: w1 is
+# credited until the Rust key's turn comes before m1's and m2's (one draw in three does), for at
+# most TRIES draws.  Whatever was drawn, the key whose turn is first must record, and no other.
+TRIES=${STEER_TRIES:-20}; EXPECT=""
+for i in $(seq 1 "$TRIES"); do
   pay_in "w1-$RUN" "$D1" 100000 >/dev/null 2>&1; SEQ0=$(lf op :SEQ)
-  wait_for 60 rust_follows "$SEQ0" && wait_for 5 rust_first "$SEQ0" && break
+  wait_for 60 rust_follows "$SEQ0" && wait_for 10 turn_order "$SEQ0" || continue
+  EXPECT=$(first_recorder "$SEQ0"); [ "$EXPECT" = rust1 ] && break
 done
-check "w1 is credited until the turn to record, on the update before op's tip (sequence $SEQ0), is the Rust key's before m1's and m2's" rust_first "$SEQ0"
-TIP0=$(tip m1)
+check "the Rust node holds op's tip (sequence $SEQ0), and the turn order on the update before it is read" turn_order "$SEQ0"
+EXPECT=$(first_recorder "$SEQ0"); need "$EXPECT" "the key whose turn to record is first"
+echo "   the order of turns on the update before sequence $SEQ0: $(turn_order "$SEQ0" | xargs)   ($i credits; first to record: $EXPECT)"
+TIP0=$(tip m1); PK[rust1]=$RPK
 check "op publishes a conflicting update at its tip sequence" okp "$(cld_ctl op "(:equivocate :ledger \"$L\")")"
+# a block at a time, each given its time, until the removal is recorded: a key waits two blocks
+# for each place before its own, and the keys before $EXPECT are held
 recorded() { [ "$(lf m1 :VACANT)" = T ] && [ "$(lf m2 :VACANT)" = T ]; }
 for i in $(seq 1 12); do wait_for 25 recorded && break; mine 1; done
 check "the ledger is vacant on m1 and m2" recorded
-check "the Rust node recorded the removal" rust_logged "removal recorded on ${L:0:16}… at seq $SEQ0"
-REC=""; for n in m1 m2; do grep -aq "removal recorded on ${L:0:8} at seq" "$(cld_dir "$n")/node.log" && REC="$REC $n"; done
-check "and neither m1 nor m2 did" [ -z "$REC" ]
+rust_recorded() { rust_logged "removal recorded on ${L:0:16}… at seq $SEQ0"; }
+REC=""; rust_recorded && REC="rust1"
+for n in "${CL_KEYS[@]}"; do grep -aq "removal recorded on ${L:0:8} at seq" "$(cld_dir "$n")/node.log" && REC="$REC $n"; done
+REC=$(echo $REC)
+check "the key whose turn came first ($EXPECT) recorded the removal, and no other key did (recorded by: ${REC:-none})" eq "$REC" "$EXPECT"
+need "$([ "$(echo $REC | wc -w)" -eq 1 ] && echo y)" "one recorder"
 check "it took the place of the update op signed twice: sequence $SEQ0 again, another tip" [ "$(lf m1 :SEQ)" = "$SEQ0" -a "$(tip m1)" != "$TIP0" ]
 U=$(relay_update "$SEQ0" 120); need "$U" "the QuorumRemoval (type 120) at seq $SEQ0 on the relay"
 echo "   QuorumRemoval at seq $SEQ0 cosigned by: $(cosigners "$U" | cut -c1-8 | xargs)"
 check "the QuorumRemoval on the relay is cosigned by the Rust key, m1 and m2" eq "$(cosigners "$U" | sort | xargs)" "$(printf '%s\n' "$RPK" "${PK[m1]}" "${PK[m2]}" | sort | xargs)"
-check "the Rust replica's tip is sequence $SEQ0, recorded by the Rust key" eq "$(rust_tip)" "$SEQ0 $RPK"
+rust_at_removal() { [ "$(rust_tip)" = "$SEQ0 ${PK[$REC]}" ]; }
+check "the Rust replica's tip is sequence $SEQ0, recorded by $REC" wait_for 60 rust_at_removal
 MOVE=$(wait_for 90 spender "$R0" 0 && spender "$R0" 0); need "$MOVE" "the removal's move in the mempool"
 echo "   move $MOVE signed by: $(witness_signers "$MOVE" | tr ' ' '\n' | cut -c1-8 | xargs)"
-check "the Rust node gathered the move's signatures and broadcast it" rust_logged "removal on ${L:0:16}… (seq $SEQ0): its move is signed by 3 keys and broadcast"
+if [ "$REC" = rust1 ]; then
+  check "the Rust node recorded it on the proof it held, in its turn" rust_logged "Grounds for a removal on ${L:0:16}"
+  check "the Rust node gathered the move's signatures and broadcast it" wait_for 30 rust_logged "removal on ${L:0:16}… (seq $SEQ0): its move is signed by 3 keys and broadcast"
+else
+  # the draw gave a cl key the first turn: the Rust key, whose signature the record and the move
+  # need, judges and signs both, and records nothing itself
+  check "the Rust node judged the proof and the move before it cosigned $REC's record" rust_logged "Cosigning .* at seq $SEQ0 of ${L:0:16}"
+  check "the Rust node signed the move's rungs when $REC asked" wait_for 30 rust_logged "signed the [0-9]* rungs of the removal on ${L:0:16} (seq $SEQ0)"
+  check "the Rust node took $REC's record into its replica in place of op's update" wait_for 60 rust_logged "${L:0:16}…\] took the vault.s record at seq $SEQ0"
+fi
 check "three keys signed it, the Rust key among them, m3 and s1 not" eq "$(witness_signers "$MOVE" | wc -w) $(witness_signers "$MOVE" | tr ' ' '\n' | grep -c "^$RX$") $(witness_signers "$MOVE" | tr ' ' '\n' | grep -cE "^(${PK[m3]:2}|${PK[s1]:2})$")" "3 1 0"
 mine 1
 check "the move confirms, spending the rotated vault" eq "$(txj "$MOVE" | jq_ "print(t.get('confirmations'), t['vin'][0]['txid'], t['vin'][0]['vout'])")" "1 $R0 0"
