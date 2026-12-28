@@ -619,3 +619,58 @@ fn a_key_verifies_the_recorders_witness_for_every_rung_of_a_splice_in() {
     assert_eq!((signs, refuses), (3, 9), "every case, and both verdicts among them");
 }
 
+
+/// DEP-20 §4, DEP-23 §6: a splice-in is confirmed to the policy depth of DEP-03 §QuorumBegin
+/// (6 on mainnet, 3 on testnet and signet, 1 on regtest) on the chain of whoever records or
+/// signs the record that names it, as cl-deposits asks (`splice-prevout`). At signet's depth
+/// an outpoint two blocks deep is refused by the recorder; a recorder that asks less gathers
+/// no signature from keys that ask the depth; a block later the record is signed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_splice_in_is_asked_for_the_policy_depth_before_a_record_names_it() {
+    use super::carried::TEST_CONFS;
+    use bitcoin::hashes::Hash;
+    let w = world_with(0, RES).await;
+    let me = &w.m[0];
+    let chain = me.node.chain();
+    w.net.mine(EXPIRY - H + 1, &w.nodes());
+    assert_eq!(me.node.note_absent_operators(), vec![w.id.clone()]);
+    w.net.mine(10, &w.nodes());
+    let splice = w.net.chain.fund(me.script(), 2_000);
+    w.net.mine(1, &w.nodes());
+    let outpoint = (splice.txid.to_byte_array(), splice.vout);
+    me.node.set_removal_splice(&w.id, outpoint).expect("a key of the vault names a splice-in");
+    let tip = w.good.tip();
+    let depth = |nodes: &[&TestNode], n: Option<u32>| {
+        let mut confs = TEST_CONFS.lock().unwrap();
+        for node in nodes {
+            match n {
+                Some(n) => confs.insert(node.node.data_dir.clone(), n),
+                None => confs.remove(&node.node.data_dir),
+            };
+        }
+    };
+    let attempt = || async {
+        let (history, base) = me.node.removal_base(&w.id).await.unwrap();
+        let grounds = one_vault::removal_grounds(&me.node.data_dir, &w.id).expect("grounds");
+        let terms =
+            super::vault_recorder::removal_terms(&base, &grounds, &[], chain.height().unwrap());
+        me.node.record_removal(&w.id, &history, &base, &terms).await
+    };
+
+    // the recorder itself asks the depth
+    depth(&w.nodes(), Some(3));
+    let e = attempt().await.unwrap_err();
+    assert!(e.contains("the splice-in outpoint has 2 of 3 confirmations"), "{e}");
+    // and so does every key asked to sign
+    depth(&[me], None);
+    let e = attempt().await.unwrap_err();
+    assert!(e.starts_with("0 of the 2 other signatures the record needs"), "{e}");
+    for m in &w.m {
+        assert_eq!(m.ledger(&w.id).state.chain_tip_hash, tip, "nothing is recorded");
+    }
+    depth(&[me], Some(3));
+    w.net.mine(1, &w.nodes());
+    let u = attempt().await.expect("three blocks deep, the removal is recorded");
+    assert_eq!(u.cosignatures.len(), 3, "T of the vault's keys, ours counted");
+    depth(&w.nodes(), None);
+}
