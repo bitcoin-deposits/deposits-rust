@@ -43,7 +43,11 @@ async function walk(fetchEvents, filter, ops, take) {
 }
 
 // Bring `kept` (what this returned before, or nothing) up to date: { custody, at, read, why }.
-// `read` is { operator, members, expiry, sequence }, or null, and then `why` says why.
+// `read` is { operator, members, standbys, expiry, sequence, vacant, seated, height }, or null, and
+// then `why` says why. Under one vault (DEP-23) `members` and `standbys` are the keys of the ledger's
+// vault; `operator` is null while `vacant` (its operator was removed and no key is seated yet), and
+// `seated` says that the operator is a vault key an OperatorSeat seated which has not yet rotated
+// the vault: it still counts among `members`.
 export async function readCustody(ledgerId, fetchEvents, kept = null, wasm = undefined) {
   ready ||= init(wasm === undefined ? undefined : { module_or_path: wasm });
   await ready;

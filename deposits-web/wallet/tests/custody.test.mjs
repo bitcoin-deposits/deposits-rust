@@ -33,7 +33,7 @@ test('custody_read.json', async () => {
 
 test('the page reads each of them off a relay', async () => {
   for (const c of cases) {
-    if (c.expect.wants || c.asked.length) continue;
+    if (c.expect.wants || c.asked?.length) continue;   // asked is null where nothing was
     const { read: got, why } = await read(c, relay(events(c), { cap: 5 }));
     if (c.expect.unread) { assert.equal(got, null, c.name); assert.ok(why, c.name); continue; }
     const { lock, ...want } = c.expect;

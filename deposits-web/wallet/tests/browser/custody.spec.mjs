@@ -1,65 +1,66 @@
-// Whose a ledger is, as the page itself reads it in a real browser: its wasm module, its socket to a
-// relay (a stub that hands out pages) and what it then takes an answer from. The cases are
-// tests/custody.test.mjs's, from custody_read.json.
+// Whose a ledger is, as a page reads it in a real browser: the wasm module fetched and compiled as
+// the page would, vendor/custody.js walking a relay that hands out pages (tests/browser/custody.html).
+// The cases are tests/custody.test.mjs's, from custody_read.json, a one-vault ledger (DEP-23).
 //
-// RELAY=ws://… LEDGERS=file reads every ledger in the file off that relay instead, and writes what it
-// read to OUT, a line each: for comparing with the other wallets over a recorded network.
+// The paused page (index.html) reads no ledger, so this drives the module itself.
 
 import { test, expect } from '@playwright/test';
-import { readFileSync, writeFileSync } from 'node:fs';
-import { event, relay } from '../relay.mjs';
+import { readFileSync } from 'node:fs';
+import { event } from '../relay.mjs';
 
 const { cases } = JSON.parse(readFileSync(new URL('../../../../deposits-core/tests/vectors/custody_read.json', import.meta.url), 'utf8'));
-const URL_ = process.env.RELAY || 'ws://127.0.0.1:17999';
+const named = n => cases.find(c => c.name === n) ?? expect(n).toBe('a case');
+const of = c => c.updates.map(u => { const e = event(u, 1); return event(u, Math.floor(Date.now() / 1000) - 1000 + e.seq); });
+// The reading the vector expects of the page: without the lock, which a page asks apart.
+const reading = c => { const { lock, ...want } = c.expect; return want; };
 
-async function open(page, events) {
-  if (events) {
-    const r = relay(events, { cap: 5 });
-    await page.routeWebSocket(URL_, ws => ws.onMessage(async m => {
-      const [type, id, filter] = JSON.parse(m);
-      if (type !== 'REQ') return;
-      for (const e of await r.fetchEvents(filter)) ws.send(JSON.stringify(['EVENT', id, e]));
-      ws.send(JSON.stringify(['EOSE', id]));
-    }));
-  }
-  await page.goto('/index.html');
-  await page.waitForFunction(() => window._test !== undefined, { timeout: 5000 });
-  await page.evaluate(u => { window._test.setState({ seed: new Uint8Array(32).fill(0x11), relays: [u] }); window._test.connect(); }, URL_);
-  await page.waitForFunction(() => window._test.socketsConnected() > 0, { timeout: 10000 });
+async function open(page) {
+  await page.goto('/tests/browser/custody.html');
+  await page.waitForFunction(() => window._loaded === true);
 }
-const read = (page, id) => page.evaluate(async id => {
-  const t = performance.now(), who = await window._test.ledgerResponders(id);
-  return { who, why: window._test.ledgerUnverified(id), ms: Math.round(performance.now() - t) };
-}, id);
+const read = async (page, c) => {
+  const { read, why } = await page.evaluate(([id, events]) => window.custody.read(id, events), [c.ledger_id, of(c)]);
+  if (!read) return { read, why };
+  const { height, ...rest } = read;
+  expect(Number.isInteger(height) && height > 0).toBe(true);
+  return { read: rest, why };
+};
 
-if (process.env.LEDGERS) {
-  test('every ledger of a relay', async ({ page }) => {
-    test.setTimeout(3_600_000);
-    await open(page);
-    const out = [];
-    for (const id of readFileSync(process.env.LEDGERS, 'utf8').trim().split('\n')) {
-      const { who, why, ms } = await read(page, id);
-      const heap = await page.evaluate(() => Math.round((performance.memory?.usedJSHeapSize ?? 0) / 1e6));
-      out.push(`${id.slice(0, 16)} ${who ? `${who.operator} ${who.members.map(m => m.slice(0, 10)).sort().join(',')}` : `UNREAD ${why}`} ${ms} ms ${heap} MB`);
-      writeFileSync(process.env.OUT, out.join('\n') + '\n');
-    }
-  });
-} else {
-  const named = n => cases.find(c => c.name === n);
-  const of = c => c.updates.map(u => { const e = event(u, 1); return event(u, Math.floor(Date.now() / 1000) - 1000 + e.seq); });
-  test('a ledger that changed hands is its winner\'s', async ({ page }) => {
-    const c = named('the winner seated a quorum');
-    await open(page, of(c));
-    const { who } = await read(page, c.ledger_id);
-    expect(who.operator).toBe(c.expect.operator);
-    expect(who.members).toEqual(c.expect.members);
-    expect(who.keys).toEqual([c.expect.operator.slice(2)]);
-  });
-  test('one whose acquire the relay hides is nobody\'s', async ({ page }) => {
-    const c = named("the winner's quorum, and its acquire hidden");
-    await open(page, of(c));
-    const { who, why } = await read(page, c.ledger_id);
-    expect(who).toBe(null);
-    expect(why).toMatch(/do not show the whole of the dispute/);
-  });
-}
+test('custody_read.json, by the module the browser compiled', async ({ page }) => {
+  await open(page);
+  await read(page, cases[0]);   // loads the module
+  expect(cases.length).toBe(11);
+  const got = await page.evaluate(cases => window.custody.results(cases), cases);
+  cases.forEach((c, i) => expect(got[i], c.name).toEqual(c.expect));
+});
+
+test('a ledger whose vault key took the seat and rotated is that key\'s quorum\'s', async ({ page }) => {
+  const c = named('every update');
+  await open(page);
+  const { read: got } = await read(page, c);
+  expect(got).toEqual(reading(c));
+  expect(got.vacant).toBe(false);
+  expect(got.seated).toBe(false);
+  expect(got.members).not.toContain(got.operator);
+});
+
+test('one read up to its QuorumRemoval is vacant, and up to its OperatorSeat a vault key holds the seat', async ({ page }) => {
+  await open(page);
+  const vacant = named('up to its QuorumRemoval: vacant');
+  const first = await read(page, vacant);
+  expect(first.read).toEqual(reading(vacant));
+  expect(first.read.operator).toBe(null);
+  expect(first.read.vacant).toBe(true);
+  const seated = named('up to its OperatorSeat: a key seated, the vault not yet rotated');
+  const then = await read(page, seated);
+  expect(then.read).toEqual(reading(seated));
+  expect(then.read.seated).toBe(true);
+  expect(then.read.members).toContain(then.read.operator);
+});
+
+test('one whose OperatorSeat the relay hides is nobody\'s', async ({ page }) => {
+  await open(page);
+  const { read: got, why } = await read(page, named('without its OperatorSeat'));
+  expect(got).toBe(null);
+  expect(why).toBeTruthy();
+});

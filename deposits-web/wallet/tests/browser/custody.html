@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>custody.js test harness</title>
+</head>
+<body>
+  <p>Loaded by tests/browser/custody.spec.mjs: the custody module as a page would load it, over a
+  relay that hands out pages.</p>
+  <script type="module">
+    import { readCustody } from '../../vendor/custody.js';
+    import { custody_case } from '../../vendor/deposits_custody_wasm.js';
+    import { relay } from '../relay.mjs';
+    // What `events` come to for the ledger, and what the module makes of each vector case.
+    window.custody = {
+      read: async (ledgerId, events) => {
+        const { read, why } = await readCustody(ledgerId, relay(events, { cap: 5 }).fetchEvents);
+        return { read, why };
+      },
+      results: cases => cases.map(c => JSON.parse(custody_case(JSON.stringify(c)))),
+    };
+    window._loaded = true;
+  </script>
+</body>
+</html>
