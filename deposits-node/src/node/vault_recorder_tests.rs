@@ -426,7 +426,7 @@ async fn the_drawn_key_takes_the_seat_and_a_passed_over_one_loses_it() {
     assert!(seats[1].0 > seats[0].0 && seats[0].1 != seats[1].1);
 }
 
-/// §6: "A removal that cannot meet a MUST above needs a splice-in: any key may supply one."
+/// §6: "A removal that cannot meet a MUST above needs a splice-in, and its recorder supplies it."
 /// The vault holds what its depositors are owed and nothing more, so nothing pays the fee of
 /// the move that removes its lapsed operator. With no outpoint named the key whose turn it is
 /// records nothing and says why. With one named (its own, confirmed) the removal it records
