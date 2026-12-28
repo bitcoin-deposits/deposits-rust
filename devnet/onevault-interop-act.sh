@@ -176,7 +176,8 @@ if [ "$RESTARTS" = 1 ]; then
   # and m1, m2 and m3 will sign none of the rotation's rungs: s1 and the Rust key are two of the three it needs
   withhold m1 m2 m3
 fi
-if [ "$RESTARTS" = 1 ]; then mine "$((SUCCESSION - 6))"; pace slow; else mine "$SUCCESSION"; fi   # key_notice_blocks is 144 too
+# key_notice_blocks is 144 too; with a ticker and a restart ahead, its last blocks come slowly
+if [ "$RESTARTS" = 1 ] && [ "$EVERY0" -gt 0 ]; then mine "$((SUCCESSION - 6))"; pace slow; else mine "$SUCCESSION"; fi
 QSEQ=$((STAGED + 1))
 rotated() { [ -n "$(relay_update "$QSEQ" 12)" ]; }
 check "once the notice has run the Rust node records its QuorumBegin (sequence $QSEQ)" wait_for "$(( $(blocks 12) + 240 ))" rotated

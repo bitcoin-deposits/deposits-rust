@@ -30,6 +30,8 @@ stage2() { okp "$(CLD_CTL_TIMEOUT=120 cld_ctl "$1" "(:add-member :ledger \"$L\" 
 vin_of() { txj "$1" | jq_ "print(len(t['vin']), ' '.join('%s:%d' % (i['txid'], i['vout']) for i in t['vin']))"; }
 wit1() { txj "$1" | jq_ "w=t['vin'][1]['txinwitness']; print(len(w), ' '.join(str(len(x)//2) for x in w))"; }   # input 1's witness: items, and their sizes
 node_logged() { grep -aq "$2" "$(cld_dir "$1")/node.log"; }
+# by_blocks N COND...: COND comes true within N blocks, each given its time (mined here when no ticker mines)
+by_blocks() { local n=$1 i; shift; for i in $(seq 1 "$n"); do wait_for 25 "$@" && return 0; mine 1; done; wait_for 25 "$@"; }
 vacant_on() { local n; for n in "$@"; do [ "$(lf "$n" :VACANT)" = T ] || return 1; done; }
 
 step "j  a second ledger: s2 operates it, the Rust key a member; only m1 and m3 can be drawn to succeed it"
@@ -96,7 +98,7 @@ check "it pays 100000 sats to a funding offer's address and is credited" pay_in 
 SEQ0=$(lf s2 :SEQ)
 check "the Rust node holds that credit (sequence $SEQ0)" wait_for 60 rust_follows "$SEQ0"
 check "s2 publishes a conflicting update at its tip sequence" okp "$(cld_ctl s2 "(:equivocate :ledger \"$L\")")"
-check "the ledger is vacant on m1, m2, m3 and s1" wait_for "$(( $(blocks 12) + 240 ))" vacant_on m1 m2 m3 s1
+check "the ledger is vacant on m1, m2, m3 and s1" by_blocks 12 vacant_on m1 m2 m3 s1
 U=$(relay_update "$SEQ0" 120); need "$U" "the QuorumRemoval (type 120) at seq $SEQ0 on the relay"
 echo "   QuorumRemoval at seq $SEQ0 cosigned by: $(cosigners "$U" | cut -c1-8 | xargs)"
 MOVE=$(wait_for 240 spender "$K0" 0 && spender "$K0" 0); need "$MOVE" "the removal's move"
@@ -119,7 +121,7 @@ rust_removed() { rust_logged "removal recorded on ${L:0:16}… at seq $1"; }
 
 step "m  the drawn key takes the seat and signs twice: its removal takes a splice-in, which the Rust key brings"
 SEAT=$((SEQ0 + 1))
-check "final_depth blocks past the move, a candidate is drawn and takes the seat (sequence $SEAT)" wait_for "$(( $(blocks $((2 * DEPTH + 2))) + 120 ))" drawn_at "$SEAT"
+check "final_depth blocks past the move, a candidate is drawn and takes the seat (sequence $SEAT)" by_blocks "$((2 * DEPTH + 4))" drawn_at "$SEAT"
 need "$WHO" "the seated key"; W1=$WHO; echo "   round 1 draws $W1"
 check "the Rust node took the seat into its replica" wait_for 60 rust_follows "$SEAT"
 check "$W1, seated, stages a key and then signs a second update at that sequence" twice "$W1"
@@ -128,7 +130,7 @@ BAD=$((SEAT + 1))
 no_outpoint() { rust_logged "removal on ${L:0:16}… not recorded: .*it needs a splice-in, and we were named no outpoint" \
                 || node_logged m2 "removal on ${L:0:8} not recorded: .*it needs a splice-in, and we were named no outpoint" \
                 || node_logged s1 "removal on ${L:0:8} not recorded: .*it needs a splice-in, and we were named no outpoint"; }
-check "the vault cannot pay the removal's fee, and a key whose turn came recorded nothing for want of a splice-in" wait_for "$(( $(blocks 12) + 180 ))" no_outpoint
+check "the vault cannot pay the removal's fee, and a key whose turn came recorded nothing for want of a splice-in" by_blocks 12 no_outpoint
 check "no removal is recorded" eval '! removal_at "$BAD"'
 NAMED=$(rust_cli quorum removal-splice "$L" --splice "$RTX:$RV")
 check "the Rust key is named an outpoint of its own ($SPLICE_SATS sats, P2WPKH)" bash -c 'case "$1" in *"Splice-in named for a removal"*) exit 0;; *) echo "      $1" >&2; exit 1;; esac' _ "$NAMED"
@@ -136,7 +138,7 @@ if [ "$RESTARTS" = 1 ]; then
   crash_rust
   check "the Rust node, killed with its outpoint named and the removal not yet recorded, restarts" start_rust
 fi
-check "the Rust key records the removal of $W1 (sequence $BAD)" wait_for "$(( $(blocks 12) + 240 ))" rust_removed "$BAD"
+check "the Rust key records the removal of $W1 (sequence $BAD)" by_blocks 14 rust_removed "$BAD"
 U=$(relay_update "$BAD" 120); need "$U" "the QuorumRemoval (type 120) at seq $BAD on the relay"
 echo "   QuorumRemoval at seq $BAD cosigned by: $(cosigners "$U" | cut -c1-8 | xargs)"
 check "the Rust node says it took the splice-in named for it" rust_logged "removal on ${L:0:16}… takes the splice-in of $SPLICE_SATS sats named for it"
@@ -156,7 +158,7 @@ check "the Rust replica's tip is its own removal" wait_for 60 eval '[ "$(rust_ti
 
 step "n  the other candidate takes the seat and signs twice: m2 brings the splice-in, and the Rust key verifies its witness"
 SEAT=$((BAD + 1))
-check "the next round draws the candidate left and it takes the seat (sequence $SEAT)" wait_for "$(( $(blocks $((2 * DEPTH + 2))) + 120 ))" drawn_at "$SEAT"
+check "the next round draws the candidate left and it takes the seat (sequence $SEAT)" by_blocks "$((2 * DEPTH + 4))" drawn_at "$SEAT"
 need "$WHO" "the seated key"; W2=$WHO; echo "   the next round draws $W2"
 check "it is not the key just removed" [ "$W2" != "$W1" ]
 check "the Rust node took the seat into its replica" wait_for 60 rust_follows "$SEAT"
@@ -169,7 +171,7 @@ if [ "$RESTARTS" = 1 ]; then
   check "m2, killed with its outpoint named and the removal not yet recorded, restarts" start_cld m2
 fi
 m2_removed() { node_logged m2 "removal recorded on ${L:0:8} at seq $BAD"; }
-check "m2 records the removal of $W2 (sequence $BAD)" wait_for "$(( $(blocks 12) + 300 ))" m2_removed
+check "m2 records the removal of $W2 (sequence $BAD)" by_blocks 14 m2_removed
 U=$(relay_update "$BAD" 120); need "$U" "the QuorumRemoval (type 120) at seq $BAD on the relay"
 echo "   QuorumRemoval at seq $BAD cosigned by: $(cosigners "$U" | cut -c1-8 | xargs)"
 check "the three keys left signed the record: m2, s1 and the Rust key, which verified m2's witness" eq "$(cosigners "$U" | sort | xargs)" "$(printf '%s\n' "$RPK" "${PK[m2]}" "${PK[s1]}" | sort | xargs)"
