@@ -842,6 +842,32 @@ mod tests {
         );
     }
 
+    /// §6: a splice-in is spent whole. What it holds beyond the shortfall stays where the
+    /// formulas put it, and one on a removal that needs none is no ground to refuse.
+    #[test]
+    fn a_splice_in_beyond_the_shortfall_stays_in_the_move() {
+        let fee = |splice: bool| move |i: usize, n: usize| removal_fee(5, 2, splice, None, i, n);
+        // the operator stays, and its collateral pays the fee without help: the splice-in's
+        // 5000 sats, less the 136 sats its own input costs, are collateral
+        let alone =
+            removal_plan(RemovalCase::Stays, 39_000, 0, 0, 30_000_000, &fee(false), &[], 0).unwrap();
+        let with =
+            removal_plan(RemovalCase::Stays, 39_000, 5_000, 0, 30_000_000, &fee(true), &[], 0).unwrap();
+        assert_eq!(with.reserves_msats, alone.reserves_msats);
+        assert_eq!(with.collateral_msats, alone.collateral_msats + 1000 * (5_000 - 2 * 68));
+        // a vacant ledger with no stake: the fee is the shortfall, and the rest is reserves
+        let f0 = removal_fee(5, 2, true, None, 0, 0);
+        let p = removal_plan(RemovalCase::Vacant, 10_000, 5_000, 10_000_000, 10_000_000, &fee(true), &[], 0)
+            .unwrap();
+        assert_eq!((p.reserves_msats, p.collateral_msats), (1000 * (15_000 - f0), 0));
+        assert_eq!(p.rungs[0].next_vault, 15_000 - f0);
+        // the operator is removed for absence: the rest returns with its stake
+        let p = removal_plan(RemovalCase::Absent, 10_000, 5_000, 10_000_000, 10_000_000, &fee(true), &[], 0)
+            .unwrap();
+        assert_eq!(p.rungs[0].next_vault, 10_000);
+        assert_eq!(p.rungs[0].stakes, vec![5_000 - removal_fee(5, 2, true, None, 0, 1)]);
+    }
+
     #[test]
     fn a_stake_splits_with_the_remainder_first() {
         // V = 39000 sats, nothing owed, five keys, feerate 2, five voters
