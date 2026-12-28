@@ -947,6 +947,8 @@ mod wallet_proof_tests;
 #[cfg(test)]
 mod wallet_verify_tests;
 #[cfg(test)]
+mod daemon_request_tests;
+#[cfg(test)]
 mod rule_break_tests;
 #[cfg(test)]
 mod fork_point_read_tests;

@@ -870,6 +870,11 @@ pub async fn send_daemon_request(
         .build()
         .await?;
 
+    // The daemon answers with the key we ask with. A ledger's request reaches every node that
+    // follows the ledger, and its id is public: another node's "unknown action" (an operator
+    // of another implementation, asked for an action that is our daemon's own), or anyone's
+    // "done", was taken for the daemon's answer.
+    transport.expect_responders(ledger_id, vec![transport.nostr_pubkey()], true);
     let event_id = transport
         .send_ledger_request(ledger_id, action, params)
         .await?;
