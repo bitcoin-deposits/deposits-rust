@@ -468,20 +468,21 @@ pub fn due_exits_cost(state: &crate::types::LedgerState, height: u32, cutoff: Op
         .sum()
 }
 
-/// DEP-20 §3 Amounts: the new collateral bears only its share of the vault's part of the
-/// rotation fee (`fee_sats`: the fee less what the exits paid themselves):
-/// floor(old_collateral × (V − F_v) × 1000 / (old_reserves + old_collateral)).
+/// DEP-20 §3 Amounts: collateral bears all of `fee_sats`, the vault's part of the rotation fee
+/// (the fee less what the exits paid themselves), and whatever a higher rung of the last rotation
+/// took (DEP-03 §Fee ladder): it is what the vault holds past the reserves,
+/// 1000 × (V − F_v) − old_reserves. Reserves fall only by the exits paid out of them (DEP-05).
+/// Zero where the vault no longer covers the reserves.
 pub fn rotation_collateral(
     state: &crate::types::LedgerState,
     vault_sats: u64,
     fee_sats: u64,
 ) -> u64 {
-    let old = state.reserves_amount as u128 + state.collateral_amount as u128;
-    if old == 0 {
+    if state.reserves_amount as u128 + state.collateral_amount as u128 == 0 {
         return 0;
     }
-    (state.collateral_amount as u128 * (vault_sats.saturating_sub(fee_sats)) as u128 * 1000 / old)
-        as u64
+    (1000 * vault_sats.saturating_sub(fee_sats) as u128)
+        .saturating_sub(state.reserves_amount as u128) as u64
 }
 
 /// Of published rotation candidates (transaction hex, e.g. Kind 9107 contents), the one

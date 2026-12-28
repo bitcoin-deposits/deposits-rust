@@ -1118,6 +1118,11 @@ fn cosigners_of_operator(
                 operator = new_custodian;
                 seats = quorum.clone();
             }
+            // DEP-23 §8.4: the drawn key takes the seat, and inherits the quorum in force.
+            Ok(LedgerOperation::OperatorSeat { .. }) => {
+                operator = u.operator_id;
+                seats = quorum.clone();
+            }
             _ => {}
         }
     }

@@ -40,6 +40,8 @@ update_height 5000
 tip 4985 exit_cutoff
 tip 5200 exit_cutoff
 case collateral
-reserves 30000000 collateral 20000000 vault 50000 fee 1000 new_collateral 19600000
-reserves 15600000 collateral 23400000 vault 39000 fee 380 new_collateral 23172000
-reserves 12345678 collateral 7654321 vault 19999 fee 777 new_collateral 7356568
+# DEP-20 §3 Amounts: 1000 × (vault − fee) − reserves.  The last row's vault came from a higher rung.
+reserves 30000000 collateral 20000000 vault 50000 fee 1000 new_collateral 19000000
+reserves 15600000 collateral 23400000 vault 39000 fee 380 new_collateral 23020000
+reserves 12345678 collateral 7654321 vault 19999 fee 777 new_collateral 6876322
+reserves 30000000 collateral 9000000 vault 38000 fee 1000 new_collateral 7000000

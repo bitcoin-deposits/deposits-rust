@@ -22,11 +22,10 @@ use deposits_protocol::types::SignedLedgerUpdate;
 use crate::ruleset;
 use crate::tapscript_reserves::TapscriptReservesBuilder;
 
-/// The ruleset a `QuorumBegin` without a `protocol_version` was written under
-/// is `legacy` in the reference; cl-deposits defaults to `cltv-offset-v2`
-/// there. Both implementations write the field, so the default is unreachable
-/// in practice.
-const DEFAULT_RULESET: &str = "cltv-offset-v2";
+/// The ruleset that builds the vault of a `QuorumBegin` without a `protocol_version`: the
+/// current one, as cl-deposits reads it (`migration-vault-spk`). Both implementations write
+/// the field on what they record; the shared vectors hold records without it.
+const DEFAULT_RULESET: &str = deposits_protocol::onevault::RULESET;
 
 /// `LedgerOperation` discriminant of `QuorumBegin`.
 pub const QUORUM_BEGIN: u8 = 12;
