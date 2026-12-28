@@ -370,18 +370,11 @@ impl Node {
                 );
             }
 
-            // Validate fee against deposit's transfer fee schedule (all in msats)
-            let expected_fee = deposit.transfer_fees.calculate_fee(amount_msats);
-            if fee_msats != expected_fee {
-                return (
-                    false,
-                    None,
-                    Some(format!(
-                    "Fee mismatch: expected {} msats (fixed={} + {}bps on {} msats), got {} msats",
-                    expected_fee, deposit.transfer_fees.fixed_msats,
-                    deposit.transfer_fees.rate_bps, amount_msats, fee_msats
-                )),
-                );
+            // DEP-07: the lock's fee is the most the transfer may cost its sender. Whether it
+            // is enough is this operator's policy: below the deposit's schedule the lock is
+            // not taken (all in msats).
+            if let Some(why) = lock_fee_refusal(&deposit.transfer_fees, amount_msats, fee_msats) {
+                return (false, None, Some(why));
             }
 
             // Check sufficient balance
@@ -692,6 +685,48 @@ impl Node {
 /// will be stamped at; the ledger's last update only when the tip is unknown.
 pub(crate) fn transfer_bound_height(tip: Option<u32>, last_update: Option<u32>) -> u32 {
     tip.filter(|h| *h > 0).or(last_update).unwrap_or(0)
+}
+
+/// `None`, or why this operator does not take a TransferLock of `amount_msats` declaring
+/// `fee_msats` on a deposit with `schedule` (DEP-07 §Transfer Fees): the fee is below what the
+/// schedule asks. A fee above it is the sender's to offer: the lock declares the most the
+/// transfer may cost, and a TransferComplete collects at most that. Operator policy, not a rule
+/// of the ledger: a cosigner checks only what is collected against what was declared.
+pub(crate) fn lock_fee_refusal(
+    schedule: &deposits_core::TransferFeeSchedule,
+    amount_msats: u64,
+    fee_msats: u64,
+) -> Option<String> {
+    let asked = schedule.calculate_fee(amount_msats);
+    (fee_msats < asked).then(|| {
+        format!(
+            "Fee mismatch: expected at least {} msats (fixed={} + {}bps on {} msats), got {} msats",
+            asked, schedule.fixed_msats, schedule.rate_bps, amount_msats, fee_msats
+        )
+    })
+}
+
+#[cfg(test)]
+mod lock_fee_tests {
+    use super::lock_fee_refusal;
+    use deposits_core::TransferFeeSchedule;
+
+    #[test]
+    fn a_lock_is_taken_at_its_schedule_or_above_and_refused_below() {
+        // 2 msats and 20 bps of 10000 msats: 22 msats
+        let schedule = TransferFeeSchedule::new(2, 20);
+        assert_eq!(lock_fee_refusal(&schedule, 10_000, 22), None);
+        assert_eq!(
+            lock_fee_refusal(&schedule, 10_000, 23),
+            None,
+            "a fee above the schedule is the most the sender will pay, not a mismatch"
+        );
+        assert_eq!(lock_fee_refusal(&schedule, 10_000, 1_000_000), None);
+        let why = lock_fee_refusal(&schedule, 10_000, 21).expect("a fee below the schedule");
+        assert!(why.contains("at least 22 msats") && why.contains("got 21 msats"), "{why}");
+        assert!(lock_fee_refusal(&schedule, 10_000, 0).is_some());
+        assert_eq!(lock_fee_refusal(&TransferFeeSchedule::new(0, 0), 10_000, 0), None);
+    }
 }
 
 #[cfg(test)]

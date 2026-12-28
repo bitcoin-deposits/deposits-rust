@@ -132,8 +132,8 @@ BAL0=$(lf m1 :OBLIGATIONS)
 check "w1 pays 100000 sats to a funding offer of the Rust operator's and is credited" pay_in "w1-$RUN" "$D1" 100000
 credited() { [ "$(lf m1 :OBLIGATIONS)" = "$((BAL0 + 100000000))" ]; }
 check "m1 holds the credit: the ledger owes 100000000 msat more" wait_for 60 credited
-# DEP-09 "Fee Validation": the fee is the deposit's schedule's, exactly (DEP-07's default here,
-# 2 msat + 20 bps), and the Rust operator refuses a lock that declares another
+# DEP-07: the fee a lock declares is the most the transfer may cost its sender, and the Rust
+# operator refuses one below the deposit's schedule (DEP-07's default here, 2 msat + 20 bps)
 T0=$("$W" "w1-$RUN" "$L" transfer "$D1" "$D2" 50000000 "$(bcli getblockcount)" 0 --again 7)
 check "the Rust operator refuses a transfer that declares no fee" bash -c 'case "$1" in *"Fee mismatch"*) exit 0;; *) echo "      $1" >&2; exit 1;; esac' _ "$T0"
 T=$("$W" "w1-$RUN" "$L" transfer "$D1" "$D2" 50000000 "$(bcli getblockcount)" 100002)
