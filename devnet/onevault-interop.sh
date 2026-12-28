@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # devnet/onevault-interop.sh — a deposits-node (this repository) as a vault key of a ledger that
-# a cl-deposits node operates, on cl-deposits' one-vault (DEP-23) regtest devnet.
+# a cl-deposits node operates, on cl-deposits' one-vault (DEP-23) devnet.
 #
-# The devnet is cl-deposits' `devnet/onevault.sh up --esplora` (bitcoind regtest, a NIP-01 relay,
+# The devnet is cl-deposits' `devnet/onevault.sh up --esplora` (bitcoind, a NIP-01 relay,
 # seven cl nodes: op, m1 m2 m3, s1 s2, n1); it must be up.  This script starts one deposits-node
 # beside it ("rust1"), has `op` seat it as a standby in the place of s2, and carries the ledger
 # through a first QuorumBegin, a rotation and the removal of an equivocating operator (recorded by
@@ -16,6 +16,10 @@
 #   RUST_ADMIN_PORT  rust1's admin port (default 8997)        KEEP=1 leaves rust1 running
 #   MUTE="m3 s1"     the cl keys silenced for the run (MUTE="" for none)
 #   CHECK_ERR=FILE   what a failed check wrote to its standard error is appended to FILE
+#   OV_NET, OV_BLOCK_EVERY   as the devnet was started (cl-deposits' devnet/onevault-env.sh):
+#                    regtest or a private signet, and whether a ticker mines.  With a ticker this
+#                    script mines nothing: every `mine N` below waits for N blocks to arrive, and
+#                    what is read after a broadcast is read in the mempool or in a block.
 #   ACT=1            the Rust key acts on its own: it is seated as a member (m3 a standby), and
 #                    after the rotation devnet/onevault-interop-act.sh runs in place of step d:
 #                    the Rust key records the removal, and takes the seat when it is drawn
@@ -29,6 +33,11 @@ source "$CLD_SRC/devnet/onevault-env.sh"
 BIN="${DEPOSITS_NODE:-${CARGO_TARGET_DIR:-$HERE/target}/debug/deposits-node}"
 [ -x "$BIN" ] || { echo "no deposits-node at $BIN: cargo build -p deposits-node, or set DEPOSITS_NODE" >&2; exit 2; }
 RDIR="$CLD_ROOT/rust1"; RPORT="${RUST_ADMIN_PORT:-8997}"; RUN=$(date +%s)
+NET=$CLD_CHAIN; EVERY=${OV_BLOCK_EVERY:-0}
+# final_depth (DEP-23 §1) and the depth of a credit (DEP-03): 1 on regtest, 3 on a test network
+DEPTH=3; [ "$NET" = regtest ] && DEPTH=1
+# blocks N: the seconds N blocks are given to arrive (three times their interval, and a minute)
+blocks() { echo $(( $1 * EVERY * 3 + 60 )); }
 MUTE="${MUTE-m3 s1}"
 CL_KEYS=(m1 m2 m3 s1); CHECKS=0; FAILS=0; ACT="${ACT:-0}"
 # the seat each key is staged in: 0 a member, 1 a standby
@@ -50,25 +59,32 @@ tip()   { sx "$(cld_ctl "$1" "(:tip :ledger \"$L\")")" ":TIP"; }
 txj()   { bcli getrawtransaction "$1" true; }
 jq_()   { python3 -c "import json,sys; t=json.load(sys.stdin); $1"; }
 vout_of() { txj "$1" | jq_ "print([o['n'] for o in t['vout'] if o['scriptPubKey'].get('address')=='$2'][0])"; }
+# spender TXID VOUT: the transaction that spends it, in the mempool or (a block may have come
+# since the broadcast) in the chain, as the Esplora shim indexed it
 spender() { local t; for t in $(bcli getrawmempool | jq_ "print(' '.join(t))"); do
-              txj "$t" | jq_ "sys.exit(0 if any(i.get('txid')=='$1' and i['vout']==$2 for i in t['vin']) else 1)" && { echo "$t"; return 0; }; done; return 1; }
+              txj "$t" | jq_ "sys.exit(0 if any(i.get('txid')=='$1' and i['vout']==$2 for i in t['vin']) else 1)" && { echo "$t"; return 0; }; done
+            t=$(curl -sf "$ESPLORA_URL/tx/$1/outspend/$2" | jq_ "print(t.get('txid') or '')") && [ -n "$t" ] && echo "$t"; }
+# in_block TXID: it has a confirmation
+in_block() { [ "$(txj "$1" | jq_ "print(t.get('confirmations', 0) >= 1)")" = True ]; }
+# confirm TXID: mine its block, or with a ticker wait for the block that takes it
+confirm() { if [ "$EVERY" -gt 0 ]; then wait_for "$(blocks 2)" in_block "$1"; else mine 1; fi; }
 own_ledger() { local l; l=$(cld_ctl "$1" "(:info)" | grep -oE '\(:ID "[0-9a-f]{64}" :OWNED T' | head -1 | grep -oE '[0-9a-f]{64}')
                [ -n "$l" ] || l=$(sx "$(cld_ctl "$1" "(:open-ledger :reserves-id \"genesis:$1\")")" ":LEDGER"); echo "$l"; }
 stage() { okp "$(CLD_CTL_TIMEOUT=120 cld_ctl op "(:add-member :ledger \"$L\" :member \"$1\" :member-ledger \"$2\" :role $3 :succession-max-msat 100000000000)")"; }
 W="$CLD_SRC/devnet/cld-wallet.sh"
-pay_in() {   # pay_in WALLET DEPOSIT SATS — a funding offer, an on-chain payment, a block, the credit
+pay_in() {   # pay_in WALLET DEPOSIT SATS — a funding offer, an on-chain payment, DEPTH blocks, the credit
   local o a id tx v
   o=$("$W" "$1" "$L" offer $(( $3 * 2 ))); a=$(sx "$o" ":FUNDING-ADDRESS"); id=$(printf '%s' "$o" | grep -oE 'offer_id\\":\\"[0-9a-f]{64}' | grep -oE '[0-9a-f]{64}')
   [ -n "$a" ] && [ -n "$id" ] || { echo "      no offer: $o" >&2; return 1; }
-  tx=$(wcli sendtoaddress "$a" "$(python3 -c "print('%.8f' % ($3/1e8))")") && mine 1 && v=$(vout_of "$tx" "$a") || return 1
+  tx=$(wcli sendtoaddress "$a" "$(python3 -c "print('%.8f' % ($3/1e8))")") && mine "$DEPTH" && v=$(vout_of "$tx" "$a") || return 1
   # the operator may not have seen the block yet ("not yet: ... 0 of 1 confirmations"): ask again
-  local r i; for i in $(seq 1 20); do r=$("$W" "$1" "$L" complete-offer "$id" "$tx" "$v"); case "$r" in *"not yet"*) sleep 2;; *) break;; esac; done
+  local r i; for i in $(seq 1 30); do r=$("$W" "$1" "$L" complete-offer "$id" "$tx" "$v"); case "$r" in *"not yet"*) sleep 2;; *) break;; esac; done
   okp "$r"
 }
 
 # --- the Rust node ------------------------------------------------------------------------------
-RENV=(LIGHTNING_BACKEND=none CHAIN_BACKEND=bitcoind "BITCOIND_RPC_URL=http://127.0.0.1:$BITCOIN_RPC_PORT" "BITCOIND_COOKIE_FILE=$BITCOIN_DATADIR/regtest/.cookie")
-rust_cli() { env "${RENV[@]}" RUST_LOG=error "$BIN" "$@" --network regtest --esplora "$ESPLORA_URL" --relay "$RELAY_URL" --data-dir "$RDIR" 2>&1 | sed 's/\x1b\[[0-9;]*m//g'; }
+RENV=(LIGHTNING_BACKEND=none CHAIN_BACKEND=bitcoind "BITCOIND_RPC_URL=http://127.0.0.1:$BITCOIN_RPC_PORT" "BITCOIND_COOKIE_FILE=$BITCOIN_DATADIR/$NET/.cookie")
+rust_cli() { env "${RENV[@]}" RUST_LOG=error "$BIN" "$@" --network "$NET" --esplora "$ESPLORA_URL" --relay "$RELAY_URL" --data-dir "$RDIR" 2>&1 | sed 's/\x1b\[[0-9;]*m//g'; }
 # the Rust node's replica of ledger L is a file, one update a line: it holds sequence N
 rust_follows() { [ "$(grep -c '^{"type":"Update"' "$RDIR/wallet/ledgers/$L.jsonl" 2>/dev/null || echo 0)" -gt "$1" ]; }
 # the Rust replica's tip: its sequence and who recorded it
@@ -79,7 +95,7 @@ start_rust() {
   rust_running && return 0
   (echo >/dev/tcp/127.0.0.1/$RPORT) 2>/dev/null && { echo "rust1's admin port $RPORT is taken" >&2; return 1; }
   mkdir -p "$RDIR"; [ -f "$RDIR/seed.hex" ] || head -c 32 /dev/urandom | xxd -p -c 64 >"$RDIR/seed.hex"
-  ( cd "$RDIR" && env "${RENV[@]}" ${RUST_EXTRA_ENV:-} setsid -f bash -c 'echo $$ >"$0"; exec "$@"' "$RDIR/rust.pid" "$BIN" run --network regtest \
+  ( cd "$RDIR" && env "${RENV[@]}" ${RUST_EXTRA_ENV:-} setsid -f bash -c 'echo $$ >"$0"; exec "$@"' "$RDIR/rust.pid" "$BIN" run --network "$NET" \
       --relay "$RELAY_URL" --esplora "$ESPLORA_URL" --data-dir "$RDIR" --seed-file "$RDIR/seed.hex" --name rust1 --admin-bind "127.0.0.1:$RPORT" >>"$RDIR/node.log" 2>&1 </dev/null )
   local i; for i in $(seq 1 120); do (echo >/dev/tcp/127.0.0.1/$RPORT) 2>/dev/null && return 0; sleep 1; done; return 1
 }
@@ -141,7 +157,7 @@ for n in "${CL_KEYS[@]}"; do check "op stages $n as a $(word "$n")" stage "${PK[
 check "op stages the Rust key as a $(word rust1): it answered consent_request" stage "$RPK" "$RL" "$(role rust1)"
 check "the Rust node recorded a QuorumJoin (type 46) on its own ledger" bash -c "$(declare -f rust_log); RDIR='$RDIR'; rust_log | grep -q 'Consent granted: recorded QuorumJoin for operator ${PK[op]:0:16}'"
 PREP=$(cld_ctl op "(:prepare-quorum :ledger \"$L\")"); VAULT=$(sx "$PREP" ":ADDRESS"); need "$VAULT" "the vault's address: $PREP"
-FTX=$(wcli sendtoaddress "$VAULT" 0.5); mine 3; FV=$(vout_of "$FTX" "$VAULT"); need "$FV" "the funding output"
+FTX=$(wcli sendtoaddress "$VAULT" 0.5); mine "$(( DEPTH > 3 ? DEPTH : 3 ))"; FV=$(vout_of "$FTX" "$VAULT"); need "$FV" "the funding output"
 echo "   vault $VAULT funded by $FTX:$FV"
 for n in $MUTE; do check "$n is muted for the run (it answers no request)" okp "$(cld_ctl "$n" "(:adversary :set :mute t)")"; done
 QB=$(CLD_CTL_TIMEOUT=180 cld_ctl op "(:begin-quorum :ledger \"$L\" :txid \"$FTX\" :vout $FV :sats 20000000 :collateral-sats 30000000)")
@@ -176,7 +192,7 @@ check "op records its QuorumBegin and the rungs are signed" [ -n "$R0" -a "$R0" 
 need "$([ "$R0" != NIL ] && echo "$R0")" "rung 0: $QB"
 U=$(relay_update "$QSEQ")
 check "the rotating QuorumBegin carries the Rust key's cosignature" cosigned_by "$U" "$RPK"
-check "rung 0 is in the mempool" eq "$(spender "$FTX" "$FV")" "$R0"
+check "rung 0 is broadcast: it spends the funded vault, in the mempool or a block" eq "$(spender "$FTX" "$FV")" "$R0"
 RX=$(python3 -c "import sys; print(bytes.fromhex('$RPK')[1:].hex())")
 # the witness of a vault spend: a signature or an empty item per key, k_{N-1} down to k_0, then script and control block
 witness_signers() { txj "$1" | jq_ "
@@ -185,8 +201,8 @@ w=t['vin'][0]['txinwitness']; keys=re.findall('20([0-9a-f]{64})(?:ac|ba)', w[-2]
 print(' '.join(k for k, s in zip(reversed(keys), w[:-2]) if s))"; }
 echo "   rung 0 signed by: $(witness_signers "$R0" | tr ' ' '\n' | cut -c1-8 | xargs)"
 check "rung 0's witness holds the Rust key's signature (bitcoind accepted it)" bash -c "echo '$(witness_signers "$R0")' | grep -q '$RX'"
-mine 1
-check "rung 0 confirms, spending the funded vault" eq "$(txj "$R0" | jq_ "print(t.get('confirmations'), t['vin'][0]['txid'], t['vin'][0]['vout'])")" "1 $FTX $FV"
+confirm "$R0"
+check "rung 0 confirms, spending the funded vault" eq "$(txj "$R0" | jq_ "print(t.get('confirmations', 0) >= 1, t['vin'][0]['txid'], t['vin'][0]['vout'])")" "True $FTX $FV"
 check "it pays w2's exit" [ "$(txj "$R0" | jq_ "print(sum(round(o['value']*1e8) for o in t['vout'] if o['scriptPubKey'].get('address')=='$EXIT_ADDR'))")" -gt 49000 ]
 VAULT2=$(txj "$R0" | jq_ "print(t['vout'][0]['scriptPubKey']['address'])")
 check "op names rung 0's first output as the vault" eq "$(lf op :RESERVES-ID)" "$VAULT2"
@@ -226,8 +242,8 @@ MOVE=$(wait_for 60 spender "$R0" 0 && spender "$R0" 0); need "$MOVE" "the remova
 echo "   move $MOVE signed by: $(witness_signers "$MOVE" | tr ' ' '\n' | cut -c1-8 | xargs)"
 check "the move's witness holds the Rust key's signature (bitcoind accepted it)" bash -c "echo '$(witness_signers "$MOVE")' | grep -q '$RX'"
 check "three keys signed it, m3 and s1 not among them" eq "$(witness_signers "$MOVE" | wc -w) $(witness_signers "$MOVE" | tr ' ' '\n' | grep -cE "^(${PK[m3]:2}|${PK[s1]:2})$")" "3 0"
-mine 1
-check "the move confirms, spending the rotated vault" eq "$(txj "$MOVE" | jq_ "print(t.get('confirmations'), t['vin'][0]['txid'], t['vin'][0]['vout'])")" "1 $R0 0"
+confirm "$MOVE"
+check "the move confirms, spending the rotated vault" eq "$(txj "$MOVE" | jq_ "print(t.get('confirmations', 0) >= 1, t['vin'][0]['txid'], t['vin'][0]['vout'])")" "True $R0 0"
 check "it pays the next vault, five stakes and the anchor" eq "$(txj "$MOVE" | jq_ "print(len(t['vout']), t['vout'][-1]['scriptPubKey']['type'])")" "7 nulldata"
 VAULT3=$(txj "$MOVE" | jq_ "print(t['vout'][0]['scriptPubKey']['address'])")
 check "m1 and m2 name the move's first output as the vault" eq "$(lf m1 :RESERVES-ID) $(lf m2 :RESERVES-ID)" "$VAULT3 $VAULT3"

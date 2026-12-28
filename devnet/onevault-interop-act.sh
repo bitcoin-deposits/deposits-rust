@@ -73,19 +73,19 @@ else
   check "the Rust node took $REC's record into its replica in place of op's update" wait_for 60 rust_logged "${L:0:16}…\] took the vault.s record at seq $SEQ0"
 fi
 check "three keys signed it, the Rust key among them, m3 and s1 not" eq "$(witness_signers "$MOVE" | wc -w) $(witness_signers "$MOVE" | tr ' ' '\n' | grep -c "^$RX$") $(witness_signers "$MOVE" | tr ' ' '\n' | grep -cE "^(${PK[m3]:2}|${PK[s1]:2})$")" "3 1 0"
-mine 1
-check "the move confirms, spending the rotated vault" eq "$(txj "$MOVE" | jq_ "print(t.get('confirmations'), t['vin'][0]['txid'], t['vin'][0]['vout'])")" "1 $R0 0"
+confirm "$MOVE"
+check "the move confirms, spending the rotated vault" eq "$(txj "$MOVE" | jq_ "print(t.get('confirmations', 0) >= 1, t['vin'][0]['txid'], t['vin'][0]['vout'])")" "True $R0 0"
 check "it pays the next vault, five stakes and the anchor" eq "$(txj "$MOVE" | jq_ "print(len(t['vout']), t['vout'][-1]['scriptPubKey']['type'])")" "7 nulldata"
 VAULT3=$(txj "$MOVE" | jq_ "print(t['vout'][0]['scriptPubKey']['address'])")
 check "m1 and m2 name the move's first output as the vault" eq "$(lf m1 :RESERVES-ID) $(lf m2 :RESERVES-ID)" "$VAULT3 $VAULT3"
 
 step "e  the succession: the key each round's block draws takes the seat, until it is the Rust key"
-# D_1 is the move's height + final_depth (1 on regtest), read when it is final_depth deep.  The
+# D_1 is the move's height + final_depth ($DEPTH on $NET), read when it is final_depth deep.  The
 # candidates are the members that named a succession_max: m1, m2 and the Rust key.
 SEAT=$((SEQ0 + 1)); ROUND=1; WHO=""
 seat_on_relay() { [ -n "$(relay_update "$SEAT" 121)" ]; }
 for ROUND in 1 2 3 4; do
-  for i in 1 2 3 4; do wait_for 20 seat_on_relay && break; mine 1; done
+  for i in $(seq 1 $((2 * DEPTH + 2))); do wait_for 20 seat_on_relay && break; mine 1; done
   seat_on_relay || break
   U=$(relay_update "$SEAT" 121)
   if rust_logged "we took the seat of ${L:0:16}… in round $ROUND .*at seq $SEAT"; then WHO=rust1; break; fi
@@ -126,7 +126,7 @@ for n in m1 m2 n1; do check "$n holds the ledger at sequence $STAGED with five s
 
 step "g  the first rotation: the Rust key splices in its collateral and rotates the vault away from its own key"
 RADDR=$(bcli deriveaddresses "$(bcli getdescriptorinfo "wpkh($RPK)" | jq_ "print(t['descriptor'])")" | jq_ "print(t[0])"); need "$RADDR" "the Rust key's own address"
-STX=$(wcli sendtoaddress "$RADDR" 0.05); mine 1; SV=$(vout_of "$STX" "$RADDR"); need "$SV" "the splice-in output"
+STX=$(wcli sendtoaddress "$RADDR" 0.05); mine "$DEPTH"; SV=$(vout_of "$STX" "$RADDR"); need "$SV" "the splice-in output"
 echo "   splice-in $STX:$SV (5000000 sats at $RADDR), 2000000 of it collateral"
 FR=$(rust_cli quorum first-rotation "$L" --splice "$STX:$SV" --collateral-sats 2000000)
 check "the splice-in is named; the rotation is not due before the new key's notice has run" bash -c "echo '$FR' | grep -q 'Due now: false'"
@@ -146,8 +146,8 @@ echo "   rung 0 $R1 signed by: $(witness_signers "$R1" | tr ' ' '\n' | cut -c1-8
 check "the Rust node gathered the rungs' signatures and broadcast rung 0" rust_logged "rotation on ${L:0:16}… (seq $QSEQ): its move is signed by [3-5] keys and broadcast"
 check "T = 3 keys of the old vault signed rung 0 (bitcoind accepted it)" eq "$(witness_signers "$R1" | wc -w)" 3
 check "its second input is the splice-in, signed by the Rust key" eq "$(txj "$R1" | jq_ "print(len(t['vin']), t['vin'][1]['txid'], t['vin'][1]['vout'], len(t['vin'][1]['txinwitness']))")" "2 $STX $SV 2"
-mine 1
-check "rung 0 confirms, spending the vault the removal made" eq "$(txj "$R1" | jq_ "print(t.get('confirmations'), t['vin'][0]['txid'], t['vin'][0]['vout'])")" "1 $MOVE 0"
+confirm "$R1"
+check "rung 0 confirms, spending the vault the removal made" eq "$(txj "$R1" | jq_ "print(t.get('confirmations', 0) >= 1, t['vin'][0]['txid'], t['vin'][0]['vout'])")" "True $MOVE 0"
 VAULT4=$(txj "$R1" | jq_ "print(t['vout'][0]['scriptPubKey']['address'])")
 rotated_on() { [ "$(lf "$1" :SEQ) $(lf "$1" :RESERVES-ID) $(lf "$1" :MEMBERS) $(lf "$1" :STANDBYS) $(lf "$1" :OPERATOR)" = "$QSEQ $VAULT4 3 2 $RPK" ]; }
 for n in m1 m2 n1; do check "$n took the rotation: rung 0's first output is the vault of 3 members and 2 standbys, the Rust key its operator" wait_for 90 rotated_on "$n"; done
@@ -194,11 +194,11 @@ U=$(relay_update "$QSEQ" 12); need "$U" "the QuorumBegin (type 12) at seq $QSEQ 
 echo "   QuorumBegin at seq $QSEQ cosigned by: $(cosigners "$U" | cut -c1-8 | xargs)"
 VKEYS="${PK[m1]}|${PK[m2]}|${PK[n1]}|${PK[m3]}|${PK[s1]}"
 check "T = 3 keys of the vault signed the record, which seats no new key; the Rust key holds none and signed as operator only" [ "$(cosigners "$U" | grep -cE "^($VKEYS)$")" -ge 3 -a "$(cosigners "$U" | grep -cvE "^($VKEYS)$")" -eq 0 ]
-check "rung 0 is in the mempool, spending the vault of the first rotation" eq "$(spender "$R1" 0)" "$R2"
+check "rung 0 is broadcast, spending the vault of the first rotation" eq "$(spender "$R1" 0)" "$R2"
 echo "   rung 0 $R2 signed by: $(witness_signers "$R2" | tr ' ' '\n' | cut -c1-8 | xargs)"
 check "T = 3 keys signed the rungs the Rust key built, the Rust key not among them" eq "$(witness_signers "$R2" | wc -w) $(witness_signers "$R2" | tr ' ' '\n' | grep -c "^$RX$")" "3 0"
-mine 1
-check "rung 0 confirms, its one input the vault" eq "$(txj "$R2" | jq_ "print(t.get('confirmations'), len(t['vin']), t['vin'][0]['txid'], t['vin'][0]['vout'])")" "1 1 $R1 0"
+confirm "$R2"
+check "rung 0 confirms, its one input the vault" eq "$(txj "$R2" | jq_ "print(t.get('confirmations', 0) >= 1, len(t['vin']), t['vin'][0]['txid'], t['vin'][0]['vout'])")" "True 1 $R1 0"
 PAID=$(txj "$R2" | jq_ "print(round(t['vout'][1]['value']*1e8) if t['vout'][1]['scriptPubKey'].get('address')=='$EXIT2' else 0)")
 echo "   output 1 pays $PAID sats to $EXIT2"
 check "its second output pays w2's exit: 30000 sats less that output's own cost" [ "$PAID" -gt 29000 -a "$PAID" -lt 30000 ]
