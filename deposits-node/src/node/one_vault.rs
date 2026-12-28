@@ -1541,10 +1541,10 @@ impl super::Node {
         let chain = self.chain();
         let ladder = match &op {
             LedgerOperation::QuorumRemoval { .. } => {
-                removal_ladder(&*chain, &history, &state, &op, anchor)
+                removal_ladder(&*chain, &history, &state, &op, anchor, 1)
             }
             LedgerOperation::QuorumBegin { .. } => {
-                rotation_ladder(&*chain, &history, &state, &op, answer.block_height, anchor)
+                rotation_ladder(&*chain, &history, &state, &op, answer.block_height, anchor, 1)
             }
             _ => return Ok(false),
         }
