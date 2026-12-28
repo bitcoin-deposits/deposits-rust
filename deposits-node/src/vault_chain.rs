@@ -232,8 +232,9 @@ pub trait VaultChain: Send + Sync {
         input: usize,
         witness: &[Vec<u8>],
     ) -> Result<MoveTx, String>;
-    /// Input `input` of `tx`, as it is signed, spends its output of `spent` under the chain's
-    /// own rules: an output of one key's own (a splice-in), not a vault.
+    /// Input `input` of `tx`, as it is signed, spends its output of `spent`, an output of one
+    /// key's own (a splice-in), under the chain's own rules, and its signature commits to all
+    /// of `tx`.
     fn verify_own_input(&self, tx: &MoveTx, input: usize, spent: &[SpentOutput]) -> Result<(), String>;
 
     // ---- reading a spend ----
@@ -622,11 +623,17 @@ impl VaultChain for BitcoinChain {
             return Err("a move's prevouts are one per input".into());
         }
         // the witness of a key's own output and no other: one signature on a key path (no
-        // annex, no script), a signature and the key on P2WPKH
+        // annex, no script), a signature and the key on P2WPKH; SIGHASH_DEFAULT or SIGHASH_ALL
         let spk = &prevouts[input].script_pubkey;
-        let items = t.input[input].witness.len();
-        if !(spk.is_p2tr() && items == 1 || spk.is_p2wpkh() && items == 2) {
-            return Err("not the witness of a key's own output".into());
+        let w = &t.input[input].witness;
+        let sig = w.nth(0).unwrap_or_default();
+        let whole = if spk.is_p2tr() {
+            w.len() == 1 && (sig.len() == 64 || sig.len() == 65 && sig[64] == 1)
+        } else {
+            spk.is_p2wpkh() && w.len() == 2 && sig.last() == Some(&1)
+        };
+        if !whole {
+            return Err("not the witness of a key's own output, signed over the whole move".into());
         }
         deposits_core::rotation_order::verify_simple_input(&t, input, &prevouts)
     }

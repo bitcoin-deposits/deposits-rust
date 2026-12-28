@@ -566,3 +566,56 @@ async fn the_keys_sign_a_removal_with_a_splice_in_only_when_its_recorder_signed_
     );
 }
 
+/// §6, the vector both implementations read (`removal_splice_witnesses.json`, written by
+/// cl-deposits): what a key verifies of a removal's splice-in before it signs the record. The
+/// script is an output of the recorder's own key, and every rung has a witness that spends it
+/// with a signature over the whole move.
+#[test]
+fn a_key_verifies_the_recorders_witness_for_every_rung_of_a_splice_in() {
+    use crate::vault_chain::{BitcoinChain, MoveTx, SpentOutput};
+    let v: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../deposits-protocol/tests/vectors/removal_splice_witnesses.json"
+    ))
+    .unwrap();
+    // No call below reaches the backend.
+    let chain = BitcoinChain::new(
+        bitcoin::Network::Regtest,
+        std::sync::Arc::new(crate::esplora_backend::EsploraBackend::new("http://127.0.0.1:9")),
+    );
+    let bytes = |x: &serde_json::Value| hex::decode(x.as_str().unwrap()).unwrap();
+    let rungs: Vec<MoveTx> = (v["rungs"].as_array().unwrap().iter()).map(|h| MoveTx(bytes(h))).collect();
+    assert_eq!(rungs.len(), 2, "the move has two rungs");
+    let recorder = bitcoin::secp256k1::PublicKey::from_slice(&bytes(&v["recorder"])).unwrap();
+    let tx: bitcoin::Transaction = bitcoin::consensus::encode::deserialize(&rungs[0].0).unwrap();
+    let (mut signs, mut refuses) = (0, 0);
+    for c in v["cases"].as_array().unwrap() {
+        let spent = vec![
+            SpentOutput {
+                txid: bitcoin::hashes::Hash::to_byte_array(tx.input[0].previous_output.txid),
+                amount: v["spent_vault"]["sats"].as_u64().unwrap(),
+                destination: bytes(&v["spent_vault"]["script"]),
+            },
+            SpentOutput {
+                txid: bitcoin::hashes::Hash::to_byte_array(tx.input[1].previous_output.txid),
+                amount: v["splice_in_sats"].as_u64().unwrap(),
+                destination: bytes(&c["splice_in_script"]),
+            },
+        ];
+        let said = one_vault::check_splice_witnesses(
+            &chain,
+            &rungs,
+            &spent,
+            &recorder,
+            Some(&c["splice_witnesses"]),
+        );
+        let verdict = if said.is_ok() { "signs" } else { "refuses" };
+        assert_eq!(verdict, c["verdict"].as_str().unwrap(), "{}: {said:?}", c["name"]);
+        if said.is_ok() {
+            signs += 1
+        } else {
+            refuses += 1
+        }
+    }
+    assert_eq!((signs, refuses), (3, 9), "every case, and both verdicts among them");
+}
+

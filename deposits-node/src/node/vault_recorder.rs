@@ -664,7 +664,8 @@ impl super::Node {
             let mut witnesses = self.own_splice_witnesses(&ladder)?;
             one_vault::check_splice_witnesses(
                 &*chain,
-                &ladder,
+                &ladder.rungs,
+                &ladder.spent,
                 &me,
                 Some(&one_vault::splice_witnesses_param(&witnesses)),
             )

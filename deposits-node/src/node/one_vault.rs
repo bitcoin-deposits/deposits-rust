@@ -726,15 +726,16 @@ pub fn splice_witnesses_param(witnesses: &SpliceWitnesses) -> serde_json::Value 
 
 /// DEP-23 §6: what a key checks of a splice-in before it signs the record that names it. The
 /// outpoint pays `recorder`'s own key, and `param`, the request's `splice_witnesses`, holds for
-/// every rung of `ladder` (the move we rebuilt, spending what our own chain shows) a witness
-/// that spends it as input 1. Returns the witnesses.
+/// every one of `rungs` (the move we rebuilt) a witness that spends it as input 1. `spent` is
+/// what our own chain shows the rungs spend. Returns the witnesses.
 pub fn check_splice_witnesses(
     chain: &dyn Chain,
-    ladder: &Ladder,
+    rungs: &[MoveTx],
+    spent: &[SpentOutput],
     recorder: &PublicKey,
     param: Option<&serde_json::Value>,
 ) -> Result<SpliceWitnesses, String> {
-    let splice = ladder.splice.as_ref().ok_or("the move has no splice-in")?;
+    let splice = spent.get(1).ok_or("the move has no splice-in")?;
     if !chain.own_output(recorder, &splice.destination) {
         return Err("the splice-in is not an output of the recorder's own key".into());
     }
@@ -742,15 +743,15 @@ pub fn check_splice_witnesses(
         .and_then(|v| v.as_array())
         .filter(|a| !a.is_empty())
         .ok_or("a removal with a splice-in is asked for with its recorder's signatures on it (splice_witnesses), and none came")?;
-    if given.len() != ladder.rungs.len() {
+    if given.len() != rungs.len() {
         return Err(format!(
             "splice_witnesses holds {} witnesses for the move's {} rungs",
             given.len(),
-            ladder.rungs.len()
+            rungs.len()
         ));
     }
     let mut out = Vec::with_capacity(given.len());
-    for (i, (tx, w)) in ladder.rungs.iter().zip(given).enumerate() {
+    for (i, (tx, w)) in rungs.iter().zip(given).enumerate() {
         let bad = || format!("the recorder's signature on the splice-in does not verify for rung {i}");
         let items: Vec<Vec<u8>> = w
             .as_array()
@@ -763,7 +764,7 @@ pub fn check_splice_witnesses(
             .ok_or_else(bad)?;
         let signed = chain.with_input_witness(tx, 1, &items).map_err(|_| bad())?;
         chain
-            .verify_own_input(&signed, 1, &ladder.spent)
+            .verify_own_input(&signed, 1, spent)
             .map_err(|_| bad())?;
         out.push(items);
     }
@@ -1262,7 +1263,13 @@ impl super::Node {
                 // §6: we are bound by the record once we sign it (§4), so input 1 is signed
                 // first, by its recorder, for every rung
                 if ladder.splice.is_some() {
-                    check_splice_witnesses(&*chain, &ladder, &recorder, splice_witnesses)?;
+                    check_splice_witnesses(
+                        &*chain,
+                        &ladder.rungs,
+                        &ladder.spent,
+                        &recorder,
+                        splice_witnesses,
+                    )?;
                 }
             }
             LedgerOperation::OperatorSeat {
