@@ -487,17 +487,92 @@ fn member_link_in(
     })
 }
 
+/// The first `QuorumChallenge` (lowest sequence) on `chain`, updates of a ledger `key`
+/// operates, that `key` signed and that names the spend the lapsed vault-spend proof `original`
+/// is about (its ledger, txid and anchor), at or below sequence `upto`. `None` when `original` is
+/// not a vault spend's proof in its lapsed form, or there is no such challenge. Mirrors
+/// cl-deposits' `own-challenge-of`.
+pub fn own_challenge_of<'a>(
+    original: &FraudProof,
+    chain: &[&'a SignedLedgerUpdate],
+    key: &PublicKey,
+    upto: u64,
+) -> Option<&'a SignedLedgerUpdate> {
+    let FraudEvidence::UnauthorizedVaultSpend {
+        spent_ledger_id,
+        spend_tx_hex,
+        challenge_update: Some(_),
+        ..
+    } = &original.evidence
+    else {
+        return None;
+    };
+    let tx: bitcoin::Transaction =
+        bitcoin::consensus::deserialize(&hex::decode(spend_tx_hex).ok()?).ok()?;
+    let txid: [u8; 32] = *AsRef::<[u8; 32]>::as_ref(&tx.compute_txid());
+    let anchor = crate::onevault::anchor_of(&tx)?;
+    let spent: [u8; 32] = hex::decode(spent_ledger_id).ok()?.try_into().ok()?;
+    chain
+        .iter()
+        .copied()
+        .filter(|u| {
+            u.sequence_number <= upto
+                && same_x(&u.operator_id, key)
+                && matches!(
+                    op_of(u),
+                    Some(LedgerOperation::QuorumChallenge {
+                        challenged_ledger_id,
+                        challenged_txid,
+                        challenged_anchor,
+                    }) if challenged_ledger_id == spent
+                        && challenged_txid == txid
+                        && challenged_anchor == anchor
+                )
+                && u.verify_operator_signature().is_ok()
+        })
+        .min_by_key(|u| u.sequence_number)
+}
+
+/// The height at which the window of `key`'s dereliction on `original` opens (DEP-23 §10):
+/// `visibility`'s signed height. But a proof that a spend challenge lapsed has no verdict at a key
+/// before the end of that key's own challenge window, and until then the key enters it nowhere
+/// (DEP-06 §Spend challenge: the window is the judge's own). So for such an original that `key`
+/// challenged itself on `chain`, its own ledger, at or below sequence `upto`
+/// ([`own_challenge_of`]), the window opens no earlier than that challenge's signed height plus
+/// `w`, the spent ledger's window, which `spend_window` tells from the caller's copy of that
+/// ledger. Every height is one `key` signed. `Ok((height, whether its own challenge moved it))`,
+/// or `Err(())` when `w` is needed and cannot be told. Mirrors cl-deposits'
+/// `dereliction-opens`; vector `tests/vectors/lapsed_dereliction.json`.
+pub fn dereliction_opens(
+    original: &FraudProof,
+    visibility: &SignedLedgerUpdate,
+    chain: &[&SignedLedgerUpdate],
+    key: &PublicKey,
+    upto: u64,
+    spend_window: Option<&dyn Fn(&FraudProof) -> Option<u32>>,
+) -> Result<(u32, bool), ()> {
+    let Some(own) = own_challenge_of(original, chain, key, upto) else {
+        return Ok((visibility.block_height, false));
+    };
+    let w = spend_window.and_then(|f| f(original)).ok_or(())?;
+    let ends = own.block_height.saturating_add(w);
+    Ok((visibility.block_height.max(ends), ends > visibility.block_height))
+}
+
 /// DEP-06's seven checks of a linked `DisputeDereliction`. `member_history`: the verifier's
 /// copy of the ledger the proof names (the one the accused is convicted on);
 /// `declared_updates`: its copy of `member_ledger_id`; `defrauded_updates`: its copy of the
 /// defrauded ledger. `verify_original` judges an original that is no equivocation; without
-/// one such an original is rejected.
+/// one such an original is rejected. `spend_window`: the window `w` of the ledger whose vault a
+/// lapsed vault-spend original says was spent, from the verifier's copy of it
+/// ([`dereliction_opens`]); asked only when the accused challenged that spend itself.
 pub fn verify_dispute_dereliction(
     proof: &FraudProof,
     member_history: &[SignedLedgerUpdate],
     declared_updates: &[SignedLedgerUpdate],
     defrauded_updates: &[SignedLedgerUpdate],
     verify_original: Option<&dyn Fn(&FraudProof) -> Verdict>,
+    spend_window: Option<&dyn Fn(&FraudProof) -> Option<u32>>,
 ) -> Verdict {
     let no = |why: &str| Verdict::Invalid(why.to_string());
     let later = |why: &str| Verdict::NoVerdict(why.to_string());
@@ -711,12 +786,35 @@ pub fn verify_dispute_dereliction(
     ) {
         return no("the update at member_active_sequence only re-establishes a quorum");
     }
-    if active.block_height < vis.block_height.saturating_add(window) {
-        return no(&format!(
-            "member-active block only {} past visibility; its window is {}",
-            i64::from(active.block_height) - i64::from(vis.block_height),
-            window
-        ));
+    // On a lapsed vault-spend proof the accused challenged itself, its window opens when its
+    // own challenge's window ends: before that it had no verdict, and nothing to enter.
+    let Ok((opens, own)) = dereliction_opens(
+        original,
+        vis,
+        &l_chain,
+        &mk,
+        active.sequence_number,
+        spend_window,
+    ) else {
+        return later(
+            "the accused challenged the spend itself, and the spent ledger's window is not known here: its window opens when that one ends",
+        );
+    };
+    if active.block_height < opens.saturating_add(window) {
+        return no(&if own {
+            format!(
+                "member-active block only {} past the end of the accused's own challenge window (block {}); its window is {}",
+                i64::from(active.block_height) - i64::from(opens),
+                opens,
+                window
+            )
+        } else {
+            format!(
+                "member-active block only {} past visibility; its window is {}",
+                i64::from(active.block_height) - i64::from(vis.block_height),
+                window
+            )
+        });
     }
     // 7. its answer: a DisputeEnter carrying the proof, on its declared ledger, in time
     let answered = l_chain.iter().any(|u| {

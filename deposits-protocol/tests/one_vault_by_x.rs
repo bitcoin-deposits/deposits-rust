@@ -204,7 +204,7 @@ fn a_linked_dereliction_accuses_a_party() {
     assert_eq!(case["verdict"], "proven");
     let proof: FraudProof = serde_json::from_value(case["proof"].clone()).unwrap();
     let proven = |p: &FraudProof, m: &[SignedLedgerUpdate], d: &[SignedLedgerUpdate]| {
-        let got = verify_dispute_dereliction(p, m, m, d, None);
+        let got = verify_dispute_dereliction(p, m, m, d, None, None);
         assert!(matches!(got, Verdict::Proven), "{got:?}");
     };
     proven(&proof, &m, &d);

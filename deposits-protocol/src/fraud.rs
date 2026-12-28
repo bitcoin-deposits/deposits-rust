@@ -5662,6 +5662,18 @@ fn verify_fraud_evidence_plain(
                     Ok(()) => crate::fraud_one_vault::Verdict::Proven,
                     Err(e) => crate::fraud_one_vault::Verdict::Invalid(e),
                 }),
+                // the spent ledger's window, from our copy of it: none without one
+                Some(&|original: &FraudProof| match &original.evidence {
+                    FraudEvidence::UnauthorizedVaultSpend {
+                        spent_ledger_id,
+                        governing_quorumbegin_seq,
+                        ..
+                    } => ledgers.ledger_history(spent_ledger_id).map(|mut spent| {
+                        spent.sort_by_key(|u| u.sequence_number);
+                        governing_service_response_blocks(&spent, *governing_quorumbegin_seq)
+                    }),
+                    _ => None,
+                }),
             )
             .into_result()?;
         }

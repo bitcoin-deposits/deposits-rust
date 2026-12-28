@@ -29,6 +29,11 @@ const FILES: &[(&str, &str)] = &[
         "linked_dereliction",
         include_str!("vectors/linked_dereliction.json"),
     ),
+    ("record_drafts", include_str!("vectors/record_drafts.json")),
+    (
+        "lapsed_dereliction",
+        include_str!("vectors/lapsed_dereliction.json"),
+    ),
 ];
 
 /// Every string of the file that is a signed update: long, hex, and decoding as one.

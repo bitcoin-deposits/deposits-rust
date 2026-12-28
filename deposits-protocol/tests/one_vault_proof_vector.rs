@@ -122,7 +122,7 @@ fn a_linked_dispute_dereliction() {
                 .collect(),
             None => d.clone(),
         };
-        let got = verify_dispute_dereliction(&proof, &m, &m, &copy, None);
+        let got = verify_dispute_dereliction(&proof, &m, &m, &copy, None, None);
         assert_eq!(
             verdict(&got),
             c["verdict"].as_str().unwrap(),
@@ -142,9 +142,95 @@ fn a_linked_dispute_dereliction() {
         *link_sequence = None;
     }
     assert!(matches!(
-        verify_dispute_dereliction(&proof, &m, &m, &d, None),
+        verify_dispute_dereliction(&proof, &m, &m, &d, None, None),
         Verdict::Invalid(_)
     ));
+}
+
+/// DEP-23 §10 on a proof that a spend challenge lapsed: a key acts on one only when its own
+/// challenge window has ended, so its dereliction's window opens then, and at visibility when it
+/// never challenged the spend. The original is taken as proven (its verifier is deposits-core's).
+#[test]
+fn a_dereliction_on_a_lapsed_proof_runs_from_the_end_of_its_own_challenge_window() {
+    use deposits_protocol::fraud_one_vault::{dereliction_opens, own_challenge_of};
+    let v: Value = serde_json::from_str(include_str!("vectors/lapsed_dereliction.json")).unwrap();
+    let d = updates(&v["ledgers"][v["defrauded_ledger"].as_str().unwrap()]);
+    let m = updates(&v["ledgers"][v["member_ledger"].as_str().unwrap()]);
+    let w = v["spend_window"].as_u64().unwrap() as u32;
+    let vis_height = v["visibility_height"].as_u64().unwrap() as u32;
+    let own_height = v["own_challenge_height"].as_u64().unwrap() as u32;
+    assert_eq!(v["dispute_response_blocks"].as_u64(), Some(144));
+    assert_eq!((vis_height, own_height - vis_height, w), (1013, 100, 72));
+    let cases = v["cases"].as_array().unwrap();
+    assert_eq!(cases.len(), 6);
+    let mut seen = std::collections::BTreeSet::new();
+    for c in cases {
+        let name = c["name"].as_str().unwrap();
+        let proof: FraudProof = serde_json::from_value(c["proof"].clone()).unwrap();
+        assert_eq!(
+            hex::encode(proof.proof_hash()),
+            c["hash"].as_str().unwrap(),
+            "{name}: its hash"
+        );
+        assert_eq!(serde_json::to_value(&proof).unwrap(), c["proof"], "{name}");
+        assert_eq!(proof.accused, v["accused"].as_str().unwrap());
+        // a case that says `"spend_window": null` is judged without the spent ledger
+        let window_known = c.get("spend_window").is_none();
+        let window = move |_: &FraudProof| window_known.then_some(w);
+        let got = verify_dispute_dereliction(
+            &proof,
+            &m,
+            &m,
+            &d,
+            Some(&|_| Verdict::Proven),
+            Some(&window),
+        );
+        assert_eq!(
+            verdict(&got),
+            c["verdict"].as_str().unwrap(),
+            "{name}: {got:?}"
+        );
+        seen.insert(verdict(&got));
+
+        // the clock itself, on the accused's own ledger
+        let FraudEvidence::DisputeDereliction {
+            original_proof,
+            visibility_update,
+            member_active_sequence,
+            ..
+        } = &proof.evidence
+        else {
+            panic!("a dereliction");
+        };
+        let key = proof.accused.parse().unwrap();
+        let chain: Vec<&SignedLedgerUpdate> = m.iter().collect();
+        let vis = update(&Value::String(visibility_update.clone()));
+        assert_eq!(vis.block_height, vis_height, "{name}");
+        let own = own_challenge_of(original_proof, &chain, &key, *member_active_sequence);
+        let opens = dereliction_opens(
+            original_proof,
+            &vis,
+            &chain,
+            &key,
+            *member_active_sequence,
+            Some(&window),
+        );
+        match own {
+            Some(own) => {
+                assert_eq!(own.block_height, own_height, "{name}");
+                assert_eq!(
+                    opens,
+                    window_known.then_some((own_height + w, true)).ok_or(()),
+                    "{name}: its window opens when its own challenge's ends"
+                );
+            }
+            None => assert_eq!(opens, Ok((vis_height, false)), "{name}"),
+        }
+    }
+    assert_eq!(
+        seen.into_iter().collect::<Vec<_>>(),
+        ["invalid", "no verdict", "proven"]
+    );
 }
 
 /// DEP-06 type 8 as a removal carries it (TLV 426): the proofs hash to what the dereliction
