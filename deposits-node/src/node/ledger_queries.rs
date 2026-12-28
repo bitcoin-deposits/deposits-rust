@@ -922,6 +922,21 @@ impl Node {
                     .map(|r| r.compute_txid().to_byte_array())
                     .collect();
                 *txid_cell = Some(rungs[0].compute_txid());
+                // DEP-20 §4: a splice-in at our own key is signed now, on every rung; the
+                // request to cosign the QuorumBegin carries the witnesses, and its cosigners
+                // verify them before they sign. One at the vault's script is signed by the
+                // vault's keys with the rungs.
+                plan.splice_witnesses = match &plan.splice {
+                    Some((_, _, prevout)) if !plan.params.splice_vault => rungs
+                        .iter()
+                        .map(|r| {
+                            self.own_p2wpkh_witness(r, 1, prevout)
+                                .map(|w| w.iter().map(|i| i.to_vec()).collect())
+                                .map_err(|e| Error::Protocol(format!("splice: {e}")))
+                        })
+                        .collect::<Result<_, _>>()?,
+                    _ => Vec::new(),
+                };
                 plan.rungs = rungs;
                 let mut op = operation;
                 if let LedgerOperation::QuorumBegin {
@@ -1327,6 +1342,7 @@ impl Node {
                 leaf_script: leaf_script.clone(),
                 control_block: control_block.serialize(),
                 splice: splice.clone(),
+                splice_witnesses: Vec::new(),
                 active_set: existing.quorum_members.clone(),
             },
         );
@@ -1563,6 +1579,9 @@ impl Node {
             tx.input[0].witness = witness_for(i, false);
             if splice_vault {
                 tx.input[1].witness = witness_for(i, true);
+            } else if let Some(w) = plan.splice_witnesses.get(i) {
+                // the witness the QuorumBegin's cosigners verified
+                tx.input[1].witness = Witness::from_slice(w);
             } else if let Some((_, _, prevout)) = &plan.splice {
                 tx.input[1].witness = self
                     .own_p2wpkh_witness(&tx, 1, prevout)

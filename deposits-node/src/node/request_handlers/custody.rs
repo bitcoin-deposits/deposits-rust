@@ -192,7 +192,8 @@ impl Node {
         // The move, rebuilt.
         let chain = self.chain();
         let built = if removal {
-            one_vault::check_removal_move(&*chain, &history, &state, &op, rec.previous_hash)
+            // final: its splice-in was asked for the policy depth before the record was signed
+            one_vault::check_removal_move(&*chain, &history, &state, &op, rec.previous_hash, 1)
         } else {
             let proposed: Result<Vec<crate::vault_chain::MoveTx>, String> = request
                 .params

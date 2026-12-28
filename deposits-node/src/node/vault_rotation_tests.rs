@@ -662,3 +662,78 @@ async fn a_rotation_past_a_dormancy_notice_names_the_notice_it_consumes() {
         assert_eq!(s.total_deposit_balance(), owed.total_deposit_balance() - spun);
     }
 }
+
+/// DEP-20 §4: a recorded rotation must be broadcastable, so a key signs a rotating
+/// `QuorumBegin` with a splice-in only when the operator's witness for input 1, for every
+/// rung, came with the request and verifies against the rungs the key rebuilds and the
+/// outpoint its own chain shows. An operator that sends none, or signatures that are not its
+/// own, gathers no signature: nothing is recorded and the vault is not spent. With them, the
+/// record is signed and the move is assembled with the very witness the request carried. The
+/// flow is that of cl-deposits' gate "the drawn winner stages a quorum without itself…".
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_keys_sign_a_rotation_with_a_splice_in_only_when_its_operator_signed_input_1() {
+    use super::vault_recorder::{splice_faults, SpliceFault};
+    let w = world().await;
+    let winner = w.seated().await;
+    let id = &w.id;
+    let chain = winner.node.chain();
+    let named = super::one_vault::named_vault(&*chain, &winner.ledger(id).history)
+        .expect("a vault")
+        .outpoint;
+    let old_vault = bitcoin::OutPoint {
+        txid: bitcoin::hashes::Hash::from_byte_array(named.txid),
+        vout: named.vout,
+    };
+    let members: Vec<&TestNode> = (w.keys[..3].iter())
+        .filter(|n| n.pk() != winner.pk())
+        .chain(std::iter::once(&w.fresh))
+        .collect();
+    for n in &members {
+        w.stage(winner, n, 0).await.expect("a member is staged");
+    }
+    for n in &w.keys[3..] {
+        w.stage(winner, n, 1).await.expect("a standby is staged");
+    }
+    let staged = tip_of(winner, id);
+    assert!(w.all_hold(staged.chain_hash()).await);
+    let splice = w.net.chain.fund(winner.script(), 200_000);
+    w.net.mine(1, &w.nodes());
+    let outpoint = (bitcoin::hashes::Hash::to_byte_array(splice.txid), splice.vout);
+    winner.node.set_seat_splice(id, outpoint, None).expect("the splice is named");
+    w.net.mine(deposits_core::onevault::KEY_NOTICE_BLOCKS, &w.nodes());
+
+    for fault in [SpliceFault::Withheld, SpliceFault::Forged] {
+        splice_faults().lock().unwrap().insert(winner.node.data_dir.clone(), fault);
+        winner.node.drive_vault_duties().await;
+        for n in w.nodes() {
+            assert_eq!(
+                tip_of(n, id).chain_hash(),
+                staged.chain_hash(),
+                "{fault:?}: no rotation is recorded"
+            );
+        }
+        assert!(w.net.chain.spender(old_vault).is_none(), "{fault:?}: and nothing spends the vault");
+    }
+    splice_faults().lock().unwrap().remove(&winner.node.data_dir);
+
+    winner.node.drive_vault_duties().await;
+    let qb = tip_of(winner, id);
+    let Ok(LedgerOperation::QuorumBegin { splice_in_outpoint, rotation_rungs, .. }) =
+        LedgerOperation::tlv_decode(&qb.message)
+    else {
+        panic!("with its witnesses the rotation is recorded: seq {}", qb.sequence_number)
+    };
+    assert_eq!(splice_in_outpoint, Some(outpoint));
+    assert!(w.all_hold(qb.chain_hash()).await, "every replica takes it");
+    let tx = w.net.chain.spender(old_vault).expect("the rotation's move is broadcast");
+    assert_eq!(bitcoin::hashes::Hash::to_byte_array(tx.compute_txid()), rotation_rungs[0]);
+    assert_eq!(tx.input[1].previous_output, splice);
+    let sent = super::vault_recorder::sent_splice_witnesses(&winner.node, &rotation_rungs[0])
+        .expect("the operator kept what its request carried");
+    assert_eq!(sent.len(), rotation_rungs.len(), "a witness for every rung");
+    assert_eq!(
+        tx.input[1].witness.iter().map(|i| i.to_vec()).collect::<Vec<_>>(),
+        sent[0],
+        "input 1 carries the witness the keys verified before they signed the record"
+    );
+}

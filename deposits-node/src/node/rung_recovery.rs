@@ -197,6 +197,8 @@ fn recorded_plan(
             (Some((t, v)), Some(p)) => Some((*t, *v, p)),
             _ => None,
         },
+        // kept in memory only: after a restart input 1 is signed again at assembly
+        splice_witnesses: Vec::new(),
         active_set: voter_set.all_voters(),
     })
 }

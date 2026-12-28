@@ -605,6 +605,9 @@ pub struct RotationPlan {
     pub leaf_script: bitcoin::ScriptBuf,
     pub control_block: Vec<u8>,
     pub splice: Option<([u8; 32], u32, bitcoin::TxOut)>,
+    /// DEP-20 §4: our witness for input 1 of every rung, a splice-in at our own key, as the
+    /// request to cosign the QuorumBegin carried them. Empty: none, or signed at assembly.
+    pub splice_witnesses: Vec<Vec<Vec<u8>>>,
     pub active_set: Vec<bitcoin::secp256k1::PublicKey>,
 }
 

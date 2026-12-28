@@ -168,8 +168,16 @@ pub(crate) fn with_move(
     history: &[SignedLedgerUpdate],
     state: &LedgerState,
     draft: LedgerOperation,
+    splice_depth: u32,
 ) -> Result<LedgerOperation, String> {
-    let ladder = one_vault::removal_ladder(chain, history, state, &draft, state.chain_tip_hash)?;
+    let ladder = one_vault::removal_ladder(
+        chain,
+        history,
+        state,
+        &draft,
+        state.chain_tip_hash,
+        splice_depth,
+    )?;
     let first = ladder.rungs.first().ok_or("the removal leaves nothing to build")?;
     let plan = ladder.plan.as_ref().ok_or("a removal has a plan")?;
     let ids: Vec<[u8; 32]> = ladder
@@ -276,7 +284,7 @@ pub(crate) fn splice_faults(
 
 impl super::Node {
     /// §6: our witness for input 1, the splice-in at our own key, of every rung of `ladder`.
-    fn own_splice_witnesses(
+    pub(super) fn own_splice_witnesses(
         &self,
         ladder: &one_vault::Ladder,
     ) -> Result<one_vault::SpliceWitnesses, String> {
@@ -297,6 +305,30 @@ impl super::Node {
                 Ok(w.iter().map(|i| i.to_vec()).collect())
             })
             .collect()
+    }
+
+    /// Keep `witnesses`, ours for the splice-in of the move whose rung 0 is `rung0`, to
+    /// assemble it with. Returns them as the request to cosign the record carries them.
+    pub(super) fn keep_splice_witnesses(
+        &self,
+        rung0: &[u8; 32],
+        #[allow(unused_mut)] mut witnesses: one_vault::SpliceWitnesses,
+    ) -> one_vault::SpliceWitnesses {
+        removal_splice_witnesses()
+            .lock()
+            .unwrap()
+            .insert(self.splice_witness_key(rung0), witnesses.clone());
+        #[cfg(test)]
+        match splice_faults().lock().unwrap().get(&self.data_dir).copied() {
+            Some(SpliceFault::Withheld) => witnesses.clear(),
+            Some(SpliceFault::Forged) => {
+                for w in &mut witnesses {
+                    w[0][10] ^= 1;
+                }
+            }
+            None => {}
+        }
+        witnesses
     }
 
     fn splice_witness_key(&self, rung0: &[u8; 32]) -> String {
@@ -628,7 +660,7 @@ impl super::Node {
         let chain = self.chain();
         let draft = removal_draft(state, terms);
         let mut spliced = None;
-        let op = match with_move(&*chain, history, state, draft.clone()) {
+        let op = match with_move(&*chain, history, state, draft.clone(), self.deposit_depth()) {
             // §6: a removal that cannot meet a MUST takes the splice-in we were named, whole
             Err(short) if short.ends_with("it needs a splice-in") => {
                 let named = self.removal_splice(ledger_id).ok_or(format!(
@@ -650,18 +682,23 @@ impl super::Node {
                     *splice_in_amount = Some(sats * 1000);
                 }
                 spliced = Some(sats);
-                with_move(&*chain, history, state, draft)?
+                with_move(&*chain, history, state, draft, self.deposit_depth())?
             }
             built => built?,
         };
         // what a signer checks of the move, before anyone is asked
-        let ladder =
-            one_vault::check_removal_move(&*chain, history, state, &op, state.chain_tip_hash)?;
+        let ladder = one_vault::check_removal_move(
+            &*chain,
+            history,
+            state,
+            &op,
+            state.chain_tip_hash,
+            self.deposit_depth(),
+        )?;
         // §6: input 1 is ours to sign, for every rung, before any key signs the record
         let mut extra = Vec::new();
         if ladder.splice.is_some() {
-            #[allow(unused_mut)]
-            let mut witnesses = self.own_splice_witnesses(&ladder)?;
+            let witnesses = self.own_splice_witnesses(&ladder)?;
             one_vault::check_splice_witnesses(
                 &*chain,
                 &ladder.rungs,
@@ -673,20 +710,7 @@ impl super::Node {
                 format!("the outpoint named for the splice-in is not one our key spends alone ({e}): we record no removal that names it")
             })?;
             let rung0 = chain.tx_id(&ladder.rungs[0])?;
-            removal_splice_witnesses()
-                .lock()
-                .unwrap()
-                .insert(self.splice_witness_key(&rung0), witnesses.clone());
-            #[cfg(test)]
-            match splice_faults().lock().unwrap().get(&self.data_dir).copied() {
-                Some(SpliceFault::Withheld) => witnesses.clear(),
-                Some(SpliceFault::Forged) => {
-                    for w in &mut witnesses {
-                        w[0][10] ^= 1;
-                    }
-                }
-                None => {}
-            }
+            let witnesses = self.keep_splice_witnesses(&rung0, witnesses);
             if !witnesses.is_empty() {
                 extra.push((
                     "splice_witnesses",
@@ -833,9 +857,10 @@ impl super::Node {
                 &op,
                 update.block_height,
                 update.previous_hash,
+                1,
             )?
         } else {
-            one_vault::removal_ladder(&*chain, &history, &state, &op, update.previous_hash)?
+            one_vault::removal_ladder(&*chain, &history, &state, &op, update.previous_hash, 1)?
         };
         let ids: Vec<[u8; 32]> = ladder
             .rungs
@@ -1000,17 +1025,13 @@ impl super::Node {
                 sigs.len()
             ));
         }
-        // §6: a removal's splice-in carries the witnesses its request did, which the keys
-        // verified before they signed the record
-        let sent = (!rotation)
-            .then(|| {
-                removal_splice_witnesses()
-                    .lock()
-                    .unwrap()
-                    .get(&self.splice_witness_key(&ids[0]))
-                    .cloned()
-            })
-            .flatten()
+        // §6, DEP-20 §4: a splice-in carries the witnesses the request to cosign its record
+        // did, which the keys verified before they signed the record
+        let sent = removal_splice_witnesses()
+            .lock()
+            .unwrap()
+            .get(&self.splice_witness_key(&ids[0]))
+            .cloned()
             .filter(|w| w.len() == ladder.rungs.len());
         // the threshold and no more
         let chosen = &sigs[sigs.len() - need..];

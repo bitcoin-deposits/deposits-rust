@@ -154,12 +154,15 @@ pub fn named_vault(chain: &dyn Chain, history: &[SignedLedgerUpdate]) -> Result<
     })
 }
 
-/// A splice-in a record names, looked up on our chain: confirmed, unspent, and holding what
-/// the record says (DEP-20 §4).
+/// A splice-in a record names, looked up on our chain: unspent, confirmed to `depth`, and
+/// holding what the record says (DEP-20 §4). `depth` is the policy depth of DEP-03
+/// §QuorumBegin wherever the record is still to be signed; a final record's splice-in was
+/// asked for that depth before it was cosigned, and is asked only to be confirmed.
 fn splice_in(
     chain: &dyn Chain,
     outpoint: &Option<([u8; 32], u32)>,
     amount_msats: &Option<u64>,
+    depth: u32,
 ) -> Result<Option<Splice>, String> {
     let Some((txid, vout)) = outpoint else {
         return if amount_msats.is_some() {
@@ -175,8 +178,12 @@ fn splice_in(
     let info = chain
         .unspent_output(&o)?
         .ok_or_else(|| format!("splice-in outpoint {}:{vout} is spent or unknown", hex8(txid)))?;
-    if info.confirmations < 1 {
-        return Err("splice-in outpoint is unconfirmed".into());
+    let depth = depth.max(1);
+    if info.confirmations < depth {
+        return Err(format!(
+            "not yet: the splice-in outpoint has {} of {depth} confirmations",
+            info.confirmations
+        ));
     }
     if *amount_msats != Some(info.amount * 1000) {
         return Err("splice_in_amount_msats is not the outpoint's value".into());
@@ -215,6 +222,7 @@ pub fn rotation_ladder(
     op: &LedgerOperation,
     height: u32,
     anchor: [u8; 32],
+    splice_depth: u32,
 ) -> Result<Ladder, String> {
     let LedgerOperation::QuorumBegin {
         reserves_id,
@@ -229,7 +237,7 @@ pub fn rotation_ladder(
         return Err("not a QuorumBegin".into());
     };
     let current = named_vault(chain, history)?;
-    let splice = splice_in(chain, splice_in_outpoint, splice_in_amount)?;
+    let splice = splice_in(chain, splice_in_outpoint, splice_in_amount, splice_depth)?;
     let r = vault_record(op).expect("a QuorumBegin");
     let next = chain.make_vault(&Seats {
         members: &r.members,
@@ -347,7 +355,10 @@ pub fn rotation_collateral_bounds(
 /// DEP-03 Rotation ordering, step 2: `proposed` (unsigned rungs, rung order) is, byte for
 /// byte, the ladder we build for the `QuorumBegin` `op` extending our tip; their ids are
 /// `op`'s `rotation_rungs` (rung 0's its new outpoint); every output relays; and rung 0's
-/// amounts are `op`'s. Nothing is signed on chain yet, so there is no witness to check.
+/// amounts are `op`'s. The vault's input is signed only once `op` is final, so it has no
+/// witness to check; a splice-in's is checked by [`check_quorum_begin`]. A splice-in is
+/// `splice_depth` deep.
+#[allow(clippy::too_many_arguments)]
 pub fn check_rotation_rungs(
     chain: &dyn Chain,
     history: &[SignedLedgerUpdate],
@@ -356,6 +367,7 @@ pub fn check_rotation_rungs(
     proposed: &[MoveTx],
     height: u32,
     anchor: [u8; 32],
+    splice_depth: u32,
 ) -> Result<Ladder, String> {
     let LedgerOperation::QuorumBegin {
         spending_txid,
@@ -376,7 +388,7 @@ pub fn check_rotation_rungs(
     if chain.tx_id(first)? != *new_outpoint_txid || spending_txid != new_outpoint_txid {
         return Err("rung 0 is not the QuorumBegin's new outpoint".into());
     }
-    let ladder = rotation_ladder(chain, history, state, op, height, anchor)?;
+    let ladder = rotation_ladder(chain, history, state, op, height, anchor, splice_depth)?;
     if ladder.rungs.is_empty() || !same_rungs(chain, &ladder.rungs, proposed)? {
         return Err(format!(
             "rotation_rungs_tx differ from the DEP-03 ladder we build ({} rungs against {})",
@@ -422,7 +434,7 @@ pub fn check_signed_rotation(
     height: u32,
     anchor: [u8; 32],
 ) -> Result<Ladder, String> {
-    let ladder = rotation_ladder(chain, history, state, op, height, anchor)?;
+    let ladder = rotation_ladder(chain, history, state, op, height, anchor, 1)?;
     if ladder.rungs.is_empty()
         || !same_rungs(chain, &ladder.rungs, proposed)?
         || ids(chain, &ladder.rungs)? != record_rungs(op)
@@ -506,6 +518,7 @@ pub fn check_quorum_begin(
     height: u32,
     anchor: [u8; 32],
     min_confirmations: u32,
+    splice: &SpliceAsked,
 ) -> Result<(), String> {
     if let LedgerOperation::QuorumBegin {
         reference_feerate: Some(f),
@@ -528,7 +541,43 @@ pub fn check_quorum_begin(
     if chain.spent_confirmed(&named.outpoint, &named.vault.destination)? {
         return Err("the vault was spent on chain: no rotation of it can be spent".into());
     }
-    check_rotation_rungs(chain, history, state, op, proposed, height, anchor).map(|_| ())
+    let ladder = check_rotation_rungs(
+        chain,
+        history,
+        state,
+        op,
+        proposed,
+        height,
+        anchor,
+        splice.depth,
+    )?;
+    // DEP-20 §4: a recorded rotation must be broadcastable. A splice-in whose script is the
+    // spent vault's own (a migration output, §8.3) is signed by the vault's keys with the
+    // rungs; any other is the operator's own, and its witness for every rung came with the
+    // request.
+    if let Some(s) = &ladder.splice {
+        if s.destination != ladder.current.vault.destination {
+            check_splice_witnesses_of(
+                chain,
+                &ladder.rungs,
+                &ladder.spent,
+                splice.operator,
+                splice.witnesses,
+                ("rotation", "operator"),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// What a cosigner of a rotating `QuorumBegin` asks of its splice-in (DEP-20 §4).
+pub struct SpliceAsked<'a> {
+    /// The policy depth of DEP-03 §QuorumBegin on our network.
+    pub depth: u32,
+    /// The ledger's operator, whose own key the splice-in pays.
+    pub operator: &'a PublicKey,
+    /// The request's `splice_witnesses`.
+    pub witnesses: Option<&'a serde_json::Value>,
 }
 
 /// The `uncredited` amounts of a removal, in recorded order.
@@ -577,6 +626,7 @@ pub fn removal_ladder(
     state: &LedgerState,
     op: &LedgerOperation,
     anchor: [u8; 32],
+    splice_depth: u32,
 ) -> Result<Ladder, String> {
     let LedgerOperation::QuorumRemoval {
         removed_keys,
@@ -605,7 +655,7 @@ pub fn removal_ladder(
             current.amount
         ));
     }
-    let splice = splice_in(chain, splice_in_outpoint, splice_in_amount)?;
+    let splice = splice_in(chain, splice_in_outpoint, splice_in_amount, splice_depth)?;
     let return_to = match case {
         RemovalCase::Absent => Some(return_destination(chain, history, state)?),
         _ => None,
@@ -663,13 +713,15 @@ pub fn removal_ladder(
 
 /// What a key checks of the move before it signs the `QuorumRemoval` `op` onto the update
 /// whose chain hash is `tip`: the move `op` names is, id for id, the one §6 builds; its vault
-/// is the vault of the keys left; and the vault it spends is there to spend.
+/// is the vault of the keys left; and the vault it spends, and a splice-in `splice_depth`
+/// deep, are there to spend.
 pub fn check_removal_move(
     chain: &dyn Chain,
     history: &[SignedLedgerUpdate],
     state: &LedgerState,
     op: &LedgerOperation,
     tip: [u8; 32],
+    splice_depth: u32,
 ) -> Result<Ladder, String> {
     let LedgerOperation::QuorumRemoval {
         reserves_id,
@@ -685,7 +737,7 @@ pub fn check_removal_move(
     if *ledger_hash != tip {
         return Err("a removal's ledger_hash is the chain hash it extends".into());
     }
-    let ladder = removal_ladder(chain, history, state, op, tip)?;
+    let ladder = removal_ladder(chain, history, state, op, tip, splice_depth)?;
     if ladder.rungs.is_empty() {
         return Err("the removal leaves nothing to build".into());
     }
@@ -735,14 +787,28 @@ pub fn check_splice_witnesses(
     recorder: &PublicKey,
     param: Option<&serde_json::Value>,
 ) -> Result<SpliceWitnesses, String> {
+    check_splice_witnesses_of(chain, rungs, spent, recorder, param, ("removal", "recorder"))
+}
+
+/// [`check_splice_witnesses`] for the record `named.0` (a removal, or a rotation: DEP-20 §4),
+/// written by `named.1`, whose key is `recorder`.
+pub fn check_splice_witnesses_of(
+    chain: &dyn Chain,
+    rungs: &[MoveTx],
+    spent: &[SpentOutput],
+    recorder: &PublicKey,
+    param: Option<&serde_json::Value>,
+    named: (&str, &str),
+) -> Result<SpliceWitnesses, String> {
+    let (what, who) = named;
     let splice = spent.get(1).ok_or("the move has no splice-in")?;
     if !chain.own_output(recorder, &splice.destination) {
-        return Err("the splice-in is not an output of the recorder's own key".into());
+        return Err(format!("the splice-in is not an output of the {who}'s own key"));
     }
     let given = param
         .and_then(|v| v.as_array())
         .filter(|a| !a.is_empty())
-        .ok_or("a removal with a splice-in is asked for with its recorder's signatures on it (splice_witnesses), and none came")?;
+        .ok_or_else(|| format!("a {what} with a splice-in is asked for with its {who}'s signatures on it (splice_witnesses), and none came"))?;
     if given.len() != rungs.len() {
         return Err(format!(
             "splice_witnesses holds {} witnesses for the move's {} rungs",
@@ -752,7 +818,7 @@ pub fn check_splice_witnesses(
     }
     let mut out = Vec::with_capacity(given.len());
     for (i, (tx, w)) in rungs.iter().zip(given).enumerate() {
-        let bad = || format!("the recorder's signature on the splice-in does not verify for rung {i}");
+        let bad = || format!("the {who}'s signature on the splice-in does not verify for rung {i}");
         let items: Vec<Vec<u8>> = w
             .as_array()
             .filter(|a| !a.is_empty())
@@ -1258,8 +1324,14 @@ impl super::Node {
                     .and_then(|r| r.map_err(|e| e.to_string()));
                     absence_read(read, &operator, state.chain_tip_hash)?;
                 }
-                let ladder =
-                    check_removal_move(&*chain, &history, &state, op, fields.previous_hash)?;
+                let ladder = check_removal_move(
+                    &*chain,
+                    &history,
+                    &state,
+                    op,
+                    fields.previous_hash,
+                    self.deposit_depth(),
+                )?;
                 // §6: we are bound by the record once we sign it (§4), so input 1 is signed
                 // first, by its recorder, for every rung
                 if ladder.splice.is_some() {

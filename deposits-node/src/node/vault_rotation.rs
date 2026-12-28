@@ -89,6 +89,28 @@ pub(crate) fn rungs_being_recorded(data_dir: &std::path::Path, ledger_id: &str) 
 
 pub(crate) fn forget_rungs(data_dir: &std::path::Path, ledger_id: &str) {
     planned_rungs().lock().unwrap().remove(&rungs_key(data_dir, ledger_id));
+    planned_splice_witnesses().lock().unwrap().remove(&rungs_key(data_dir, ledger_id));
+}
+
+/// DEP-20 §4: our witnesses for input 1 of the rungs in [`planned_rungs`], a splice-in at our
+/// own key, which the request to cosign the `QuorumBegin` carries (`splice_witnesses`).
+fn planned_splice_witnesses(
+) -> &'static std::sync::Mutex<std::collections::HashMap<String, one_vault::SpliceWitnesses>> {
+    static S: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, one_vault::SpliceWitnesses>>,
+    > = std::sync::OnceLock::new();
+    S.get_or_init(Default::default)
+}
+
+/// `splice_witnesses` of the one-vault rotation being recorded on `ledger_id`, when it has a
+/// splice-in at our own key.
+pub(crate) fn splice_witnesses_being_recorded(
+    data_dir: &std::path::Path,
+    ledger_id: &str,
+) -> Option<serde_json::Value> {
+    (planned_splice_witnesses().lock().unwrap().get(&rungs_key(data_dir, ledger_id)))
+        .filter(|w| !w.is_empty())
+        .map(one_vault::splice_witnesses_param)
 }
 
 /// The seats `staged` asks for: members, then standbys, each in the order it was staged.
@@ -126,7 +148,7 @@ impl super::Node {
         anchor: [u8; 32],
         height: u32,
         ask: &RotationAsk,
-    ) -> Result<(LedgerOperation, Vec<MoveTx>), String> {
+    ) -> Result<(LedgerOperation, Vec<MoveTx>, Option<one_vault::SpliceWitnesses>), String> {
         let (history, state) = self.replica_now(ledger_id)?;
         if state.chain_tip_hash != anchor {
             return Err("our ledger moved while its rotation was built".into());
@@ -213,7 +235,9 @@ impl super::Node {
         // does): build it first for the new vault's value, then the ladder under the collateral
         // that value gives.
         let draft = build(0, 0, Vec::new(), 0);
-        let first = one_vault::rotation_ladder(&*chain, &history, &state, &draft, height, anchor)?;
+        let depth = self.deposit_depth();
+        let first =
+            one_vault::rotation_ladder(&*chain, &history, &state, &draft, height, anchor, depth)?;
         let rung0 = first
             .rungs
             .first()
@@ -244,7 +268,8 @@ impl super::Node {
             ));
         }
         let sized = build(collateral as u64, reserves as u64, Vec::new(), 0);
-        let ladder = one_vault::rotation_ladder(&*chain, &history, &state, &sized, height, anchor)?;
+        let ladder =
+            one_vault::rotation_ladder(&*chain, &history, &state, &sized, height, anchor, depth)?;
         let ids: Vec<[u8; 32]> = ladder
             .rungs
             .iter()
@@ -253,8 +278,38 @@ impl super::Node {
         let vout = chain.vault_vout(&ladder.rungs[0], &ladder.next)?;
         let op = build(collateral as u64, reserves as u64, ids, vout);
         // what a cosigner checks of it, before anyone is asked
-        one_vault::check_rotation_rungs(&*chain, &history, &state, &op, &ladder.rungs, height, anchor)?;
-        Ok((op, ladder.rungs))
+        one_vault::check_rotation_rungs(
+            &*chain,
+            &history,
+            &state,
+            &op,
+            &ladder.rungs,
+            height,
+            anchor,
+            depth,
+        )?;
+        // DEP-20 §4: a splice-in at our own key is signed now, on every rung, before any key
+        // signs the record; the witnesses are what its cosigners verify and what we assemble
+        // with. One at the vault's own script is signed by the vault's keys with the rungs.
+        let witnesses = match &ladder.splice {
+            Some(s) if s.destination != ladder.current.vault.destination => {
+                let w = self.own_splice_witnesses(&ladder)?;
+                one_vault::check_splice_witnesses_of(
+                    &*chain,
+                    &ladder.rungs,
+                    &ladder.spent,
+                    &state.operator_key,
+                    Some(&one_vault::splice_witnesses_param(&w)),
+                    ("rotation", "operator"),
+                )
+                .map_err(|e| {
+                    format!("the outpoint named for the splice-in is not one our key spends alone ({e}): we record no rotation that names it")
+                })?;
+                Some(w)
+            }
+            _ => None,
+        };
+        Ok((op, ladder.rungs, witnesses))
     }
 
     /// DEP-03 Rotation ordering on a one-vault ledger we operate: record the `QuorumBegin`
@@ -270,7 +325,7 @@ impl super::Node {
         let height = self.wallet.get_block_height().map_err(|e| e.to_string())?;
         let committed = self
             .commit_operation_with(ledger_id, |anchor| {
-                let (op, rungs) = self
+                let (op, rungs, witnesses) = self
                     .one_vault_begin(ledger_id, anchor, height, &ask)
                     .map_err(crate::Error::Protocol)?;
                 let chain = self.chain();
@@ -283,6 +338,15 @@ impl super::Node {
                     .lock()
                     .unwrap()
                     .insert(rungs_key(&self.data_dir, ledger_id), unsigned);
+                let mut planned = planned_splice_witnesses().lock().unwrap();
+                planned.remove(&rungs_key(&self.data_dir, ledger_id));
+                if let (Some(w), Some(first)) = (witnesses, rungs.first()) {
+                    let rung0 = chain.tx_id(first).map_err(crate::Error::Protocol)?;
+                    planned.insert(
+                        rungs_key(&self.data_dir, ledger_id),
+                        self.keep_splice_witnesses(&rung0, w),
+                    );
+                }
                 Ok(op)
             })
             .await;

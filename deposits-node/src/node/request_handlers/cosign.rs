@@ -1385,6 +1385,11 @@ impl Node {
                                     deposits_core::quorum_policy::default_quorum_begin_confs(
                                         self.wallet.network(),
                                     ),
+                                    &crate::node::one_vault::SpliceAsked {
+                                        depth: self.deposit_depth(),
+                                        operator: &pre_state.operator_key,
+                                        witnesses: request.params.get("splice_witnesses"),
+                                    },
                                 )
                             });
                             if let Err(e) = checked {

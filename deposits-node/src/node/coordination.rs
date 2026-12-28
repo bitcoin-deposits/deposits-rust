@@ -592,6 +592,11 @@ impl Node {
                             .iter()
                             .map(bitcoin::consensus::encode::serialize_hex)
                             .collect::<Vec<_>>());
+                        // DEP-20 §4: with them, our witness for input 1 of every rung
+                        if !plan.splice_witnesses.is_empty() {
+                            params["splice_witnesses"] =
+                                super::one_vault::splice_witnesses_param(&plan.splice_witnesses);
+                        }
                     }
                 }
                 // a one-vault ledger's rotation (vault_rotation.rs)
@@ -599,6 +604,13 @@ impl Node {
                     super::vault_rotation::rungs_being_recorded(&self.data_dir, ledger_id)
                 {
                     params["rotation_rungs_tx"] = serde_json::json!(rungs);
+                    // DEP-20 §4: with them, our witness for input 1 of every rung
+                    if let Some(w) = super::vault_rotation::splice_witnesses_being_recorded(
+                        &self.data_dir,
+                        ledger_id,
+                    ) {
+                        params["splice_witnesses"] = w;
+                    }
                 }
             }
         }
