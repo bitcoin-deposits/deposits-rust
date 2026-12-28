@@ -11,7 +11,7 @@ export class Custody {
     }
     /**
      * The keys to ask for their newest updates, each apart, as JSON: those that send the updates
-     * of its opener and of each author of a `DisputeAcquire`.
+     * of its opener and of each author of an `OperatorSeat` (DEP-23 §8.4).
      * @returns {string}
      */
     custodians() {
@@ -70,7 +70,8 @@ export class Custody {
     }
     /**
      * What it comes to, as JSON: `{wants: [sequence]}`, to be asked for (tag `n`) and taken before
-     * this is asked again; `{unread: why}`; or `{operator, members, expiry, sequence, height}`.
+     * this is asked again; `{unread: why}`; or `{operator, members, standbys, expiry, sequence, vacant,
+     * seated, height}`, `operator` null while the ledger is vacant.
      * @returns {string}
      */
     read() {
