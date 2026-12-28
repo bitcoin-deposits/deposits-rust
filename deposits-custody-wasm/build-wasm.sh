@@ -2,10 +2,14 @@
 # Build the web wallet's custody module into deposits-web/wallet/vendor, in the builder image of
 # deposits-audit-wasm (clang, wasm-bindgen-cli). NO_DOCKER=1 uses the host's own tools instead.
 #
-# The module in the repository was built with NO_DOCKER=1 by rustc 1.95.0 (59807616e) with its
-# wasm32-unknown-unknown target, clang 16.0.6 (CC_wasm32_unknown_unknown=clang-16) and
-# wasm-bindgen-cli 0.2.114, under the Cargo.lock of the commit it is in. Other versions give
-# other bytes; so does another place to build in, since paths end up in the module.
+# The module in the repository was built with NO_DOCKER=1 by rustc 1.99.0 (b940084d7) with its
+# wasm32-unknown-unknown target, Debian's clang 16.0.6 (CC_wasm32_unknown_unknown=clang-16,
+# AR_wasm32_unknown_unknown=llvm-ar-16) and wasm-bindgen-cli 0.2.114, under the Cargo.lock of the
+# commit it is in. Other versions give other bytes. So does another place for the tree, though no
+# path of it is in the module: with NO_DOCKER=1 the tree is named /work and cargo's home
+# /usr/local/cargo in what is compiled, as they are in the image, but cargo tells the crates of the
+# tree apart by where they are, and the order of what is in the module follows. The commit that
+# brought the module says where it was built. Where CARGO_TARGET_DIR is changes nothing.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -22,6 +26,9 @@ BUILD="set -e
 
 if [ -n "${NO_DOCKER:-}" ]; then
   export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target-wasm}"
+  CARGO_DIR="${CARGO_HOME:-$HOME/.cargo}"
+  export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$PWD=/work --remap-path-prefix=$CARGO_DIR=/usr/local/cargo"
+  export CFLAGS_wasm32_unknown_unknown="${CFLAGS_wasm32_unknown_unknown:-} -ffile-prefix-map=$PWD=/work -ffile-prefix-map=$CARGO_DIR=/usr/local/cargo"
   bash -c "$BUILD"
 else
   docker build -t "$IMAGE" deposits-audit-wasm/
