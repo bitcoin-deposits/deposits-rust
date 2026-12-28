@@ -11,9 +11,16 @@
 # ledger: a credit and a transfer, the cl members cosigning.  Last a wallet asks to leave: the
 # Rust key stages the vault's own keys again and rotates, and the rotation it built, signed by cl
 # keys alone, pays the exit on chain (DEP-20 §3, DEP-23 §4, §11.2).
+#
+# With RESTARTS=1 (the default) nodes are killed (SIGKILL) and started again on the way, and the
+# flow must go on with no hand: the removal's recorder between its record and the move's broadcast,
+# with m1, which cosigned the record and had signed no rung (step d); the Rust node with its
+# staging half done (step f), during the notice with its splice-in named, and between its first
+# rotation's QuorumBegin and the broadcast of rung 0 (step g).  A cl key told to sign no move of
+# this vault (:withhold-rungs; onevault-interop.sh's withhold and release) holds a move back for
+# as long as the kill needs.
 
 SUCCESSION=144
-rust_logged() { rust_log | grep -q "$1"; }
 # One recorder at a time, in the order of SHA256(base || key) over the vault's five keys, two
 # blocks a place, where base is the update a removal extends: here the one before op's tip.
 # turn_order SEQ prints the keys in that order, read off the Rust replica once its tip is SEQ.
@@ -42,6 +49,8 @@ check "the Rust node holds op's tip (sequence $SEQ0), and the turn order on the 
 EXPECT=$(first_recorder "$SEQ0"); need "$EXPECT" "the key whose turn to record is first"
 echo "   the order of turns on the update before sequence $SEQ0: $(turn_order "$SEQ0" | xargs)   ($i credits; first to record: $EXPECT)"
 TIP0=$(tip m1); PK[rust1]=$RPK
+# m1 and m2 cosign the removal and sign none of its rungs: its move waits, whoever records it
+[ "$RESTARTS" = 1 ] && { pace slow; withhold m1 m2; check "m1 and m2 are told to sign no move of this vault (they still cosign its records)" eval 'withholds m1 && withholds m2'; }
 check "op publishes a conflicting update at its tip sequence" okp "$(cld_ctl op "(:equivocate :ledger \"$L\")")"
 # a block at a time, each given its time, until the removal is recorded: a key waits two blocks
 # for each place before its own, and the keys before $EXPECT are held
@@ -60,11 +69,30 @@ echo "   QuorumRemoval at seq $SEQ0 cosigned by: $(cosigners "$U" | cut -c1-8 | 
 check "the QuorumRemoval on the relay is cosigned by the Rust key, m1 and m2" eq "$(cosigners "$U" | sort | xargs)" "$(printf '%s\n' "$RPK" "${PK[m1]}" "${PK[m2]}" | sort | xargs)"
 rust_at_removal() { [ "$(rust_tip)" = "$SEQ0 ${PK[$REC]}" ]; }
 check "the Rust replica's tip is sequence $SEQ0, recorded by $REC" wait_for 60 rust_at_removal
-MOVE=$(wait_for 90 spender "$R0" 0 && spender "$R0" 0); need "$MOVE" "the removal's move in the mempool"
+if [ "$RESTARTS" = 1 ]; then
+  if [ "$REC" = rust1 ]; then
+    check "the Rust node's record is made and its move waits for signatures" wait_for 60 rust_logged "removal on ${L:0:16}… recorded at seq $SEQ0; its move awaits signatures"
+  else
+    check "$REC's record is made and its move waits for signatures" wait_for 60 grep -aq "removal on ${L:0:8} recorded at seq $SEQ0; its move awaits signatures" "$(cld_dir "$REC")/node.log"
+  fi
+  check "nothing spends the vault yet" eval '! spender "$R0" 0'
+  # (a) the recorder dies between its record and the move's broadcast
+  if [ "$REC" = rust1 ]; then crash_rust; else crash_cld "$REC"; fi
+  # (b) a cl key that cosigned the record and has signed no rung dies too
+  OTHER=m1; [ "$REC" = m1 ] && OTHER=m2
+  crash_cld "$OTHER"
+  check "$OTHER, which cosigned the record and signed no rung, restarts" start_cld "$OTHER"
+  check "$OTHER holds the removal at its tip, and what it was told to withhold died with the process" eval '[ "$(lf "$OTHER" :SEQ) $(lf "$OTHER" :VACANT)" = "$SEQ0 T" ] && ! withholds "$OTHER"'
+  release m1 m2
+  if [ "$REC" = rust1 ]; then check "the Rust node, killed between its record and its move, restarts" start_rust
+  else check "$REC, killed between its record and its move, restarts" start_cld "$REC"; fi
+fi
+MOVE=$(wait_for 240 spender "$R0" 0 && spender "$R0" 0); need "$MOVE" "the removal's move in the mempool"
+pace
 echo "   move $MOVE signed by: $(witness_signers "$MOVE" | tr ' ' '\n' | cut -c1-8 | xargs)"
 if [ "$REC" = rust1 ]; then
   check "the Rust node recorded it on the proof it held, in its turn" rust_logged "Grounds for a removal on ${L:0:16}"
-  check "the Rust node gathered the move's signatures and broadcast it" wait_for 30 rust_logged "removal on ${L:0:16}… (seq $SEQ0): its move is signed by 3 keys and broadcast"
+  check "the Rust node gathered the move's signatures and broadcast it" wait_for 60 rust_logged "removal on ${L:0:16}… (seq $SEQ0): its move is signed by 3 keys and broadcast"
 else
   # the draw gave a cl key the first turn: the Rust key, whose signature the record and the move
   # need, judges and signs both, and records nothing itself
@@ -115,7 +143,16 @@ step "f  the seated Rust key stages a quorum of 3 + 2 without its own key"
 unmute
 PK[n1]=$(cld_pubkey n1); OWN[n1]=$(own_ledger n1); echo "   n1 ${PK[n1]}   (a key new to the vault)"
 rstage() { local o; o=$(rust_cli quorum add "$L" "$1" "$2" --role "$3" --succession-max-msats 100000000000); case "$o" in *"Quorum member added"*) return 0;; *) echo "      $o" >&2; return 1;; esac; }
-for n in m1 m2 n1; do check "the Rust key stages $n as a member: $n consents and the members cosign" rstage "${PK[$n]}" "${OWN[$n]}" member; done
+for n in m1 m2; do check "the Rust key stages $n as a member: $n consents and the members cosign" rstage "${PK[$n]}" "${OWN[$n]}" member; done
+if [ "$RESTARTS" = 1 ]; then
+  # (d) the seated winner dies with its staging half done
+  half() { [ "$(lf m1 :SEQ) $(lf m1 :STAGED)" = "$((SEAT + 2)) 2" ]; }
+  check "two of the five are staged" wait_for 60 half
+  crash_rust
+  check "the Rust node, killed with its staging half done, restarts" start_rust
+  check "its replica holds the two it staged, at its own tip" eq "$(rust_tip)" "$((SEAT + 2)) $RPK"
+fi
+check "the Rust key stages n1 as a member: n1 consents and the members cosign" rstage "${PK[n1]}" "${OWN[n1]}" member
 check "the Rust key stages m3 as a standby" rstage "${PK[m3]}" "${OWN[m3]}" standby
 check "the Rust key stages s1 as a standby: the staging is complete" rstage "${PK[s1]}" "${OWN[s1]}" standby
 STAGED=$((SEAT + 5)); U=$(relay_update "$STAGED" 43); need "$U" "the QuorumAddMember (type 43) at seq $STAGED on the relay"
@@ -132,18 +169,33 @@ FR=$(rust_cli quorum first-rotation "$L" --splice "$STX:$SV" --collateral-sats 2
 check "the splice-in is named; the rotation is not due before the new key's notice has run" bash -c "echo '$FR' | grep -q 'Due now: false'"
 sleep 20
 check "nor does the Rust node record one yet" eq "$(lf m1 :SEQ)" "$STAGED"
-mine "$SUCCESSION"   # key_notice_blocks is 144 too
+if [ "$RESTARTS" = 1 ]; then
+  # the winner dies during the notice, its splice-in named: nobody names it again
+  crash_rust
+  check "the Rust node, killed during the notice, restarts" start_rust
+  # and m1, m2 and m3 will sign none of the rotation's rungs: s1 and the Rust key are two of the three it needs
+  withhold m1 m2 m3
+fi
+if [ "$RESTARTS" = 1 ]; then mine "$((SUCCESSION - 6))"; pace slow; else mine "$SUCCESSION"; fi   # key_notice_blocks is 144 too
 QSEQ=$((STAGED + 1))
 rotated() { [ -n "$(relay_update "$QSEQ" 12)" ]; }
-check "once the notice has run the Rust node records its QuorumBegin (sequence $QSEQ)" wait_for 240 rotated
+check "once the notice has run the Rust node records its QuorumBegin (sequence $QSEQ)" wait_for "$(( $(blocks 12) + 240 ))" rotated
 U=$(relay_update "$QSEQ" 12); need "$U" "the QuorumBegin (type 12) at seq $QSEQ on the relay"
 echo "   QuorumBegin at seq $QSEQ cosigned by: $(cosigners "$U" | cut -c1-8 | xargs)"
 OLD="${PK[m1]}|${PK[m2]}|${PK[m3]}|${PK[s1]}|$RPK"
 check "T + 1 = 4 keys of the old vault signed it (it seats a new key), the Rust key's own among them" eq "$(cosigners "$U" | grep -cE "^($OLD)$") $(cosigners "$U" | grep -c "^$RPK$")" "4 1"
 check "the Rust node recorded it as its first rotation" wait_for 60 rust_logged "first rotation of ${L:0:16}… recorded at seq $QSEQ"
-R1=$(wait_for 120 spender "$MOVE" 0 && spender "$MOVE" 0); need "$R1" "the rotation's rung 0 in the mempool"
+if [ "$RESTARTS" = 1 ]; then
+  # (a) again: the Rust node dies between its first rotation's QuorumBegin and the broadcast of rung 0
+  sleep 10
+  check "its rungs wait for signatures: nothing spends the vault" eval '! spender "$MOVE" 0'
+  crash_rust; release m1 m2 m3
+  check "the Rust node, killed between its QuorumBegin and rung 0, restarts" start_rust
+fi
+R1=$(wait_for 240 spender "$MOVE" 0 && spender "$MOVE" 0); need "$R1" "the rotation's rung 0 in the mempool"
+pace
 echo "   rung 0 $R1 signed by: $(witness_signers "$R1" | tr ' ' '\n' | cut -c1-8 | xargs)"
-check "the Rust node gathered the rungs' signatures and broadcast rung 0" rust_logged "rotation on ${L:0:16}… (seq $QSEQ): its move is signed by [3-5] keys and broadcast"
+check "the Rust node gathered the rungs' signatures and broadcast rung 0" wait_for 60 rust_logged "rotation on ${L:0:16}… (seq $QSEQ): its move is signed by [3-5] keys and broadcast"
 check "T = 3 keys of the old vault signed rung 0 (bitcoind accepted it)" eq "$(witness_signers "$R1" | wc -w)" 3
 check "its second input is the splice-in, signed by the Rust key" eq "$(txj "$R1" | jq_ "print(len(t['vin']), t['vin'][1]['txid'], t['vin'][1]['vout'], len(t['vin'][1]['txinwitness']))")" "2 $STX $SV 2"
 confirm "$R1"

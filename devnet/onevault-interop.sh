@@ -22,7 +22,11 @@
 #                    what is read after a broadcast is read in the mempool or in a block.
 #   ACT=1            the Rust key acts on its own: it is seated as a member (m3 a standby), and
 #                    after the rotation devnet/onevault-interop-act.sh runs in place of step d:
-#                    the Rust key records the removal, and takes the seat when it is drawn
+#                    the Rust key records the removal, and takes the seat when it is drawn.  Nodes
+#                    are killed and restarted on the way (RESTARTS=0: none are), and then
+#                    devnet/onevault-interop-splice.sh runs on a second ledger (SPLICE=0: not):
+#                    a rotation and two removals that take a splice-in
+#   ONLY=splice      with ACT=1: the second ledger's steps alone
 #
 # Every step is read back from the cl nodes' control sockets, from bitcoind, or from the relay's
 # store.  Ends "N checks, M failures".
@@ -38,6 +42,14 @@ NET=$CLD_CHAIN; EVERY=${OV_BLOCK_EVERY:-0}
 DEPTH=3; [ "$NET" = regtest ] && DEPTH=1
 # blocks N: the seconds N blocks are given to arrive (three times their interval, and a minute)
 blocks() { echo $(( $1 * EVERY * 3 + 60 )); }
+# pace [slow]: with a ticker, its blocks come every SLOW_EVERY seconds from the next one on, or (no
+# argument) every OV_BLOCK_EVERY again.  A move not confirmed six blocks after its record is bumped a
+# rung (DEP-03, fee ladder), and neither implementation records a removal from a vault a higher rung
+# made: where a node is killed with a move unsigned, the blocks are slowed, so that the outage is
+# short of six blocks, as a few minutes' outage is at ten minutes a block.
+EVERY0=$EVERY; SLOW_EVERY=${SLOW_EVERY:-40}
+pace() { [ "$EVERY0" -gt 0 ] || return 0
+         if [ "${1:-}" = slow ]; then ticker_pace "$SLOW_EVERY"; EVERY=$SLOW_EVERY; sleep $((EVERY0 + 1)); else ticker_pace; EVERY=$EVERY0; fi; OV_BLOCK_EVERY=$EVERY; }
 MUTE="${MUTE-m3 s1}"
 CL_KEYS=(m1 m2 m3 s1); CHECKS=0; FAILS=0; ACT="${ACT:-0}"
 # the seat each key is staged in: 0 a member, 1 a standby
@@ -49,7 +61,16 @@ eq()    { [ "$1" = "$2" ]; }
 mute() { local n; for n in $MUTE; do cld_ctl "$n" "(:adversary :set :mute t)" >/dev/null 2>&1; done; }
 unmute() { local n; for n in $MUTE; do cld_ctl "$n" "(:adversary :set :mute nil)" >/dev/null 2>&1; done; }
 stop_rust() { local p; p=$(cat "$RDIR/rust.pid" 2>/dev/null) && [ -n "$p" ] && kill "$p" 2>/dev/null; rm -f "$RDIR/rust.pid"; }
-finish() { unmute; for n in $MUTE; do cld_ctl "$n" "(:adversary :set :hold-removals nil)" >/dev/null 2>&1; done; [ "${KEEP:-0}" = 1 ] || stop_rust; echo; echo "$CHECKS checks, $FAILS failures"; [ "$FAILS" -eq 0 ]; exit; }
+# crash_rust, crash_cld NAME: the process is killed where it stands (SIGKILL), and is gone
+gone() { local i; for i in $(seq 1 100); do kill -0 "$1" 2>/dev/null || return 0; sleep 0.1; done; return 1; }
+crash_rust() { local p; p=$(cat "$RDIR/rust.pid" 2>/dev/null) && [ -n "$p" ] && kill -9 "$p" 2>/dev/null && gone "$p"; rm -f "$RDIR/rust.pid"; }
+crash_cld() { local p; p=$(cld_pid "$1") && [ -n "$p" ] && kill -9 "$p" 2>/dev/null && gone "$p"; rm -f "$(cld_dir "$1")/cld.pid"; }
+RESTARTS="${RESTARTS:-1}"
+# withhold NAME...: the cl keys named sign no move of ledger L's vault (they still cosign its records); release ends it
+withhold() { local n; for n in "$@"; do cld_ctl "$n" "(:adversary :set :withhold-rungs \"${L:0:16}\")" >/dev/null; done; }
+release()  { local n; for n in "$@"; do cld_ctl "$n" "(:adversary :set :withhold-rungs nil)" >/dev/null; done; }
+withholds() { cld_ctl "$1" "(:adversary)" | grep -q ":WITHHOLD-RUNGS \"${L:0:16}\""; }
+finish() { pace; unmute; for n in $MUTE m1 m2 m3 s1; do cld_ctl "$n" "(:adversary :set :hold-removals nil :withhold-rungs nil :mute nil)" >/dev/null 2>&1; done; [ "${KEEP:-0}" = 1 ] || stop_rust; echo; echo "$CHECKS checks, $FAILS failures"; [ "$FAILS" -eq 0 ]; exit; }
 trap '[ "${KEEP:-0}" = 1 ] || stop_rust' EXIT   # however the run ends
 need()  { [ -n "$1" ] || { echo "FAIL  $2: cannot go on"; FAILS=$((FAILS+1)); CHECKS=$((CHECKS+1)); finish; }; }
 okp()   { case "$1" in *":STATUS :OK"*) return 0;; *) echo "      $1" >&2; return 1;; esac; }
@@ -90,6 +111,7 @@ rust_follows() { [ "$(grep -c '^{"type":"Update"' "$RDIR/wallet/ledgers/$L.jsonl
 # the Rust replica's tip: its sequence and who recorded it
 rust_tip() { grep '^{"type":"Update"' "$RDIR/wallet/ledgers/$L.jsonl" | tail -1 | jq_ "u=t.get('update', t); print(u.get('sequence_number'), bytes(u.get('operator_id')).hex())"; }
 rust_log() { sed 's/\x1b\[[0-9;]*m//g' "$RDIR/node.log"; }
+rust_logged() { rust_log | grep -q "$1"; }
 rust_running() { local p; p=$(cat "$RDIR/rust.pid" 2>/dev/null) && [ -n "$p" ] && kill -0 "$p" 2>/dev/null; }
 start_rust() {
   rust_running && return 0
@@ -148,6 +170,14 @@ declare -A PK OWN
 for n in op "${CL_KEYS[@]}"; do PK[$n]=$(cld_pubkey "$n"); echo "   $n ${PK[$n]}"; done
 echo "   rust1 $RPK   ledger ${RL:0:16}   height $(bcli getblockcount), relay $RELAY_URL"
 check "its ledger is on the relay (a taker of its cosignatures fetches it by #d)" [ -n "$(L=$RL relay_update 0)" ]
+RX=$(python3 -c "import sys; print(bytes.fromhex('$RPK')[1:].hex())")
+# the witness of a vault spend: a signature or an empty item per key, k_{N-1} down to k_0, then script and control block
+witness_signers() { txj "$1" | jq_ "
+import re
+w=t['vin'][0]['txinwitness']; keys=re.findall('20([0-9a-f]{64})(?:ac|ba)', w[-2])   # <k> OP_CHECKSIG / OP_CHECKSIGADD
+print(' '.join(k for k, s in zip(reversed(keys), w[:-2]) if s))"; }
+
+[ "$ACT" = 1 ] && [ "${ONLY:-}" = splice ] && { source "$HERE/devnet/onevault-interop-splice.sh"; finish; }
 
 step "a  op seats 3 members and 2 standbys, one of them the Rust key, on a funded vault"
 for n in "${CL_KEYS[@]}"; do OWN[$n]=$(own_ledger "$n"); done
@@ -193,12 +223,6 @@ need "$([ "$R0" != NIL ] && echo "$R0")" "rung 0: $QB"
 U=$(relay_update "$QSEQ")
 check "the rotating QuorumBegin carries the Rust key's cosignature" cosigned_by "$U" "$RPK"
 check "rung 0 is broadcast: it spends the funded vault, in the mempool or a block" eq "$(spender "$FTX" "$FV")" "$R0"
-RX=$(python3 -c "import sys; print(bytes.fromhex('$RPK')[1:].hex())")
-# the witness of a vault spend: a signature or an empty item per key, k_{N-1} down to k_0, then script and control block
-witness_signers() { txj "$1" | jq_ "
-import re
-w=t['vin'][0]['txinwitness']; keys=re.findall('20([0-9a-f]{64})(?:ac|ba)', w[-2])   # <k> OP_CHECKSIG / OP_CHECKSIGADD
-print(' '.join(k for k, s in zip(reversed(keys), w[:-2]) if s))"; }
 echo "   rung 0 signed by: $(witness_signers "$R0" | tr ' ' '\n' | cut -c1-8 | xargs)"
 check "rung 0's witness holds the Rust key's signature (bitcoind accepted it)" bash -c "echo '$(witness_signers "$R0")' | grep -q '$RX'"
 confirm "$R0"
@@ -207,7 +231,7 @@ check "it pays w2's exit" [ "$(txj "$R0" | jq_ "print(sum(round(o['value']*1e8) 
 VAULT2=$(txj "$R0" | jq_ "print(t['vout'][0]['scriptPubKey']['address'])")
 check "op names rung 0's first output as the vault" eq "$(lf op :RESERVES-ID)" "$VAULT2"
 
-[ "$ACT" = 1 ] && { source "$HERE/devnet/onevault-interop-act.sh"; finish; }
+[ "$ACT" = 1 ] && { source "$HERE/devnet/onevault-interop-act.sh"; [ "${SPLICE:-1}" = 1 ] && source "$HERE/devnet/onevault-interop-splice.sh"; finish; }
 
 step "d  the operator equivocates: the vault's keys remove it, the Rust key among them"
 # m3 and s1 neither record nor sign a removal: three of the five keys are left, the Rust key one
