@@ -1,7 +1,8 @@
 //! The fold's DEP-23 rules against the vectors cl-deposits generates
 //! (`inspect/gen-onevault-vectors.lisp`), each judged from its file alone: a winner passed over
 //! (§8.1, §8.5), who signs a drawn operator's staging (§8.4), an `OperatorSeat` and its draw
-//! (§8.2-8.4), and a removal for fraud (§5, §6).
+//! (§8.2-8.4), a removal for fraud (§5, §6), and a removal from the vault a higher rung made
+//! (DEP-03 §Fee ladder).
 
 use bitcoin::secp256k1::PublicKey;
 use deposits_protocol::onevault;
@@ -823,4 +824,138 @@ fn a_seated_winner_convicted_leaves_by_a_removal_for_fraud() {
         let (state, u) = fault_case(start);
         assert_eq!(apply(&mut state.clone(), &u).err().as_deref(), rule, "{start}");
     }
+}
+
+/// DEP-03 §Fee ladder, DEP-23 §6: a removal from the vault a higher rung made
+/// (`removal_bumped_rung.json`). The fold keeps the rung fees of the record that made the
+/// vault, reads no chain, and takes the removal whose amounts are the books less the lowest
+/// rung fee that gives them; the move, rebuilt from the vault the confirmed rung left, is the
+/// file's byte for byte.
+#[test]
+fn a_removal_from_the_vault_a_higher_rung_made() {
+    use bitcoin::hashes::Hash;
+    use deposits_protocol::onevault::{RemovalCase, Vault};
+    let v: Value =
+        serde_json::from_str(include_str!("vectors/removal_bumped_rung.json")).unwrap();
+    let history = updates(&v["ledger"]);
+    let mut l = replay(&history);
+    let r = update(&v["removal"]);
+    assert_eq!(l.ledger_id_hex(), v["ledger_id"].as_str().unwrap());
+    assert_eq!(r.previous_hash, l.chain_tip_hash, "the removal extends its last update");
+    let sats = |x: &Value| x.as_u64().unwrap();
+    let list = |x: &Value| -> Vec<u64> { x.as_array().unwrap().iter().map(sats).collect() };
+    let books = (l.reserves_amount + l.collateral_amount) / 1000;
+    assert_eq!(books, sats(&v["recorded_vault_sats"]), "the books are rung 0's");
+    let fees = list(&v["rung_fees_sats"]);
+    assert_eq!(l.rung_fees(), fees, "the fold keeps what each rung pays above rung 0");
+    let fee0 = 2 * (46 + 30 * 5 + 43 + 43);
+    assert_eq!(fees, vec![0, fee0, 3 * fee0, 7 * fee0]);
+    let k = sats(&v["confirmed_rung"]) as usize;
+    let sv = &v["spent_vault"];
+    assert_eq!(sats(&sv["sats"]), books - fees[k], "the vault holds the rung's fee less");
+    let outpoint = l.vault_outpoint.clone().unwrap();
+    assert_eq!(hex::encode(outpoint.txids[k]), sv["txid"].as_str().unwrap());
+    assert_eq!(u64::from(outpoint.vout), sats(&sv["vout"]));
+
+    let LedgerOperation::QuorumRemoval {
+        quorum_members,
+        quorum_standbys,
+        ledger_hash,
+        reserves_id,
+        amount,
+        collateral_amount,
+        removed_keys,
+        rotation_rungs,
+        vacate_reason,
+        ..
+    } = op(&r)
+    else {
+        panic!("not a QuorumRemoval");
+    };
+    assert_eq!(vacate_reason, None, "the operator stays");
+    assert_eq!(removed_keys, keys(&v["removed_keys"]));
+    let need = l.cosign_requirement(&op(&r), r.block_height);
+    assert_eq!(need.required, 3);
+    r.verify_operator_signature().unwrap();
+    r.verify_cosign_signatures(&need.signers, need.required).unwrap();
+    assert_eq!(
+        (amount, collateral_amount),
+        (sats(&v["reserves_amount_msats"]), sats(&v["collateral_amount_msats"]))
+    );
+
+    // §6 with V the vault on chain, and with V the books
+    let left = l.vault_keys().len() - removed_keys.len();
+    let case = l.removal_case(vacate_reason);
+    assert_eq!(case, RemovalCase::Stays);
+    let plan = l.removal_plan_short(case, &[], left, 0, None, fees[k]).unwrap();
+    assert_eq!((plan.reserves_msats, plan.collateral_msats), (amount, collateral_amount));
+    assert_eq!(plan.reserves_msats, l.reserves_amount, "reserves are unchanged");
+    assert_eq!(
+        plan.collateral_msats,
+        1000 * (sats(&sv["sats"]) - fee0) - l.reserves_amount,
+        "collateral is what the vault holds past them, less the fee"
+    );
+    let at_books = l.removal_plan(case, &[], left, 0, None).unwrap();
+    assert_ne!(at_books.collateral_msats, collateral_amount, "rung 0's amounts are others");
+    for lower in &fees[..k] {
+        let p = l.removal_plan_short(case, &[], left, 0, None, *lower).unwrap();
+        assert_ne!((p.reserves_msats, p.collateral_msats), (amount, collateral_amount));
+    }
+    assert_eq!(onevault::plan_rung_fees(&plan), list(&v["rung_fees_after_sats"]));
+
+    // the move, from the vault the confirmed rung left
+    let next_keys: Vec<PublicKey> =
+        quorum_members.iter().chain(&quorum_standbys).map(|m| m.pubkey).collect();
+    let next = Vault::build(&next_keys, ledger_hash).unwrap();
+    assert!(next.is_named(&reserves_id), "reserves_id is the vault of the keys left");
+    let spent = bitcoin::OutPoint {
+        txid: bitcoin::Txid::from_byte_array(
+            hex::decode(sv["txid"].as_str().unwrap()).unwrap().try_into().unwrap(),
+        ),
+        vout: sats(&sv["vout"]) as u32,
+    };
+    let want = v["rungs"].as_array().unwrap();
+    assert_eq!((plan.rungs.len(), want.len()), (4, 4));
+    for (i, (rung, w)) in plan.rungs.iter().zip(want).enumerate() {
+        let tx =
+            onevault::build_removal(spent, None, &next.script_pubkey(), &[], rung, &r.previous_hash)
+                .unwrap();
+        let theirs: bitcoin::Transaction =
+            bitcoin::consensus::deserialize(&hex::decode(w["tx"].as_str().unwrap()).unwrap())
+                .unwrap();
+        assert_eq!(
+            bitcoin::consensus::encode::serialize(&tx),
+            {
+                let mut t = theirs;
+                t.input.iter_mut().for_each(|i| i.witness.clear());
+                bitcoin::consensus::encode::serialize(&t)
+            },
+            "rung {i}: the transaction"
+        );
+        assert_eq!(rotation_rungs[i], onevault::txid_bytes(&tx.compute_txid()), "rung {i}: its id");
+        assert_eq!(hex::encode(rotation_rungs[i]), w["txid"].as_str().unwrap());
+        let paid: u64 = tx.output.iter().map(|o| o.value.to_sat()).sum();
+        assert_eq!(sats(&sv["sats"]) - paid, fee0 << i, "rung {i}: its fee, out of what the vault holds");
+    }
+
+    // the fold, which reads no chain: the recorded amounts are taken, rung 0's are not
+    let mut wrong = r.clone();
+    let mut o = op(&r);
+    if let LedgerOperation::QuorumRemoval { collateral_amount, .. } = &mut o {
+        *collateral_amount = at_books.collateral_msats + 1000;
+    }
+    wrong.message = deposits_protocol::tlv::TlvEncode::tlv_encode(&o);
+    assert_eq!(
+        l.clone().apply_update_in_place(&wrong).map(|_| ()).map_err(|e| match e {
+            DepositsError::ProtocolViolation { violation_type, .. } => violation_type,
+            e => e.to_string(),
+        }),
+        Err("removal_amounts".to_string()),
+        "amounts no rung of the record gives are refused"
+    );
+    apply(&mut l, &r).unwrap();
+    assert_eq!((l.reserves_amount, l.collateral_amount), (amount, collateral_amount));
+    assert_eq!(l.rung_fees(), list(&v["rung_fees_after_sats"]));
+    assert!(l.vacant.is_none() && l.seated_operator().is_some());
+    assert_eq!(l.vault_keys().len(), 4);
 }
