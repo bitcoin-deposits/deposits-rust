@@ -63,7 +63,7 @@ RESTARTS="${RESTARTS:-1}"
 withhold() { local n; for n in "$@"; do cld_ctl "$n" "(:adversary :set :withhold-rungs \"${L:0:16}\")" >/dev/null; done; }
 release()  { local n; for n in "$@"; do cld_ctl "$n" "(:adversary :set :withhold-rungs nil)" >/dev/null; done; }
 withholds() { cld_ctl "$1" "(:adversary)" | grep -q ":WITHHOLD-RUNGS \"${L:0:16}\""; }
-finish() { unmute; for n in $MUTE m1 m2 m3 s1; do cld_ctl "$n" "(:adversary :set :hold-removals nil :withhold-rungs nil :mute nil)" >/dev/null 2>&1; done; [ "${KEEP:-0}" = 1 ] || stop_rust; echo; echo "$CHECKS checks, $FAILS failures"; [ "$FAILS" -eq 0 ]; exit; }
+finish() { [ "$EVERY" -gt 0 ] && start_ticker; unmute; for n in $MUTE m1 m2 m3 s1; do cld_ctl "$n" "(:adversary :set :hold-removals nil :withhold-rungs nil :mute nil)" >/dev/null 2>&1; done; [ "${KEEP:-0}" = 1 ] || stop_rust; echo; echo "$CHECKS checks, $FAILS failures"; [ "$FAILS" -eq 0 ]; exit; }
 trap '[ "${KEEP:-0}" = 1 ] || stop_rust' EXIT   # however the run ends
 need()  { [ -n "$1" ] || { echo "FAIL  $2: cannot go on"; FAILS=$((FAILS+1)); CHECKS=$((CHECKS+1)); finish; }; }
 okp()   { case "$1" in *":STATUS :OK"*) return 0;; *) echo "      $1" >&2; return 1;; esac; }
@@ -159,10 +159,10 @@ bumped_removal_checks() {
   local vs; vs=$(txj "$MOVE" | jq_ "print(46 + 30*5 + sum(9 + len(o['scriptPubKey']['hex'])//2 for o in t['vout']))")
   check "the removal's move is built on what the vault holds on chain: what it leaves unpaid is a rung's fee, $RATE sat/vB over its $vs vB or a doubling" \
     eval '[ "$fee" = "$((RATE * vs))" ] || [ "$fee" = "$((2 * RATE * vs))" ] || [ "$fee" = "$((4 * RATE * vs))" ] || [ "$fee" = "$((8 * RATE * vs))" ]'
-  removal_books() { [ "$(( $(lf "$1" :RESERVES) + $(lf "$1" :COLLATERAL) ))" = "$(txj "$MOVE" | jq_ "print(round(t['vout'][0]['value']*1e8)*1000)")" ]; }
-  for n in m1 m2 n1; do check "$n's books after the removal are the next vault's value: reserves of what is owed, no collateral" wait_for 90 removal_books "$n"; done
-  check "m1, m2 and n1 agree on the removal's amounts" eq "$(lf m1 :RESERVES) $(lf m1 :COLLATERAL)" "$(lf m2 :RESERVES) $(lf m2 :COLLATERAL)"
-  check "and so does a replica that holds no key (n1)" eq "$(lf n1 :RESERVES) $(lf n1 :COLLATERAL)" "$(lf m1 :RESERVES) $(lf m1 :COLLATERAL)"
+  # every cl key of the vault folds it, the two that sign nothing in this run as well
+  removal_books() { local r c; r=$(lf "$1" :RESERVES); c=$(lf "$1" :COLLATERAL); [ -n "$r" ] && [ "$((r + ${c:-0}))" = "$(txj "$MOVE" | jq_ "print(round(t['vout'][0]['value']*1e8)*1000)")" ]; }
+  for n in m1 m2 m3 s1; do check "$n's books after the removal are the next vault's value: reserves of what is owed, no collateral" wait_for 90 removal_books "$n"; done
+  check "the four agree on the removal's amounts" eq "$(for n in m1 m2 m3 s1; do echo "$(lf $n :RESERVES) $(lf $n :COLLATERAL)"; done | sort -u | wc -l)" 1
 }
 
 step "0  the devnet, and a deposits-node beside it"
@@ -226,11 +226,9 @@ check "op stages the Rust key again (a second consent)" stage "$RPK" "$RL" "$(ro
 check "op has five staged" eq "$(lf op :STAGED)" 5
 PLAN=$(cld_ctl op "(:rotate-vault :ledger \"$L\")"); P0=$(sx "$PLAN" ":TXID")
 check "op plans the rotation" okp "$PLAN"
-# The miner will not take rung 0: its fee counts for nothing in this bitcoind's blocks (the move
-# stays in its mempool, and a rung that pays more replaces it as any would).  Said before the
-# move exists, so that no block comes between its broadcast and this.
-check "the miner is told to leave the planned rung 0 out of its blocks" bcli prioritisetransaction "$P0" 0 -100000000
-HB=$(bcli getblockcount)
+# The miner will not take this rotation's rung 0 (step c2).  It can be told so only once the move
+# is in its mempool, so with a ticker no block is mined from here until it has been told.
+[ "$EVERY" -gt 0 ] && stop_ticker
 QB=$(CLD_CTL_TIMEOUT=240 cld_ctl op "(:begin-quorum :ledger \"$L\")"); R0=$(sx "$QB" ":TXID"); QSEQ=$(sx "$QB" ":SEQ")
 check "op records its QuorumBegin and the rungs are signed" [ -n "$R0" -a "$R0" != NIL ]
 need "$([ "$R0" != NIL ] && echo "$R0")" "rung 0: $QB"
@@ -240,10 +238,15 @@ check "rung 0 is broadcast: it spends the funded vault, in the mempool or a bloc
 echo "   rung 0 signed by: $(witness_signers "$R0" | tr ' ' '\n' | cut -c1-8 | xargs)"
 check "rung 0's witness holds the Rust key's signature (bitcoind accepted it)" bash -c "echo '$(witness_signers "$R0")' | grep -q '$RX'"
 step "c2 no block takes rung 0: six blocks on rung 1 replaces it, and the vault is the one rung 1 made"
-check "the rung 0 broadcast is the planned move, which the miner leaves out" eq "$R0" "$P0"
+# The miner leaves rung 0 out of its blocks: its fee counts for nothing there (bitcoind's
+# prioritisetransaction).  The move stays in the mempool, and a rung that pays more replaces it
+# as it would any other.
+check "the miner is told to leave rung 0 out of its blocks" bcli prioritisetransaction "$R0" 0 -100000000
+[ "$EVERY" -gt 0 ] && start_ticker
+check "rung 0 is the move op planned, and no block has taken it" eval '[ "$R0" = "$P0" ] && ! in_block "$R0"'
 # what rung 0 pays, read while the mempool has it
 RUNG0=$(txj "$R0" | jq_ "print(' '.join(str(round(o['value']*1e8)) for o in t['vout']))"); IN0=$(txj "$FTX" | jq_ "print(round(t['vout'][$FV]['value']*1e8))")
-FEE0=$(( IN0 - $(echo $RUNG0 | tr ' ' '+') )); OUT0=${RUNG0%% *}
+FEE0=$(( IN0 - ($(echo $RUNG0 | tr ' ' '+')) )); OUT0=${RUNG0%% *}
 # DEP-03 rotation_vsize over its outputs, and the height its mempool entry was made at
 VS0=$(txj "$R0" | jq_ "print(46 + 30*5 + sum(9 + len(o['scriptPubKey']['hex'])//2 for o in t['vout']))"); H_IN=$(bcli getmempoolentry "$R0" | jq_ "print(t['height'])")
 check "rung 0 pays the ledger's feerate over rotation_vsize ($VS0 vB): $FEE0 sats" [ "$FEE0" -gt 0 -a "$((FEE0 % VS0))" = 0 ]
