@@ -641,6 +641,10 @@ pub struct LedgerState {
     /// The outpoint of the record that made the vault, by each rung that may have made it.
     #[serde(default)]
     pub vault_outpoint: Option<super::one_vault::VaultOutpoint>,
+    /// DEP-03 §Fee ladder: what each rung of the record that made the vault pays above its
+    /// rung 0, in sats and rung order (read through [`LedgerState::rung_fees`]).
+    #[serde(default)]
+    pub vault_rung_fees: Vec<u64>,
     /// The `block_height` of the last update applied.
     #[serde(default)]
     pub last_height: u32,
@@ -1028,6 +1032,7 @@ impl LedgerState {
             seated: None,
             drawn: Vec::new(),
             vault_outpoint: None,
+            vault_rung_fees: Vec::new(),
             last_height: 0,
         }
     }
@@ -1472,6 +1477,9 @@ impl LedgerState {
                 // function of the recorded cutoff (absent: height − margin).
                 let qb_cutoff = exit_cutoff_height
                     .unwrap_or(apply_ctx().height.saturating_sub(EXIT_CUTOFF_MARGIN_BLOCKS));
+                // DEP-03 §Fee ladder: read before anything is settled, over the outputs this
+                // rotation pays.
+                let rung_fees = next.rotation_rung_fees(operation, apply_ctx().height);
                 let spins = next.dormancy_spin_outs(qb_cutoff);
                 let nexits = exit_outputs.len() as u32;
                 let spins_ok = spins.len() == dormancy_outputs.len()
@@ -1705,6 +1713,7 @@ impl LedgerState {
                 next.quorum_members = promoted;
                 next.quorum_state = QuorumState::Active;
                 next.quorum_at_fork.clear();
+                next.vault_rung_fees = rung_fees;
                 next.vault_outpoint = Some(super::one_vault::VaultOutpoint {
                     vout: *new_outpoint_vout,
                     txids: if rotation_rungs.is_empty() {

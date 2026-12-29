@@ -340,8 +340,36 @@ pub fn removal_fee(
     feerate * (1u64 << rung) * removal_vsize(voters, n_stakes, splice, ret)
 }
 
-/// The §6 plan of a removal of a vault as its ledger's books stand: the vault holds the
-/// reserves and the collateral its record says, and the fee is at its reference feerate.
+/// DEP-03 §Fee ladder: what each rung of `plan` leaves the next vault below rung 0's, in sats
+/// and rung order: the rung's extra fee where the operator stays, 0 where the stake outputs
+/// bear it.
+pub fn plan_rung_fees(plan: &RemovalPlan) -> Vec<u64> {
+    let v0 = plan.rungs.first().map_or(0, |r| r.next_vault);
+    plan.rungs.iter().map(|r| v0.saturating_sub(r.next_vault)).collect()
+}
+
+/// DEP-03 §Fee ladder: what each of `rungs` rungs of a rotation pays above its rung 0, in sats
+/// and rung order: `(2^i - 1) × fee_0`, `fee_0` the feerate times `rotation_vsize` over the
+/// new vault, `extra_spk_lengths` and the anchor. `splice_vsize` is the splice-in's term (0
+/// with none).
+pub fn rotation_rung_fees(
+    voters: usize,
+    feerate: u64,
+    extra_spk_lengths: &[usize],
+    splice_vsize: u64,
+    rungs: usize,
+) -> Vec<u64> {
+    let mut lens = vec![34usize];
+    lens.extend_from_slice(extra_spk_lengths);
+    lens.push(34);
+    let fee0 = feerate * (rotation_vsize(voters, &lens, false) + splice_vsize);
+    (0..rungs.clamp(1, RUNGS)).map(|i| ((1u64 << i) - 1) * fee0).collect()
+}
+
+/// The §6 plan of a removal of a vault from its ledger's books: the vault holds the reserves
+/// and the collateral its record says less `short_sats`, the extra fee of the rung of that
+/// record's move that confirmed (DEP-03 §Fee ladder: 0 for rung 0), and the fee is at its
+/// reference feerate.
 pub fn ledger_removal_plan(
     case: RemovalCase,
     reserves_msats: u64,
@@ -353,12 +381,16 @@ pub fn ledger_removal_plan(
     recipients: usize,
     splice_msats: u64,
     return_spk_len: Option<usize>,
+    short_sats: u64,
 ) -> Result<RemovalPlan, RemovalShort> {
     let feerate = reference_feerate.map(u64::from).unwrap_or(DEFAULT_FEERATE);
     let splice = splice_msats > 0;
+    let vault = ((reserves_msats + collateral_msats) / 1000)
+        .checked_sub(short_sats)
+        .ok_or(RemovalShort("the vault holds less than the rung that made it paid"))?;
     removal_plan(
         case,
-        (reserves_msats + collateral_msats) / 1000,
+        vault,
         splice_msats / 1000,
         obligations_msats,
         reserves_msats,

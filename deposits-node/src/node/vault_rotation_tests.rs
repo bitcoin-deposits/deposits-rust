@@ -874,7 +874,13 @@ async fn the_vault_a_higher_rung_made_is_rotated_and_its_operator_removed() {
         mv.output.iter().map(|o| o.value.to_sat()).sum::<u64>() < holds,
         "it spends what the vault holds on chain, and pays a fee out of it"
     );
-    assert_eq!(amount, before.reserves_amount, "reserves are whole");
+    assert_eq!(amount, before.total_deposit_balance(), "the removal leaves reserves of what is owed");
+    assert_eq!(collateral_amount, 0, "and the absent operator's stake leaves the vault");
+    assert!(
+        mv.output.len() == 3 && mv.output[1].value.to_sat() > 0,
+        "its stake returns, less the fee and what rung 1 took: {:?}",
+        mv.output
+    );
     w.net.mine(1, &w.nodes());
     let folded = recorder.ledger(id).state;
     assert!(folded.vacant.is_some());

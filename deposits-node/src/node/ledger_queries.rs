@@ -1590,10 +1590,13 @@ impl Node {
             signed.push(tx);
         }
         match self.wallet.broadcast(&signed[0]) {
-            Ok(t) => tracing::info!(
-                "auto_rotation: broadcast rung 0 {} after its QuorumBegin",
-                t
-            ),
+            Ok(t) => {
+                self.note_rung_sent(t, self.wallet.get_block_height().unwrap_or(0));
+                tracing::info!(
+                    "auto_rotation: broadcast rung 0 {} after its QuorumBegin",
+                    t
+                )
+            }
             Err(e) => tracing::warn!("rotation broadcast failed (members rebroadcast): {}", e),
         }
         for (i, tx) in signed.iter().enumerate() {
@@ -2101,8 +2104,8 @@ impl Node {
     /// DEP-03 §"Rotation ordering" and §Fee ladder: for every ledger we replicate whose latest
     /// QuorumBegin's rotation has no rung confirmed and is not held, take its rungs from the
     /// published Kind 9107 events (whoever published them); resume signing a rotation of ours
-    /// recorded but not yet signed; then rebroadcast every rotation we hold, moving to rung i
-    /// once its QuorumBegin is 6·i blocks old.
+    /// recorded but not yet signed; then rebroadcast every rotation we hold, moving to rung
+    /// i + 1 once rung i has been broadcast and has gone six blocks unconfirmed.
     pub(crate) async fn rebroadcast_inflight_rotations(&self) {
         use bitcoin::hashes::Hash;
         use deposits_core::TlvDecode;
@@ -2292,12 +2295,68 @@ impl Node {
             if deepest >= 1 {
                 continue; // in a block, kept: nothing to send while it is
             }
-            let want = ((tip.saturating_sub(r.qb_height) / Self::RUNG_BUMP_BLOCKS) as usize)
-                .min(r.rungs.len().saturating_sub(1));
-            if let Some(tx) = r.rungs[..=want].iter().rev().flatten().next() {
-                let _ = self.wallet.broadcast(tx);
+            // Rotation ordering step 4: rung 0 first, whatever the record's age; rung i + 1
+            // only once rung i was broadcast by us, or shown by our mempool, and six blocks
+            // have been mined since. With nothing known sent, the highest rung the mempool
+            // shows is where we are.
+            let ids: Vec<Option<bitcoin::Txid>> = r
+                .rungs
+                .iter()
+                .map(|t| t.as_ref().map(|t| t.compute_txid()))
+                .collect();
+            let backend = self.wallet.chain_backend();
+            for id in ids.iter().flatten() {
+                if matches!(backend.get_tx(id), Ok(Some(_))) {
+                    self.note_rung_sent(*id, tip);
+                }
+            }
+            let top = {
+                let sent = self.handler.rung_sent.lock().unwrap();
+                ids.iter()
+                    .enumerate()
+                    .rev()
+                    .find_map(|(i, id)| Some((i, *sent.get(id.as_ref()?)?)))
+            };
+            let want = match top {
+                None => 0,
+                Some((i, since))
+                    if tip.saturating_sub(since) >= Self::RUNG_BUMP_BLOCKS
+                        && r.rungs.get(i + 1).is_some_and(|t| t.is_some()) =>
+                {
+                    i + 1
+                }
+                Some((i, _)) => i,
+            };
+            let floor = top.map_or(0, |(i, _)| i);
+            if let Some((i, tx)) = (r.rungs.iter().enumerate())
+                .take(want + 1)
+                .skip(floor)
+                .rev()
+                .find_map(|(i, t)| Some((i, t.as_ref()?)))
+            {
+                if self.wallet.broadcast(tx).is_ok() {
+                    if let Some(id) = ids[i] {
+                        self.note_rung_sent(id, tip);
+                    }
+                }
             }
         }
+        // the clocks of rotations no longer held
+        let held: std::collections::HashSet<bitcoin::Txid> = self
+            .handler
+            .inflight_rotations
+            .lock()
+            .unwrap()
+            .values()
+            .flat_map(|r| r.rungs.iter().flatten().map(|t| t.compute_txid()))
+            .collect();
+        self.handler.rung_sent.lock().unwrap().retain(|id, _| held.contains(id));
+    }
+
+    /// A rung of a held rotation was broadcast, or seen in a mempool, at `height`: the rung
+    /// above it waits six blocks from the first such height.
+    pub(crate) fn note_rung_sent(&self, rung: bitcoin::Txid, height: u32) {
+        self.handler.rung_sent.lock().unwrap().entry(rung).or_insert(height);
     }
 
     pub(crate) async fn publish_price_oracle(&self) {

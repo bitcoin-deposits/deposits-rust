@@ -350,7 +350,8 @@ impl LedgerState {
         }
     }
 
-    /// The §6 plan of a removal of this ledger's vault as its books stand.
+    /// The §6 plan of a removal of this ledger's vault as its books stand: the vault rung 0
+    /// of its record made.
     pub fn removal_plan(
         &self,
         case: RemovalCase,
@@ -358,6 +359,69 @@ impl LedgerState {
         recipients: usize,
         splice_msats: u64,
         return_spk_len: Option<usize>,
+    ) -> Result<onevault::RemovalPlan, onevault::RemovalShort> {
+        self.removal_plan_short(case, uncredited, recipients, splice_msats, return_spk_len, 0)
+    }
+
+    /// DEP-03 §Fee ladder: what each rung of the record that made the vault pays above its
+    /// rung 0, in sats and rung order; rung 0's 0 alone where the fold kept none.
+    pub fn rung_fees(&self) -> Vec<u64> {
+        if self.vault_rung_fees.is_empty() {
+            vec![0]
+        } else {
+            self.vault_rung_fees.clone()
+        }
+    }
+
+    /// DEP-03 §Fee ladder: the rung fees of the rotation the `QuorumBegin` `op` records at
+    /// `height`, from this ledger as it stood before `op`. Rung 0's alone for a record that
+    /// names one rung or rotates no vault. The splice term is the vault's own script's for a
+    /// credited migration output (DEP-20 §8.3), a key's otherwise.
+    pub fn rotation_rung_fees(&self, op: &LedgerOperation, height: u32) -> Vec<u64> {
+        let LedgerOperation::QuorumBegin {
+            rotation_rungs,
+            exit_cutoff_height,
+            splice_in_outpoint,
+            ..
+        } = op
+        else {
+            return vec![0];
+        };
+        if rotation_rungs.len() < 2 || !self.vault_current || !self.is_one_vault() {
+            return vec![0];
+        }
+        let cutoff = exit_cutoff_height
+            .unwrap_or(height.saturating_sub(crate::types::EXIT_CUTOFF_MARGIN_BLOCKS));
+        let voters = self.vault_keys().len();
+        let mut lens: Vec<usize> = (self.due_exits(height, cutoff).iter())
+            .map(|(_, e)| e.exit_address.len())
+            .collect();
+        lens.extend(self.dormancy_spin_outs(cutoff).iter().map(|(_, _, spk)| spk.len()));
+        let accepted = self.dormancy_accept.as_ref().and_then(|a| a.outpoint);
+        let splice = match splice_in_outpoint {
+            None => 0,
+            Some(o) if accepted == Some(*o) => 41 + 30 * voters as u64,
+            Some(_) => 68,
+        };
+        onevault::rotation_rung_fees(
+            voters,
+            self.rotation_feerate(),
+            &lens,
+            splice,
+            rotation_rungs.len(),
+        )
+    }
+
+    /// The §6 plan of a removal of this ledger's vault where it holds `short_sats` less than
+    /// the books say: one of [`Self::rung_fees`].
+    pub fn removal_plan_short(
+        &self,
+        case: RemovalCase,
+        uncredited: &[u64],
+        recipients: usize,
+        splice_msats: u64,
+        return_spk_len: Option<usize>,
+        short_sats: u64,
     ) -> Result<onevault::RemovalPlan, onevault::RemovalShort> {
         onevault::ledger_removal_plan(
             case,
@@ -370,6 +434,7 @@ impl LedgerState {
             recipients,
             splice_msats,
             return_spk_len,
+            short_sats,
         )
     }
 
@@ -556,28 +621,45 @@ impl LedgerState {
             );
         }
         let amounts: Vec<u64> = uncredited.iter().map(|(_, a)| *a).collect();
-        let mut plan = self
-            .removal_plan(
-                self.removal_case(*vacate_reason),
+        // §6: V is what the vault holds, its books less the extra fee of the rung that made it
+        // (DEP-03 §Fee ladder). The fold reads no chain: the rung is the lowest whose amounts
+        // are the ones recorded. Refused as rung 0 refuses it when none is.
+        let case = self.removal_case(*vacate_reason);
+        let mut refusal: Option<String> = None;
+        let mut found = None;
+        for short in self.rung_fees() {
+            match self.removal_plan_short(
+                case,
                 &amounts,
                 keys.len() - removed_keys.len(),
                 splice_in_amount.unwrap_or(0),
                 None,
-            )
-            .or_else(|e| fail("removal_amounts", e.to_string()))?;
-        if RECORDED_AMOUNTS.with(|c| c.get()) {
-            plan.reserves_msats = *amount;
-            plan.collateral_msats = *collateral_amount;
+                short,
+            ) {
+                Ok(mut plan) => {
+                    if RECORDED_AMOUNTS.with(|c| c.get()) {
+                        plan.reserves_msats = *amount;
+                        plan.collateral_msats = *collateral_amount;
+                    }
+                    if (*amount, *collateral_amount) == (plan.reserves_msats, plan.collateral_msats) {
+                        found = Some(plan);
+                        break;
+                    }
+                    refusal.get_or_insert_with(|| {
+                        format!(
+                            "reserves {} and collateral {} recorded, {} and {} due",
+                            amount, collateral_amount, plan.reserves_msats, plan.collateral_msats
+                        )
+                    });
+                }
+                Err(e) => {
+                    refusal.get_or_insert_with(|| e.to_string());
+                }
+            }
         }
-        if (*amount, *collateral_amount) != (plan.reserves_msats, plan.collateral_msats) {
-            return fail(
-                "removal_amounts",
-                format!(
-                    "reserves {} and collateral {} recorded, {} and {} due",
-                    amount, collateral_amount, plan.reserves_msats, plan.collateral_msats
-                ),
-            );
-        }
+        let Some(plan) = found else {
+            return fail("removal_amounts", refusal.unwrap_or_default());
+        };
         if uncredited
             .iter()
             .any(|(id, _)| !self.deposits.contains_key(id))
@@ -610,6 +692,7 @@ impl LedgerState {
         });
         self.reserves_amount = plan.reserves_msats;
         self.collateral_amount = plan.collateral_msats;
+        self.vault_rung_fees = onevault::plan_rung_fees(&plan);
         if vacate_reason.is_some() {
             self.vacant = Some(Vacancy {
                 seq: ctx.seq,

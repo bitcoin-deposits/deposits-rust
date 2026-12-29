@@ -442,6 +442,10 @@ pub struct DepositsHandler {
     /// txid: every signed rung we hold, rebroadcast and bumped until one confirms (DEP-03 §Fee
     /// ladder).
     pub inflight_rotations: Mutex<HashMap<bitcoin::Txid, InflightRotation>>,
+    /// DEP-03 §"Rotation ordering" step 4: the height at which each rung of a held rotation
+    /// was first broadcast by this node or seen in its mempool. The rung above it waits six
+    /// blocks from there.
+    pub rung_sent: Mutex<HashMap<bitcoin::Txid, u32>>,
     /// DEP-03 §Rotation ordering: per ledger we operate, the unsigned rungs of the rotation its
     /// pending QuorumBegin names (carried in that update's cosign request), and what signing them
     /// after the QuorumBegin needs.
@@ -581,7 +585,8 @@ struct PersistAppend {
 }
 
 /// DEP-03 §Fee ladder: a recorded rotation's signed rungs (rung order; `None` where unknown) and
-/// its QuorumBegin's height, which fixes the bump schedule (rung i once 6·i blocks old).
+/// its QuorumBegin's height. Which rung goes out is not read from that height: a rung waits on
+/// the one below it ([`DepositsHandler::rung_sent`]).
 #[derive(Clone, Debug)]
 pub struct InflightRotation {
     pub rungs: Vec<Option<bitcoin::Transaction>>,
@@ -812,6 +817,7 @@ impl DepositsHandler {
             opened_here: Mutex::new(std::collections::HashSet::new()),
             pending_rotation_splices: Mutex::new(HashMap::new()),
             inflight_rotations: Mutex::new(HashMap::new()),
+            rung_sent: Mutex::new(HashMap::new()),
             pending_rotation_plans: Mutex::new(HashMap::new()),
             rung_signatures: Mutex::new(HashMap::new()),
             vault_duties_wanted: std::sync::atomic::AtomicBool::new(false),

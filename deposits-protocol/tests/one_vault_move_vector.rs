@@ -117,6 +117,7 @@ fn a_removal_for_fraud_and_its_move() {
         vault_keys.len() - removed_keys.len(),
         0,
         None,
+        0,
     )
     .unwrap();
     assert_eq!(plan.reserves_msats, amount);

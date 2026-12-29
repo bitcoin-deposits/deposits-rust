@@ -113,9 +113,27 @@ fn hex8(b: &[u8]) -> String {
     hex::encode(&b[..b.len().min(8)])
 }
 
+thread_local! {
+    /// The spend being judged ([`super::Node::answer_rebuilds`]): what each of its inputs
+    /// spends, and the sats the proof's evidence says that held (0 where it says nothing).
+    static JUDGED_SPEND: std::cell::RefCell<Vec<(Outpoint, u64)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Run `f` with `inputs` as the spend being judged: the vault a record's move spent is then
+/// the rung that spend names, whatever our chain still shows of it.
+pub(crate) fn judging_spend<R>(inputs: Vec<(Outpoint, u64)>, f: impl FnOnce() -> R) -> R {
+    let prev = JUDGED_SPEND.with(|c| c.replace(inputs));
+    let r = f();
+    JUDGED_SPEND.with(|c| c.replace(prev));
+    r
+}
+
 /// The vault `history` names, whether or not the move that made it has confirmed: its keys
-/// from its record, its outpoint the rung of that record our chain holds (DEP-03 §Fee ladder),
-/// rung 0 at the recorded amounts when it shows none.
+/// from its record, its outpoint the rung of that record that made it (DEP-03 §Fee ladder).
+/// That is the rung whose output our chain holds unspent; else the rung a spend being judged
+/// spends; else a rung our chain holds confirmed, spent since; and rung 0 at the recorded
+/// amounts when it shows none.
 pub fn named_vault(chain: &dyn Chain, history: &[SignedLedgerUpdate]) -> Result<NamedVault, String> {
     let (u, op) = latest_vault_record(history).ok_or("no vault: the ledger has no QuorumBegin")?;
     let r = vault_record(&op).expect("a vault record");
@@ -125,27 +143,52 @@ pub fn named_vault(chain: &dyn Chain, history: &[SignedLedgerUpdate]) -> Result<
         ledger_hash: r.ledger_hash,
     })?;
     let recorded = (r.amount + r.collateral_amount) / 1000;
+    let at = |txid: &[u8; 32]| Outpoint {
+        txid: *txid,
+        vout: r.new_outpoint_vout,
+    };
     let mut found = None;
     if r.rungs.len() > 1 {
         for (i, txid) in r.rungs.iter().enumerate() {
-            let o = Outpoint {
-                txid: *txid,
-                vout: r.new_outpoint_vout,
-            };
-            if let Some(info) = chain.unspent_output(&o)? {
+            if let Some(info) = chain.unspent_output(&at(txid))? {
                 // rung 0 holds the recorded amounts; a higher rung, what the chain says
-                found = Some((o, if i == 0 { recorded } else { info.amount }));
+                found = Some((at(txid), if i == 0 { recorded } else { info.amount }));
                 break;
             }
         }
+        // what a higher rung's output held, once it is spent
+        let held = |o: &Outpoint, said: u64| -> Result<u64, String> {
+            if said > 0 {
+                return Ok(said);
+            }
+            chain.output(o)?.map(|out| out.amount).ok_or_else(|| {
+                format!(
+                    "our chain does not show what rung {} of the record at seq {} paid its vault",
+                    hex8(&o.txid),
+                    u.sequence_number
+                )
+            })
+        };
+        if found.is_none() {
+            let judged = JUDGED_SPEND.with(|c| c.borrow().clone());
+            for (i, txid) in r.rungs.iter().enumerate() {
+                if let Some((o, said)) = judged.iter().find(|(o, _)| *o == at(txid)) {
+                    found = Some((*o, if i == 0 { recorded } else { held(o, *said)? }));
+                    break;
+                }
+            }
+        }
+        if found.is_none() {
+            for (i, txid) in r.rungs.iter().enumerate() {
+                if chain.confirmations(txid)?.is_some_and(|n| n >= 1) {
+                    let o = at(txid);
+                    found = Some((o, if i == 0 { recorded } else { held(&o, 0)? }));
+                    break;
+                }
+            }
+        }
     }
-    let (outpoint, amount) = found.unwrap_or((
-        Outpoint {
-            txid: r.rungs[0],
-            vout: r.new_outpoint_vout,
-        },
-        recorded,
-    ));
+    let (outpoint, amount) = found.unwrap_or((at(&r.rungs[0]), recorded));
     Ok(NamedVault {
         vault,
         outpoint,
@@ -645,30 +688,55 @@ pub fn removal_ladder(
         .into_iter()
         .filter(|k| !removed_keys.contains(k))
         .collect();
-    // A vault made by a higher rung holds less than its record says; §6's amounts start from
-    // the record. Refused, as cl-deposits refuses it, rather than build a move that cannot be
-    // mined.
+    // §6: V is what the vault holds on chain, the books less the extra fee of the rung that
+    // made it (DEP-03 §Fee ladder). A vault whose value is the books less none of the record's
+    // rung fees is not one we build on.
     let books = (state.reserves_amount + state.collateral_amount) / 1000;
-    if current.amount != books {
-        return Err(format!(
-            "the vault holds {} sats and the ledger says {books} (a bumped rung?): removal from it is not implemented",
-            current.amount
-        ));
-    }
+    let fees = state.rung_fees();
+    let short = match books.checked_sub(current.amount) {
+        Some(short) if fees.contains(&short) => short,
+        _ => {
+            return Err(format!(
+                "the vault holds {} sats and the ledger says {books}: no rung of the record that made it leaves that",
+                current.amount
+            ))
+        }
+    };
     let splice = splice_in(chain, splice_in_outpoint, splice_in_amount, splice_depth)?;
     let return_to = match case {
         RemovalCase::Absent => Some(return_destination(chain, history, state)?),
         _ => None,
     };
-    let plan = chain.removal_plan(
-        state,
-        case,
-        &uncredited_msats(op),
-        left.len(),
-        splice.as_ref().map_or(0, |s| s.amount * 1000),
-        return_to.as_ref(),
-        splice.as_ref().map(|s| &s.outpoint),
-    )?;
+    let uncredited = uncredited_msats(op);
+    let plan_at = |short: u64| {
+        chain.removal_plan(
+            state,
+            case,
+            &uncredited,
+            left.len(),
+            splice.as_ref().map_or(0, |s| s.amount * 1000),
+            return_to.as_ref(),
+            splice.as_ref().map(|s| &s.outpoint),
+            short,
+        )
+    };
+    let plan = plan_at(short)?;
+    // A replica with no chain takes the lowest rung whose reserves and collateral are the
+    // recorded ones (DEP-23 §6): where it would credit otherwise than the rung our chain
+    // shows, the record is not one to make or sign.
+    for lower in fees.iter().copied().take_while(|f| *f != short) {
+        if let Ok(p) = plan_at(lower) {
+            if (p.reserves_msats, p.collateral_msats) == (plan.reserves_msats, plan.collateral_msats) {
+                if p.credits != plan.credits {
+                    return Err(
+                        "removal: its amounts do not tell which rung made the vault; it needs a splice-in"
+                            .into(),
+                    );
+                }
+                break;
+            }
+        }
+    }
     let r = vault_record(op).expect("a QuorumRemoval");
     let next = chain.make_vault(&Seats {
         members: &r.members,
@@ -1518,6 +1586,46 @@ impl super::Node {
     /// parent, or cannot build its move from what our chain shows: no verdict, the caller judges
     /// later. Mirrors cl-deposits' `answer-rebuilds-p`.
     pub(crate) fn answer_rebuilds(
+        &self,
+        ledger_id: &str,
+        answer: &SignedLedgerUpdate,
+        tx: &bitcoin::Transaction,
+    ) -> Result<bool, String> {
+        self.answer_rebuilds_spending(ledger_id, answer, tx, &[])
+    }
+
+    /// [`Self::answer_rebuilds`], where `prevouts` is what the proof's evidence says each input
+    /// of `tx` spends (`sats:script_pubkey_hex`, in input order; its signatures commit to it).
+    /// The vault the record's move spent is the rung `tx` spends (DEP-03 §Fee ladder), holding
+    /// what the evidence says where our chain no longer shows the output.
+    pub(crate) fn answer_rebuilds_spending(
+        &self,
+        ledger_id: &str,
+        answer: &SignedLedgerUpdate,
+        tx: &bitcoin::Transaction,
+        prevouts: &[String],
+    ) -> Result<bool, String> {
+        use bitcoin::hashes::Hash as _;
+        let inputs: Vec<(Outpoint, u64)> = tx
+            .input
+            .iter()
+            .enumerate()
+            .map(|(i, input)| {
+                let said = (prevouts.len() == tx.input.len())
+                    .then(|| prevouts[i].split(':').next().and_then(|s| s.parse::<u64>().ok()))
+                    .flatten()
+                    .unwrap_or(0);
+                let o = Outpoint {
+                    txid: input.previous_output.txid.to_byte_array(),
+                    vout: input.previous_output.vout,
+                };
+                (o, said)
+            })
+            .collect();
+        judging_spend(inputs, || self.answer_rebuilds_judged(ledger_id, answer, tx))
+    }
+
+    fn answer_rebuilds_judged(
         &self,
         ledger_id: &str,
         answer: &SignedLedgerUpdate,

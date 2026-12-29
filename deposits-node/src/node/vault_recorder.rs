@@ -1066,12 +1066,18 @@ impl super::Node {
                 .map_err(|e| format!("the assembled {what} does not verify: {e}"))?;
             signed.push(s);
         }
-        if let Err(e) = chain.broadcast(&signed[0]) {
-            tracing::warn!(
+        match chain.broadcast(&signed[0]) {
+            // Rotation ordering step 4: the rung above waits six blocks from here
+            Ok(id) if rotation => self.note_rung_sent(
+                bitcoin::Txid::from_byte_array(id),
+                chain.height().unwrap_or(0),
+            ),
+            Ok(_) => {}
+            Err(e) => tracing::warn!(
                 "{what} on {}… (seq {}): broadcast of its move failed: {e}",
                 &ledger_id[..16.min(ledger_id.len())],
                 update.sequence_number
-            );
+            ),
         }
         let mut txs: Vec<bitcoin::Transaction> = Vec::new();
         for (i, s) in signed.iter().enumerate() {

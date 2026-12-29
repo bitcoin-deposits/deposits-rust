@@ -1843,6 +1843,7 @@ impl Node {
             governing_quorumbegin_seq,
             spend_tx_hex,
             challenge_update,
+            prevouts,
             ..
         } = &broadcast.proof.evidence
         {
@@ -1884,7 +1885,9 @@ impl Node {
                     &seats,
                 );
                 match (found, &spend) {
-                    (Some(answer), Some(tx)) => self.answer_rebuilds(spent_ledger_id, answer, tx),
+                    (Some(answer), Some(tx)) => {
+                        self.answer_rebuilds_spending(spent_ledger_id, answer, tx, prevouts)
+                    }
                     _ => Ok(false),
                 }
             };

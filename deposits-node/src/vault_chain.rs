@@ -153,7 +153,8 @@ pub trait VaultChain: Send + Sync {
     /// DEP-03 §Fee ladder: the unsigned rungs of a rotation, rung 0 first. Empty if rung 0
     /// leaves the new vault below dust.
     fn rotation_rungs(&self, spec: &RotationSpec) -> Result<Vec<MoveTx>, String>;
-    /// DEP-23 §6: the amounts of a removal of the ledger's vault as its books stand.
+    /// DEP-23 §6: the amounts of a removal of the ledger's vault, which holds `short_sats`
+    /// less than its books say (DEP-03 §Fee ladder: the extra fee of the rung that made it).
     /// `return_to` is where an absent operator's stake returns; `splice` the record's
     /// splice-in.
     fn removal_plan(
@@ -165,6 +166,7 @@ pub trait VaultChain: Send + Sync {
         splice_msats: u64,
         return_to: Option<&Destination>,
         splice: Option<&Outpoint>,
+        short_sats: u64,
     ) -> Result<RemovalPlan, String>;
     /// The unsigned rungs of a removal's move from its plan.
     fn removal_rungs(&self, spec: &RemovalSpec) -> Result<Vec<MoveTx>, String>;
@@ -414,14 +416,16 @@ impl VaultChain for BitcoinChain {
         splice_msats: u64,
         return_to: Option<&Destination>,
         _splice: Option<&Outpoint>,
+        short_sats: u64,
     ) -> Result<RemovalPlan, String> {
         state
-            .removal_plan(
+            .removal_plan_short(
                 case,
                 uncredited,
                 recipients,
                 splice_msats,
                 return_to.map(|d| d.len()),
+                short_sats,
             )
             .map_err(|e| e.to_string())
     }
