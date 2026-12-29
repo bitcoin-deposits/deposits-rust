@@ -50,7 +50,7 @@ EXPECT=$(first_recorder "$SEQ0"); need "$EXPECT" "the key whose turn to record i
 echo "   the order of turns on the update before sequence $SEQ0: $(turn_order "$SEQ0" | xargs)   ($i credits; first to record: $EXPECT)"
 TIP0=$(tip m1); PK[rust1]=$RPK
 # m1 and m2 cosign the removal and sign none of its rungs: its move waits, whoever records it
-[ "$RESTARTS" = 1 ] && { pace slow; withhold m1 m2; check "m1 and m2 are told to sign no move of this vault (they still cosign its records)" eval 'withholds m1 && withholds m2'; }
+[ "$RESTARTS" = 1 ] && { withhold m1 m2; check "m1 and m2 are told to sign no move of this vault (they still cosign its records)" eval 'withholds m1 && withholds m2'; }
 check "op publishes a conflicting update at its tip sequence" okp "$(cld_ctl op "(:equivocate :ledger \"$L\")")"
 # a block at a time, each given its time, until the removal is recorded: a key waits two blocks
 # for each place before its own, and the keys before $EXPECT are held
@@ -88,7 +88,6 @@ if [ "$RESTARTS" = 1 ]; then
   else check "$REC, killed between its record and its move, restarts" start_cld "$REC"; fi
 fi
 MOVE=$(wait_for 240 spender "$R0" 0 && spender "$R0" 0); need "$MOVE" "the removal's move in the mempool"
-pace
 echo "   move $MOVE signed by: $(witness_signers "$MOVE" | tr ' ' '\n' | cut -c1-8 | xargs)"
 if [ "$REC" = rust1 ]; then
   check "the Rust node recorded it on the proof it held, in its turn" rust_logged "Grounds for a removal on ${L:0:16}"
@@ -106,6 +105,7 @@ check "the move confirms, spending the rotated vault" eq "$(txj "$MOVE" | jq_ "p
 check "it pays the next vault, five stakes and the anchor" eq "$(txj "$MOVE" | jq_ "print(len(t['vout']), t['vout'][-1]['scriptPubKey']['type'])")" "7 nulldata"
 VAULT3=$(txj "$MOVE" | jq_ "print(t['vout'][0]['scriptPubKey']['address'])")
 check "m1 and m2 name the move's first output as the vault" eq "$(lf m1 :RESERVES-ID) $(lf m2 :RESERVES-ID)" "$VAULT3 $VAULT3"
+bumped_removal_checks
 
 step "e  the succession: the key each round's block draws takes the seat, until it is the Rust key"
 # D_1 is the move's height + final_depth ($DEPTH on $NET), read when it is final_depth deep.  The
@@ -176,8 +176,8 @@ if [ "$RESTARTS" = 1 ]; then
   # and m1, m2 and m3 will sign none of the rotation's rungs: s1 and the Rust key are two of the three it needs
   withhold m1 m2 m3
 fi
-# key_notice_blocks is 144 too; with a ticker and a restart ahead, its last blocks come slowly
-if [ "$RESTARTS" = 1 ] && [ "$EVERY0" -gt 0 ]; then mine "$((SUCCESSION - 6))"; pace slow; else mine "$SUCCESSION"; fi
+# key_notice_blocks is 144 too
+mine "$SUCCESSION"
 QSEQ=$((STAGED + 1))
 rotated() { [ -n "$(relay_update "$QSEQ" 12)" ]; }
 check "once the notice has run the Rust node records its QuorumBegin (sequence $QSEQ)" wait_for "$(( $(blocks 12) + 240 ))" rotated
@@ -194,7 +194,6 @@ if [ "$RESTARTS" = 1 ]; then
   check "the Rust node, killed between its QuorumBegin and rung 0, restarts" start_rust
 fi
 R1=$(wait_for 240 spender "$MOVE" 0 && spender "$MOVE" 0); need "$R1" "the rotation's rung 0 in the mempool"
-pace
 echo "   rung 0 $R1 signed by: $(witness_signers "$R1" | tr ' ' '\n' | cut -c1-8 | xargs)"
 check "the Rust node gathered the rungs' signatures and broadcast rung 0" wait_for 60 rust_logged "rotation on ${L:0:16}… (seq $QSEQ): its move is signed by [3-5] keys and broadcast"
 check "T = 3 keys of the old vault signed rung 0 (bitcoind accepted it)" eq "$(witness_signers "$R1" | wc -w)" 3

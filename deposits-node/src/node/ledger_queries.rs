@@ -1591,7 +1591,7 @@ impl Node {
         }
         match self.wallet.broadcast(&signed[0]) {
             Ok(t) => {
-                self.note_rung_sent(t, self.wallet.get_block_height().unwrap_or(0));
+                self.note_rung_sent(t);
                 tracing::info!(
                     "auto_rotation: broadcast rung 0 {} after its QuorumBegin",
                     t
@@ -2305,9 +2305,10 @@ impl Node {
                 .map(|t| t.as_ref().map(|t| t.compute_txid()))
                 .collect();
             let backend = self.wallet.chain_backend();
+            let tip = self.rung_clock_height();
             for id in ids.iter().flatten() {
                 if matches!(backend.get_tx(id), Ok(Some(_))) {
-                    self.note_rung_sent(*id, tip);
+                    self.note_rung_sent(*id);
                 }
             }
             let top = {
@@ -2336,7 +2337,7 @@ impl Node {
             {
                 if self.wallet.broadcast(tx).is_ok() {
                     if let Some(id) = ids[i] {
-                        self.note_rung_sent(id, tip);
+                        self.note_rung_sent(id);
                     }
                 }
             }
@@ -2353,9 +2354,18 @@ impl Node {
         self.handler.rung_sent.lock().unwrap().retain(|id, _| held.contains(id));
     }
 
-    /// A rung of a held rotation was broadcast, or seen in a mempool, at `height`: the rung
-    /// above it waits six blocks from the first such height.
-    pub(crate) fn note_rung_sent(&self, rung: bitcoin::Txid, height: u32) {
+    /// The height the bump clock counts from and to: the chain's as its backend has it. The
+    /// wallet's own height trails it while it syncs, and six blocks of catching up are not
+    /// six blocks mined.
+    pub(crate) fn rung_clock_height(&self) -> u32 {
+        (self.wallet.chain_backend().get_tip_height())
+            .unwrap_or_else(|_| self.wallet.get_block_height().unwrap_or(0))
+    }
+
+    /// A rung of a held rotation was broadcast, or seen in a mempool, now: the rung above it
+    /// waits six blocks from the first such height.
+    pub(crate) fn note_rung_sent(&self, rung: bitcoin::Txid) {
+        let height = self.rung_clock_height();
         self.handler.rung_sent.lock().unwrap().entry(rung).or_insert(height);
     }
 

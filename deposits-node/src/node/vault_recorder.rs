@@ -1068,10 +1068,7 @@ impl super::Node {
         }
         match chain.broadcast(&signed[0]) {
             // Rotation ordering step 4: the rung above waits six blocks from here
-            Ok(id) if rotation => self.note_rung_sent(
-                bitcoin::Txid::from_byte_array(id),
-                chain.height().unwrap_or(0),
-            ),
+            Ok(id) if rotation => self.note_rung_sent(bitcoin::Txid::from_byte_array(id)),
             Ok(_) => {}
             Err(e) => tracing::warn!(
                 "{what} on {}… (seq {}): broadcast of its move failed: {e}",

@@ -5,8 +5,9 @@
 # The devnet is cl-deposits' `devnet/onevault.sh up --esplora` (bitcoind, a NIP-01 relay,
 # seven cl nodes: op, m1 m2 m3, s1 s2, n1); it must be up.  This script starts one deposits-node
 # beside it ("rust1"), has `op` seat it as a standby in the place of s2, and carries the ledger
-# through a first QuorumBegin, a rotation and the removal of an equivocating operator (recorded by
-# whichever of m1, m2 and the Rust key has the turn first).  Two of the
+# through a first QuorumBegin, a rotation whose rung 0 no block takes (rung 1 replaces it six
+# blocks on and makes the vault: DEP-03, fee ladder) and the removal of an equivocating operator
+# from that vault (recorded by whichever of m1, m2 and the Rust key has the turn first).  Two of the
 # cl keys (m3, s1) are muted for the run, so every record and every move needs the signature of
 # the Rust key: 3 of {m1, m2, m3, s1, rust1} with m3 and s1 silent.
 #
@@ -42,14 +43,6 @@ NET=$CLD_CHAIN; EVERY=${OV_BLOCK_EVERY:-0}
 DEPTH=3; [ "$NET" = regtest ] && DEPTH=1
 # blocks N: the seconds N blocks are given to arrive (three times their interval, and a minute)
 blocks() { echo $(( $1 * EVERY * 3 + 60 )); }
-# pace [slow]: with a ticker, its blocks come every SLOW_EVERY seconds from the next one on, or (no
-# argument) every OV_BLOCK_EVERY again.  A move not confirmed six blocks after its record is bumped a
-# rung (DEP-03, fee ladder), and neither implementation records a removal from a vault a higher rung
-# made: where a node is killed with a move unsigned, the blocks are slowed, so that the outage is
-# short of six blocks, as a few minutes' outage is at ten minutes a block.
-EVERY0=$EVERY; SLOW_EVERY=${SLOW_EVERY:-40}
-pace() { [ "$EVERY0" -gt 0 ] || return 0
-         if [ "${1:-}" = slow ]; then ticker_pace "$SLOW_EVERY"; EVERY=$SLOW_EVERY; sleep $((EVERY0 + 1)); else ticker_pace; EVERY=$EVERY0; fi; OV_BLOCK_EVERY=$EVERY; }
 MUTE="${MUTE-m3 s1}"
 CL_KEYS=(m1 m2 m3 s1); CHECKS=0; FAILS=0; ACT="${ACT:-0}"
 # the seat each key is staged in: 0 a member, 1 a standby
@@ -70,7 +63,7 @@ RESTARTS="${RESTARTS:-1}"
 withhold() { local n; for n in "$@"; do cld_ctl "$n" "(:adversary :set :withhold-rungs \"${L:0:16}\")" >/dev/null; done; }
 release()  { local n; for n in "$@"; do cld_ctl "$n" "(:adversary :set :withhold-rungs nil)" >/dev/null; done; }
 withholds() { cld_ctl "$1" "(:adversary)" | grep -q ":WITHHOLD-RUNGS \"${L:0:16}\""; }
-finish() { pace; unmute; for n in $MUTE m1 m2 m3 s1; do cld_ctl "$n" "(:adversary :set :hold-removals nil :withhold-rungs nil :mute nil)" >/dev/null 2>&1; done; [ "${KEEP:-0}" = 1 ] || stop_rust; echo; echo "$CHECKS checks, $FAILS failures"; [ "$FAILS" -eq 0 ]; exit; }
+finish() { unmute; for n in $MUTE m1 m2 m3 s1; do cld_ctl "$n" "(:adversary :set :hold-removals nil :withhold-rungs nil :mute nil)" >/dev/null 2>&1; done; [ "${KEEP:-0}" = 1 ] || stop_rust; echo; echo "$CHECKS checks, $FAILS failures"; [ "$FAILS" -eq 0 ]; exit; }
 trap '[ "${KEEP:-0}" = 1 ] || stop_rust' EXIT   # however the run ends
 need()  { [ -n "$1" ] || { echo "FAIL  $2: cannot go on"; FAILS=$((FAILS+1)); CHECKS=$((CHECKS+1)); finish; }; }
 okp()   { case "$1" in *":STATUS :OK"*) return 0;; *) echo "      $1" >&2; return 1;; esac; }
@@ -157,6 +150,21 @@ PY
 }
 cosigned_by() { cosigners "$1" | grep -qx "$2"; }   # cosigned_by B64UPDATE KEY33HEX
 
+# bumped_removal_checks: the removal's move MOVE spent the vault rung 1 made (BUMPED_SATS on chain,
+# less than the books said), and every node folded the same amounts for the vault it made
+bumped_removal_checks() {
+  local paid fee
+  paid=$(txj "$MOVE" | jq_ "print(sum(round(o['value']*1e8) for o in t['vout']))"); fee=$((BUMPED_SATS - paid))
+  echo "   the removal's move spends $BUMPED_SATS sats (the books said $((BOOKS / 1000))), pays $paid and a fee of $fee"
+  local vs; vs=$(txj "$MOVE" | jq_ "print(46 + 30*5 + sum(9 + len(o['scriptPubKey']['hex'])//2 for o in t['vout']))")
+  check "the removal's move is built on what the vault holds on chain: what it leaves unpaid is a rung's fee, $RATE sat/vB over its $vs vB or a doubling" \
+    eval '[ "$fee" = "$((RATE * vs))" ] || [ "$fee" = "$((2 * RATE * vs))" ] || [ "$fee" = "$((4 * RATE * vs))" ] || [ "$fee" = "$((8 * RATE * vs))" ]'
+  removal_books() { [ "$(( $(lf "$1" :RESERVES) + $(lf "$1" :COLLATERAL) ))" = "$(txj "$MOVE" | jq_ "print(round(t['vout'][0]['value']*1e8)*1000)")" ]; }
+  for n in m1 m2 n1; do check "$n's books after the removal are the next vault's value: reserves of what is owed, no collateral" wait_for 90 removal_books "$n"; done
+  check "m1, m2 and n1 agree on the removal's amounts" eq "$(lf m1 :RESERVES) $(lf m1 :COLLATERAL)" "$(lf m2 :RESERVES) $(lf m2 :COLLATERAL)"
+  check "and so does a replica that holds no key (n1)" eq "$(lf n1 :RESERVES) $(lf n1 :COLLATERAL)" "$(lf m1 :RESERVES) $(lf m1 :COLLATERAL)"
+}
+
 step "0  the devnet, and a deposits-node beside it"
 for n in op "${CL_KEYS[@]}"; do cld_running "$n" || { echo "$n is not running: devnet/onevault.sh up --esplora"; exit 1; }; done
 esplora_running || { echo "the Esplora shim is not up: devnet/onevault.sh up --esplora"; exit 1; }
@@ -216,7 +224,13 @@ for n in "${CL_KEYS[@]}"; do stage "${PK[$n]}" "${OWN[$n]}" "$(role "$n")" || tr
 mute
 check "op stages the Rust key again (a second consent)" stage "$RPK" "$RL" "$(role rust1)"
 check "op has five staged" eq "$(lf op :STAGED)" 5
-check "op plans the rotation" okp "$(cld_ctl op "(:rotate-vault :ledger \"$L\")")"
+PLAN=$(cld_ctl op "(:rotate-vault :ledger \"$L\")"); P0=$(sx "$PLAN" ":TXID")
+check "op plans the rotation" okp "$PLAN"
+# The miner will not take rung 0: its fee counts for nothing in this bitcoind's blocks (the move
+# stays in its mempool, and a rung that pays more replaces it as any would).  Said before the
+# move exists, so that no block comes between its broadcast and this.
+check "the miner is told to leave the planned rung 0 out of its blocks" bcli prioritisetransaction "$P0" 0 -100000000
+HB=$(bcli getblockcount)
 QB=$(CLD_CTL_TIMEOUT=240 cld_ctl op "(:begin-quorum :ledger \"$L\")"); R0=$(sx "$QB" ":TXID"); QSEQ=$(sx "$QB" ":SEQ")
 check "op records its QuorumBegin and the rungs are signed" [ -n "$R0" -a "$R0" != NIL ]
 need "$([ "$R0" != NIL ] && echo "$R0")" "rung 0: $QB"
@@ -225,11 +239,43 @@ check "the rotating QuorumBegin carries the Rust key's cosignature" cosigned_by 
 check "rung 0 is broadcast: it spends the funded vault, in the mempool or a block" eq "$(spender "$FTX" "$FV")" "$R0"
 echo "   rung 0 signed by: $(witness_signers "$R0" | tr ' ' '\n' | cut -c1-8 | xargs)"
 check "rung 0's witness holds the Rust key's signature (bitcoind accepted it)" bash -c "echo '$(witness_signers "$R0")' | grep -q '$RX'"
-confirm "$R0"
-check "rung 0 confirms, spending the funded vault" eq "$(txj "$R0" | jq_ "print(t.get('confirmations', 0) >= 1, t['vin'][0]['txid'], t['vin'][0]['vout'])")" "True $FTX $FV"
-check "it pays w2's exit" [ "$(txj "$R0" | jq_ "print(sum(round(o['value']*1e8) for o in t['vout'] if o['scriptPubKey'].get('address')=='$EXIT_ADDR'))")" -gt 49000 ]
-VAULT2=$(txj "$R0" | jq_ "print(t['vout'][0]['scriptPubKey']['address'])")
-check "op names rung 0's first output as the vault" eq "$(lf op :RESERVES-ID)" "$VAULT2"
+step "c2 no block takes rung 0: six blocks on rung 1 replaces it, and the vault is the one rung 1 made"
+check "the rung 0 broadcast is the planned move, which the miner leaves out" eq "$R0" "$P0"
+# what rung 0 pays, read while the mempool has it
+RUNG0=$(txj "$R0" | jq_ "print(' '.join(str(round(o['value']*1e8)) for o in t['vout']))"); IN0=$(txj "$FTX" | jq_ "print(round(t['vout'][$FV]['value']*1e8))")
+FEE0=$(( IN0 - $(echo $RUNG0 | tr ' ' '+') )); OUT0=${RUNG0%% *}
+# DEP-03 rotation_vsize over its outputs, and the height its mempool entry was made at
+VS0=$(txj "$R0" | jq_ "print(46 + 30*5 + sum(9 + len(o['scriptPubKey']['hex'])//2 for o in t['vout']))"); H_IN=$(bcli getmempoolentry "$R0" | jq_ "print(t['height'])")
+check "rung 0 pays the ledger's feerate over rotation_vsize ($VS0 vB): $FEE0 sats" [ "$FEE0" -gt 0 -a "$((FEE0 % VS0))" = 0 ]
+RATE=$((FEE0 / VS0))
+BOOKS=$(( $(lf op :RESERVES) + $(lf op :COLLATERAL) ))
+check "the record's amounts are rung 0's: its vault output is the books' reserves and collateral" eq "$((OUT0 * 1000))" "$BOOKS"
+# a block at a time until another move spends the vault; H1 is the height its mempool entry was
+# made at (the height it is first seen at, had a block taken it before it was read)
+replaced() { local t; t=$(spender "$FTX" "$FV") && [ -n "$t" ] && [ "$t" != "$R0" ]; }
+[ "$EVERY" -gt 0 ] || mine 5
+check "five blocks after it was broadcast (at height $H_IN) rung 0 waits in the mempool still, in no block" eval '[ "$EVERY" -gt 0 ] || { [ "$(spender "$FTX" "$FV")" = "$R0" ] && ! in_block "$R0"; }'
+for i in $(seq 1 12); do wait_for $(( EVERY > 0 ? 3 * EVERY : 20 )) replaced && break; mine 1; done
+RUNG1=$(spender "$FTX" "$FV"); H1=$(bcli getmempoolentry "$RUNG1" 2>/dev/null | jq_ "print(t['height'])" 2>/dev/null) || H1=$(bcli getblockcount)
+check "a higher rung replaces rung 0 in the mempool, with no hand" replaced
+need "$([ -n "$RUNG1" ] && [ "$RUNG1" != "$R0" ] && echo y)" "the rung that replaced rung 0"
+# six blocks by the count of the node that sent it, whose view may trail bitcoind's by a block when it broadcasts
+check "not before rung 0 had been out six blocks (in the mempool from height $H_IN, replaced at $H1)" [ "$H1" -ge "$((H_IN + 5 + (EVERY > 0 ? 0 : 1)))" ]
+echo "   rung 0 $R0 paid $FEE0 sats; $RUNG1 replaced it at height $H1"
+check "it is rung 1: twice rung 0's fee, taken from the vault's output, every other output the same" eq "$(txj "$RUNG1" | jq_ "print(' '.join(str(round(o['value']*1e8)) for o in t['vout']))")" "$(echo "$((OUT0 - FEE0)) ${RUNG0#* }")"
+check "rung 1's witness holds the Rust key's signature" bash -c "echo '$(witness_signers "$RUNG1")' | grep -q '$RX'"
+confirm "$RUNG1"
+check "rung 1 confirms, spending the funded vault" eq "$(txj "$RUNG1" | jq_ "print(t.get('confirmations', 0) >= 1, t['vin'][0]['txid'], t['vin'][0]['vout'])")" "True $FTX $FV"
+check "rung 0 is in no block and no mempool" eval '! txj "$R0"'
+bcli prioritisetransaction "$R0" 0 100000000 >/dev/null
+check "it pays w2's exit" [ "$(txj "$RUNG1" | jq_ "print(sum(round(o['value']*1e8) for o in t['vout'] if o['scriptPubKey'].get('address')=='$EXIT_ADDR'))")" -gt 49000 ]
+VAULT2=$(txj "$RUNG1" | jq_ "print(t['vout'][0]['scriptPubKey']['address'])")
+check "op names the vault by its address, the same on every rung" eq "$(lf op :RESERVES-ID)" "$VAULT2"
+bumped_books() { [ "$(( $(lf "$1" :RESERVES) + $(lf "$1" :COLLATERAL) ))" = "$BOOKS" ]; }
+for n in op m1 m2; do check "$n's books are rung 0's still: the vault on chain holds $FEE0 sats less" wait_for 60 bumped_books "$n"; done
+check "the vault holds the books less rung 1's extra fee" eq "$(bcli gettxout "$RUNG1" 0 | jq_ "print(round(t['value']*1e8))")" "$((BOOKS / 1000 - FEE0))"
+# the vault the steps below remove the operator from is the one rung 1 made
+BUMPED_SATS=$((BOOKS / 1000 - FEE0)); R0=$RUNG1
 
 [ "$ACT" = 1 ] && { source "$HERE/devnet/onevault-interop-act.sh"; [ "${SPLICE:-1}" = 1 ] && source "$HERE/devnet/onevault-interop-splice.sh"; finish; }
 
@@ -271,6 +317,7 @@ check "the move confirms, spending the rotated vault" eq "$(txj "$MOVE" | jq_ "p
 check "it pays the next vault, five stakes and the anchor" eq "$(txj "$MOVE" | jq_ "print(len(t['vout']), t['vout'][-1]['scriptPubKey']['type'])")" "7 nulldata"
 VAULT3=$(txj "$MOVE" | jq_ "print(t['vout'][0]['scriptPubKey']['address'])")
 check "m1 and m2 name the move's first output as the vault" eq "$(lf m1 :RESERVES-ID) $(lf m2 :RESERVES-ID)" "$VAULT3 $VAULT3"
+bumped_removal_checks
 check "the Rust node held the proof as grounds for a removal, and forked no dispute" bash -c "$(declare -f rust_log); RDIR='$RDIR'; rust_log | grep -q 'Grounds for a removal on ${L:0:16}' && ! rust_log | grep -q 'Created dispute fork: ${L:0:16}'"
 check "the Rust node takes the removal into its replica in place of op's update at sequence $SEQ0" wait_for 60 bash -c "$(declare -f rust_log); RDIR='$RDIR'; rust_log | grep -q '${L:0:16}…\] took the vault.s record at seq $SEQ0'"
 check "its replica's tip is sequence $SEQ0, recorded by ${REC# } (a key of the vault), not by op" eq "$(rust_tip)" "$SEQ0 ${PK[${REC# }]}"

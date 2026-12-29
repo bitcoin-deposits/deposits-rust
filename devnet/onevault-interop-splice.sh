@@ -63,7 +63,7 @@ check "s2 stages the same five again" seat_all
 for n in m2 s1; do cld_ctl "$n" "(:adversary :set :mute t)" >/dev/null; done
 COL0=$(lf m1 :COLLATERAL)
 check "s2 plans the rotation with its outpoint as a second input" okp "$(cld_ctl s2 "(:rotate-vault :ledger \"$L\" :splice \"$KTX:$KV\")")"
-[ "$RESTARTS" = 1 ] && { pace slow; withhold m1 m3; }    # the rungs then have the Rust key's signature alone
+[ "$RESTARTS" = 1 ] && withhold m1 m3    # the rungs then have the Rust key's signature alone
 QB=$(CLD_CTL_TIMEOUT=240 cld_ctl s2 "(:begin-quorum :ledger \"$L\")"); QSEQ=$(sx "$QB" ":SEQ")
 check "s2 records its QuorumBegin" [ -n "$QSEQ" ]; need "$QSEQ" "the rotating QuorumBegin: $QB"
 U=$(relay_update "$QSEQ" 12); need "$U" "the QuorumBegin (type 12) at seq $QSEQ on the relay"
@@ -78,7 +78,7 @@ if [ "$RESTARTS" = 1 ]; then
   check "s2, killed between its QuorumBegin and rung 0, restarts" start_cld s2
 fi
 K0=$(wait_for 240 spender "$FTX" "$FV" && spender "$FTX" "$FV"); need "$K0" "a rung of s2's rotation, broadcast with no hand"
-pace; for n in m2 s1; do cld_ctl "$n" "(:adversary :set :mute nil)" >/dev/null; done
+for n in m2 s1; do cld_ctl "$n" "(:adversary :set :mute nil)" >/dev/null; done
 check "the move broadcast is rung 0: the vault holds reserves and collateral" eq "$(txj "$K0" | jq_ "print(round(t['vout'][0]['value']*1e8)*1000)")" "$(( $(lf s2 :RESERVES) + $(lf s2 :COLLATERAL) ))"
 echo "   rung 0 $K0 signed by: $(witness_signers "$K0" | tr ' ' '\n' | cut -c1-8 | xargs)"
 check "its inputs are the vault and s2's outpoint" eq "$(vin_of "$K0")" "2 $FTX:$FV $KTX:$KV"
