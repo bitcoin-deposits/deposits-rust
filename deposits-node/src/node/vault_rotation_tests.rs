@@ -737,3 +737,159 @@ async fn the_keys_sign_a_rotation_with_a_splice_in_only_when_its_operator_signed
         "input 1 carries the witness the keys verified before they signed the record"
     );
 }
+
+/// Six blocks pass over `rung0` unconfirmed, the operator's watch sends the next rung, and
+/// that one confirms. Returns the confirmed rung.
+fn confirm_rung_1(w: &World, operator: &TestNode, rungs: &[[u8; 32]]) -> bitcoin::Transaction {
+    use bitcoin::hashes::Hash;
+    use crate::chain_backend::ChainBackend as _;
+    assert!(rungs.len() > 1, "the rotation has a ladder");
+    let id = |i: usize| bitcoin::Txid::from_byte_array(rungs[i]);
+    assert!(w.net.chain.get_tx(&id(0)).unwrap().is_some(), "rung 0 is broadcast");
+    w.net.chain.skip(6);
+    for n in w.nodes() {
+        n.node.wallet.fetch_block_info().unwrap();
+    }
+    operator.node.rebroadcast_held_rotations();
+    let tx = w.net.chain.get_tx(&id(1)).unwrap().expect("rung 1 replaces rung 0 after six blocks");
+    assert!(w.net.chain.get_tx(&id(0)).unwrap().is_none());
+    w.net.mine(1, &w.nodes());
+    assert!(w.net.chain.get_tx_block_height(&id(1)).unwrap().is_some());
+    tx
+}
+
+/// DEP-03 §Fee ladder, DEP-23 §6: "Every move of a vault is built from the rung that made
+/// it." A rotation's rung 0 never confirms and its rung 1 does, so the vault holds less than
+/// the record's amounts by that rung's extra fee. The operator's next rotation spends that
+/// vault, its collateral bearing the difference; a key that judges that spend afterwards
+/// rebuilds it from the rung the chain holds. That rotation too confirms on rung 1; then the
+/// operator goes absent and a key records its removal: the move spends the vault as the chain
+/// holds it, the vault's keys cosign and sign it, it confirms, and every node folds the same
+/// amounts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_vault_a_higher_rung_made_is_rotated_and_its_operator_removed() {
+    use bitcoin::hashes::Hash;
+    let w = world().await;
+    let winner = w.seated().await;
+    let (members, standbys) = rotate_first(&w, winner, Some(150_000_000)).await;
+    let id = &w.id;
+    let chain = winner.node.chain();
+    let rungs_of = |u: &SignedLedgerUpdate| -> Vec<[u8; 32]> {
+        super::one_vault::record_rungs(&LedgerOperation::tlv_decode(&u.message).unwrap())
+    };
+    let first = tip_of(winner, id);
+    let made = confirm_rung_1(&w, winner, &rungs_of(&first));
+    let books = winner.ledger(id).state;
+    let on_books = (books.reserves_amount + books.collateral_amount) / 1000;
+    let held = made.output[0].value.to_sat();
+    assert!(held < on_books, "rung 1 paid more fee than the record's amounts allow for");
+    let bumped = bitcoin::OutPoint::new(made.compute_txid(), 0);
+    let named = super::one_vault::named_vault(&*chain, &winner.ledger(id).history).unwrap();
+    assert_eq!((named.outpoint.txid, named.amount), (made.compute_txid().to_byte_array(), held));
+
+    // (b) the next ordinary rotation, from the vault rung 1 made
+    for n in &members {
+        w.stage(winner, n, 0).await.expect("a member is staged again");
+    }
+    for n in &standbys {
+        w.stage(winner, n, 1).await.expect("a standby is staged again");
+    }
+    let (qb, rung0) = winner
+        .node
+        .rotate_one_vault(id, super::vault_rotation::RotationAsk::default())
+        .await
+        .expect("the rotation from the bumped vault is recorded");
+    assert!(w.all_hold(qb.chain_hash()).await, "every replica takes it");
+    let LedgerOperation::QuorumBegin { amount, collateral_amount, .. } =
+        LedgerOperation::tlv_decode(&qb.message).unwrap()
+    else {
+        panic!("no QuorumBegin")
+    };
+    let tx = w.net.chain.spender(bumped).expect("its rung 0 spends the bumped vault");
+    assert_eq!(Some(tx.compute_txid().to_byte_array()), rung0);
+    assert_eq!(tx.output[0].value.to_sat(), (amount + collateral_amount) / 1000);
+    assert_eq!(amount, books.reserves_amount, "reserves do not pay for the higher rung");
+    let fee = held - tx.output[0].value.to_sat();
+    assert_eq!(
+        collateral_amount,
+        books.collateral_amount - 1000 * (on_books - held) - 1000 * fee,
+        "collateral bears what rung 1 took and this move's fee"
+    );
+    // and this one confirms on its rung 1 as well
+    let second = confirm_rung_1(&w, winner, &rungs_of(&qb));
+    let vault = bitcoin::OutPoint::new(second.compute_txid(), 0);
+    let holds = second.output[0].value.to_sat();
+    assert_eq!(second.input[0].previous_output, bumped);
+    // the bumped vault is spent now: whoever judges the spend rebuilds it all the same
+    for n in w.nodes() {
+        assert_eq!(
+            n.node.answer_rebuilds(id, &qb, &second),
+            Ok(true),
+            "the rotation's record answers for the spend of the vault rung 1 made"
+        );
+    }
+
+    // (a) the operator goes absent; a key of the vault records its removal
+    let before = winner.ledger(id).state;
+    assert!(holds < (before.reserves_amount + before.collateral_amount) / 1000);
+    let keys: Vec<&TestNode> = members.iter().chain(&standbys).copied().collect();
+    w.net.mine(deposits_core::onevault::INACTIVITY_BLOCKS + EXPIRY, &w.nodes());
+    for n in &keys {
+        n.node.note_absent_operators();
+    }
+    w.net.mine(10, &w.nodes());
+    let mut removal = None;
+    let mut recorder = None;
+    'turns: for _ in 0..12 {
+        for n in &keys {
+            if let Some(u) = n.node.drive_removal(id).await {
+                removal = Some(u);
+                recorder = Some(*n);
+                break 'turns;
+            }
+        }
+        w.net.mine(1, &w.nodes());
+    }
+    let removal = removal.expect("a key records the removal from the bumped vault");
+    let recorder = recorder.unwrap();
+    assert!(w.all_hold(removal.chain_hash()).await, "every replica folds the removal");
+    let LedgerOperation::QuorumRemoval { amount, collateral_amount, .. } =
+        LedgerOperation::tlv_decode(&removal.message).unwrap()
+    else {
+        panic!("no QuorumRemoval")
+    };
+    let rungs = rungs_of(&removal);
+    let mut mv = w.net.chain.spender(vault);
+    for _ in 0..6 {
+        if mv.is_some() {
+            break;
+        }
+        recorder.node.drive_vault_duties().await;
+        mv = w.net.chain.spender(vault);
+    }
+    let mv = mv.expect("the removal's move is signed and broadcast");
+    assert!(rungs.contains(&mv.compute_txid().to_byte_array()), "it is a rung the record names");
+    assert_eq!(mv.output[0].value.to_sat(), (amount + collateral_amount) / 1000);
+    assert!(
+        mv.output.iter().map(|o| o.value.to_sat()).sum::<u64>() < holds,
+        "it spends what the vault holds on chain, and pays a fee out of it"
+    );
+    assert_eq!(amount, before.reserves_amount, "reserves are whole");
+    w.net.mine(1, &w.nodes());
+    let folded = recorder.ledger(id).state;
+    assert!(folded.vacant.is_some());
+    for n in w.nodes() {
+        let s = n.ledger(id).state;
+        assert_eq!(s.chain_tip_hash, folded.chain_tip_hash);
+        assert_eq!(
+            (s.reserves_amount, s.collateral_amount, s.vacant.is_some()),
+            (amount, collateral_amount, true),
+            "every node folds the removal's amounts alike"
+        );
+        assert_eq!(
+            n.node.answer_rebuilds(id, &removal, &mv),
+            Ok(true),
+            "the removal's record answers for the spend of the vault rung 1 made"
+        );
+    }
+}

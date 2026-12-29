@@ -421,3 +421,90 @@ async fn a_late_rung_signature_ends_the_wait_for_the_next_attempt() {
     assert!(!n.node.rotation_backing_off(&id));
 }
 
+
+/// DEP-03 §"Rotation ordering" step 4: a higher rung waits on the one below it. A rotation
+/// whose record is thirteen blocks old and whose rung 0 nobody has broadcast goes out as rung
+/// 0, not as the rung its record's age names; rung 1 follows only once rung 0 has been in a
+/// mempool for six blocks without confirming, and rung 2 six blocks after rung 1.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_higher_rung_waits_six_blocks_on_the_rung_below_it() {
+    let net = TestNet::new(2000).await;
+    let n = net.node(42).await;
+    let coin = net.chain.fund(n.script(), 100_000);
+    let rungs: Vec<bitcoin::Transaction> =
+        [90_000, 80_000, 60_000].into_iter().map(|sats| spend(coin, sats)).collect();
+    let ids: Vec<bitcoin::Txid> = rungs.iter().map(|t| t.compute_txid()).collect();
+    net.chain.skip(13);
+    n.node.handler.inflight_rotations.lock().unwrap().insert(
+        ids[0],
+        crate::handler::InflightRotation {
+            rungs: rungs.iter().cloned().map(Some).collect(),
+            qb_height: net.chain.tip() - 13,
+        },
+    );
+    let pass = || {
+        n.node.wallet.fetch_block_info().unwrap();
+        n.node.rebroadcast_held_rotations();
+    };
+    let waiting = || net.chain.spender(coin).map(|t| t.compute_txid());
+    let handed = || net.chain.handed.lock().unwrap().clone();
+
+    pass();
+    assert_eq!(handed().first(), Some(&ids[0]), "rung 0 goes first, whatever the record's age");
+    assert_eq!(waiting(), Some(ids[0]));
+
+    // five blocks without it: rung 0 still
+    net.chain.skip(5);
+    pass();
+    assert_eq!(waiting(), Some(ids[0]), "rung 1 went before rung 0 had six blocks");
+    assert!(!handed().contains(&ids[1]));
+
+    // the sixth
+    net.chain.skip(1);
+    pass();
+    assert_eq!(waiting(), Some(ids[1]), "rung 0 had its six blocks and rung 1 did not go");
+    assert!(!handed().contains(&ids[2]));
+
+    // rung 1's own six blocks, not the record's age, bring rung 2
+    net.chain.skip(5);
+    pass();
+    assert_eq!(waiting(), Some(ids[1]));
+    net.chain.skip(1);
+    pass();
+    assert_eq!(waiting(), Some(ids[2]));
+    net.chain.mine(1);
+    assert!(net.chain.get_tx_block_height(&ids[2]).unwrap().is_some());
+}
+
+/// The same clock where another node broadcast the rung: a rung our mempool shows is one that
+/// was broadcast, and the next waits six blocks from when we first saw it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rung_seen_in_the_mempool_starts_the_clock_of_the_next() {
+    let net = TestNet::new(2000).await;
+    let n = net.node(43).await;
+    let coin = net.chain.fund(n.script(), 100_000);
+    let rungs: Vec<bitcoin::Transaction> =
+        [90_000, 80_000].into_iter().map(|sats| spend(coin, sats)).collect();
+    let ids: Vec<bitcoin::Txid> = rungs.iter().map(|t| t.compute_txid()).collect();
+    n.node.handler.inflight_rotations.lock().unwrap().insert(
+        ids[0],
+        crate::handler::InflightRotation {
+            rungs: rungs.iter().cloned().map(Some).collect(),
+            qb_height: net.chain.tip(),
+        },
+    );
+    let pass = || {
+        n.node.wallet.fetch_block_info().unwrap();
+        n.node.rebroadcast_held_rotations();
+    };
+    let waiting = || net.chain.spender(coin).map(|t| t.compute_txid());
+    // another node's broadcast of rung 1, twenty blocks on
+    net.chain.skip(20);
+    net.chain.accept(rungs[1].clone());
+    pass();
+    assert_eq!(waiting(), Some(ids[1]));
+    net.chain.skip(6);
+    pass();
+    assert_eq!(waiting(), Some(ids[1]), "the top rung is sent again, and nothing above it");
+    assert!(!net.chain.handed.lock().unwrap().contains(&ids[0]), "no rung under the one a mempool holds");
+}
