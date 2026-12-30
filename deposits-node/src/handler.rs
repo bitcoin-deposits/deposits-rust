@@ -4879,15 +4879,14 @@ impl DepositsHandler {
                     )),
                 };
             }
-            let signed_as_operator = as_operator(
-                fetched
-                    .iter()
-                    .filter(|u| {
-                        deposits_core::acceptance::same_party(&u.operator_id, &self.our_node_id)
-                            && u.verify_authentic().is_ok()
-                    })
-                    .collect(),
-            );
+            let signed: Vec<_> = (fetched.iter())
+                .filter(|u| {
+                    deposits_core::acceptance::same_party(&u.operator_id, &self.our_node_id)
+                        && u.verify_authentic().is_ok()
+                })
+                .collect();
+            // (under one vault nobody has a fork: a `DisputeEnter` is on the ledger's own chain)
+            let signed_as_operator = if l.state.is_one_vault() { signed } else { as_operator(signed) };
             let ours = || signed_as_operator.iter().copied();
             if let Some(u) = ours().filter(|u| u.sequence_number > tip).max_by_key(|u| u.sequence_number) {
                 return Some(format!(

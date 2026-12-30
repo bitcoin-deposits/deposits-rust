@@ -599,7 +599,8 @@ impl Ledger {
     /// Per the dispute protocol:
     /// - Normal case: update must be signed by `parent_pubkey`
     /// - Exception: `DisputeEnter` can be signed by anyone who was in the quorum
-    ///   at the fork point (stored in `quorum_at_fork`)
+    ///   at the fork point (stored in `quorum_at_fork`); not under one vault, where it is the
+    ///   operator's own statement and forks nothing (DEP-23 §5)
     ///
     /// This should be called BEFORE appending an incoming signed update.
     pub fn validate_update_signer(&self, update: &SignedLedgerUpdate) -> DepositsResult<()> {
@@ -615,7 +616,7 @@ impl Ledger {
         })?;
 
         // DisputeEnter exception: can be signed by any quorum member at fork point
-        if matches!(operation, LedgerOperation::DisputeEnter { .. }) {
+        if matches!(operation, LedgerOperation::DisputeEnter { .. }) && !self.state.is_one_vault() {
             // For the first DisputeEnter (entering disputed state from normal),
             // the signer must be in the current quorum
             if self.state.dispute_state == DisputeState::Normal {
@@ -720,8 +721,9 @@ impl Ledger {
         // 5. After QuorumBegin, all updates must have valid co-signatures
         // Use quorum_state (derived from apply_state_changes) instead of scanning history
         if self.state.quorum_state == QuorumState::Active {
-            // Exception: DisputeEnter can be signed by any quorum member
-            if !matches!(operation, LedgerOperation::DisputeEnter { .. })
+            // Exception: DisputeEnter can be signed by any quorum member (it opens a fork; under
+            // one vault it opens none)
+            if (self.state.is_one_vault() || !matches!(operation, LedgerOperation::DisputeEnter { .. }))
                 && !update.has_cosign_signature()
             {
                 return Err(DepositsError::ProtocolViolation {

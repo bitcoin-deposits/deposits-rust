@@ -29,7 +29,8 @@ pub fn may_follow(
 
 /// The current operator writes its ledger; a member of the quorum that may dispute it opens a
 /// fork with a `DisputeEnter`, and writes that fork alone until a `DisputeAcquire` settles whose
-/// the ledger is.
+/// the ledger is.  Under one vault nobody forks a ledger: a `DisputeEnter` is its operator's
+/// statement of a proof it holds against a key elsewhere, on its own ledger (DEP-23 §5).
 fn authored(
     state: &LedgerState,
     after: Option<bitcoin::secp256k1::PublicKey>,
@@ -40,7 +41,8 @@ fn authored(
     let (ok, whose) = match op {
         LedgerOperation::LedgerOpen { operator_id, .. } => (same_party(&by, operator_id), "its operator"),
         LedgerOperation::DisputeEnter { .. }
-            if state.dispute_state == DisputeState::Normal || !after.is_some_and(|a| same_party(&a, &by)) =>
+            if !state.is_one_vault()
+                && (state.dispute_state == DisputeState::Normal || !after.is_some_and(|a| same_party(&a, &by))) =>
         {
             (
                 state
@@ -83,7 +85,8 @@ fn authored(
 
 /// The quorum in force (for a first `QuorumBegin`, the staged members) at its tier's threshold at
 /// the update's `block_height`. A dispute fork is its author's alone until a custodian seats a
-/// quorum, so a `DisputeEnter` and what follows it need none. The signatures themselves are
+/// quorum, so a `DisputeEnter` and what follows it need none (under one vault it forks nothing and
+/// is cosigned as any other update). The signatures themselves are
 /// [`SignedLedgerUpdate::verify_authentic`]'s; this counts whose they are.
 ///
 /// However many are needed, none too, every cosigner is one of that set (DEP-05 §"Only the
@@ -95,7 +98,7 @@ pub fn cosigned(
 ) -> Result<(), String> {
     let seq = update.sequence_number;
     if state.dispute_state != DisputeState::Normal
-        || matches!(op, LedgerOperation::DisputeEnter { .. })
+        || (matches!(op, LedgerOperation::DisputeEnter { .. }) && !state.is_one_vault())
     {
         return match update.cosignatures.first() {
             None => Ok(()),

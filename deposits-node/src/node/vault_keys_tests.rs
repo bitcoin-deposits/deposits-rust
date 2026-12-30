@@ -127,6 +127,116 @@ async fn a_record_is_judged_against_the_vaults_keys() {
     assert_eq!(may_follow(&st, after, c2.updates.last().unwrap()), Ok(()));
 }
 
+/// DEP-23 §5: a key that holds a proof records it in a `DisputeEnter` on its own ledger, which it
+/// operates. It is cosigned as any other update of that ledger, forks nothing and changes nothing.
+/// Judged as the fork of the rulesets before, it was refused, and the replica stood still there for
+/// good (devnet 2026-12-30: two keys stayed at seq 181 while the ledger went on to 191).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_operators_dispute_enter_is_an_update_of_its_own_ledger() {
+    let (_net, c, m, _s) = ledger().await;
+    let st = state(&c);
+    let after = c.updates.last().map(|u| u.operator_id);
+    let enter = LedgerOperation::DisputeEnter {
+        last_valid_sequence: 7,
+        reason: "equivocation".into(),
+        anchor_block_hash: None,
+        anchor_block_height: None,
+        fraud_proof_hash: Some([7; 32]),
+        fraud_proof: Some("{}".into()),
+    };
+    let u = next(&c, &kp(OP), enter.clone(), &[&m[0], &m[1]]);
+    assert_eq!(may_follow(&st, after, &u), Ok(()));
+    let then = st.apply_signed(&u, &AllowAll).unwrap();
+    assert_eq!(then.dispute_state, st.dispute_state);
+    assert_eq!(then.quorum_at_fork, st.quorum_at_fork);
+    assert_eq!(then.dispute_fork_sequence, st.dispute_fork_sequence);
+    // the ledger goes on after it, by its operator and its members
+    let mut c2 = c.clone();
+    c2.push(&kp(OP), enter.clone(), 100, &[&m[0], &m[1]]);
+    let join = LedgerOperation::QuorumJoin {
+        operator_id: kp(OP).public_key(),
+        ledger_id: "x".into(),
+        membership_expires: 9000,
+    };
+    let u = next(&c2, &kp(OP), join, &[&m[0], &m[1]]);
+    assert_eq!(may_follow(&then, Some(kp(OP).public_key()), &u), Ok(()));
+    assert!(then.apply_signed(&u, &AllowAll).is_ok());
+    // short of its threshold, or a member's on a ledger that is not its own, it is none
+    assert!(may_follow(&st, after, &next(&c, &kp(OP), enter.clone(), &[&m[0]])).is_err());
+    let why = may_follow(&st, after, &next(&c, &m[0], enter, &[&m[0], &m[1]])).unwrap_err();
+    assert!(why.contains("is not its operator"), "{why}");
+}
+
+/// `own_dispute_enter.json`, shared with cl-deposits and the spec: `update_acceptance.json`'s form,
+/// for a ledger under one vault. WRITE_VECTOR=1 writes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn own_dispute_enter_vector() {
+    use deposits_core::TlvEncode;
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/vectors/own_dispute_enter.json");
+    if std::env::var("WRITE_VECTOR").is_ok() {
+        let (_net, c, m, s) = ledger().await;
+        let enter = LedgerOperation::DisputeEnter {
+            last_valid_sequence: 7,
+            reason: "equivocation".into(),
+            anchor_block_hash: None,
+            anchor_block_height: None,
+            fraud_proof_hash: Some([7; 32]),
+            fraud_proof: Some("{}".into()),
+        };
+        let join = LedgerOperation::QuorumJoin {
+            operator_id: kp(OP).public_key(),
+            ledger_id: "x".into(),
+            membership_expires: 9000,
+        };
+        let mut entered = c.clone();
+        entered.push(&kp(OP), enter.clone(), 100, &[&m[0], &m[1]]);
+        let hex = |u: &SignedLedgerUpdate| hex::encode(u.tlv_encode());
+        let case = |name: &str, after: &str, by: &Keypair, op: &LedgerOperation, with: &[&Keypair], accepted: bool| {
+            let u = next(if after == "seated" { &c } else { &entered }, by, op.clone(), with);
+            serde_json::json!({"name": name, "after": after, "update": hex(&u), "accepted": accepted})
+        };
+        let two = [&m[0], &m[1]];
+        let v = serde_json::json!({
+            "_doc": "DEP-23 §5: a DisputeEnter is recorded on the recorder's own ledger, by its operator, cosigned as any other update of it; it forks nothing and changes nothing, so the ledger goes on after it. Shared cl-deposits / deposits-rust vector, as update_acceptance.json: `chains` are the updates (TLV hex) a replica holds, `cases` an `update` that follows the last of `after`, and whether it is `accepted` by its signatures. `seated`: a ledger under one-vault-v10 with three members and three standbys. `entered`: the same after its operator's DisputeEnter.",
+            "chains": {
+                "seated": c.updates.iter().map(hex).collect::<Vec<_>>(),
+                "entered": entered.updates.iter().map(hex).collect::<Vec<_>>(),
+            },
+            "cases": [
+                case("the operator's DisputeEnter, cosigned by a majority of its members", "seated", &kp(OP), &enter, &two, true),
+                case("the same, one cosignature short", "seated", &kp(OP), &enter, &two[..1], false),
+                case("the same, with none", "seated", &kp(OP), &enter, &[], false),
+                case("the same, a standby among its cosigners", "seated", &kp(OP), &enter, &[&m[0], &m[1], &s[0]], false),
+                case("a member's DisputeEnter: it is not the member's ledger", "seated", &m[0], &enter, &two, false),
+                case("a member's, with no cosignature", "seated", &m[0], &enter, &[], false),
+                case("a stranger's", "seated", &kp(99), &enter, &[], false),
+                case("the operator's next update after it", "entered", &kp(OP), &join, &two, true),
+                case("that with no cosignature: it is no fork of its author's", "entered", &kp(OP), &join, &[], false),
+                case("a second DisputeEnter, of another proof", "entered", &kp(OP), &enter, &two, true),
+            ],
+        });
+        std::fs::write(path, serde_json::to_string_pretty(&v).unwrap() + "\n").unwrap();
+    }
+    let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let update = |h: &serde_json::Value| {
+        SignedLedgerUpdate::tlv_decode(&hex::decode(h.as_str().unwrap()).unwrap()).unwrap()
+    };
+    let cases = v["cases"].as_array().unwrap();
+    assert!(cases.len() >= 10);
+    for case in cases {
+        let history: Vec<_> = (v["chains"][case["after"].as_str().unwrap()].as_array().unwrap())
+            .iter()
+            .map(update)
+            .collect();
+        let u = update(&case["update"]);
+        let st = super::verified_inbound_tests::state_of(&history);
+        let ok = u.verify_authentic().is_ok()
+            && may_follow(&st, history.last().map(|u| u.operator_id), &u).is_ok()
+            && st.apply_signed(&u, &AllowAll).is_ok();
+        assert_eq!(ok, case["accepted"].as_bool().unwrap(), "{}", case["name"]);
+    }
+}
+
 /// A reader restores a header key to the form the ledger seats that party in
 /// (`acceptance::seated_keys`): a standby is seated too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

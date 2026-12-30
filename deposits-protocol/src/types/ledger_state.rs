@@ -2568,6 +2568,9 @@ impl LedgerState {
                 // on-chain reserves UTXO is unaffected.
                 next.active_ruleset_name = new_protocol_version.clone();
             }
+            // DEP-23 §5: under one vault it states a proof the operator holds against a key
+            // elsewhere. It forks nothing and changes nothing here.
+            LedgerOperation::DisputeEnter { .. } if next.is_one_vault() => {}
             LedgerOperation::DisputeEnter {
                 last_valid_sequence,
                 ..
