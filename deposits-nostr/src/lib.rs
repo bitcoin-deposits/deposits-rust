@@ -2848,6 +2848,12 @@ impl NostrTransport {
             .any(|r| r.status() == nostr_sdk::RelayStatus::Connected)
     }
 
+    /// How many times a connection to a relay was made, of all of them: more than before, one was
+    /// lost and made again, however soon.
+    pub async fn connections_made(&self) -> usize {
+        self.client.relays().await.values().map(|r| r.stats().success()).sum()
+    }
+
     /// Get our nostr keys for signing
     pub fn keys(&self) -> &Keys {
         &self.keys

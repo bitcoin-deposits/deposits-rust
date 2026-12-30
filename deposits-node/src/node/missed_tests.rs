@@ -4,7 +4,7 @@ use super::missed::{walk_events, Walk};
 use super::named_dispute_tests::{convicts, Spread};
 use super::repeat_proof_tests::{proof, signed};
 use super::test_net::{cap, give, mute, spawn_relay_that, spawn_relay_with, stall, Chain, TestNet};
-use super::verified_inbound_tests::{kp as vkp, ledger, publisher};
+use super::verified_inbound_tests::{kp as vkp, ledger, publish_old, publisher};
 use super::*;
 use deposits_core::messages::LedgerOperation;
 use deposits_core::TlvDecode;
@@ -201,3 +201,55 @@ impl Wire {
     }
 }
 
+/// An update published while a member's relay was away is asked for once it is back: nothing newer
+/// need come to show the gap, as behind an operator gone silent nothing does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_update_sent_while_the_relay_was_away_is_fetched_when_it_is_back() {
+    let net = TestNet::new(100).await;
+    let m = net.node(10).await;
+    let c = ledger(&net, &[m.kp, vkp(11), vkp(12)], 3);
+    let (last, earlier) = c.updates.split_last().unwrap();
+    let mut known = c.clone();
+    known.updates = earlier.to_vec();
+    m.hold(&known);
+    let mut own = Chain::open(&m.kp, "bcrt1qown", 0, 0);
+    let joined = LedgerOperation::QuorumJoin {
+        operator_id: c.opener,
+        ledger_id: hex::encode(c.id),
+        membership_expires: 90_000,
+    };
+    own.push(&m.kp, joined, 20, &[]);
+    m.hold(&own);
+    publish_old(&net, earlier).await;
+    let wire = wire(&net.relay).await;
+    wire.carry(&m, &net.relay).await;
+    m.node.start().await.unwrap();
+    let tip = || m.ledger(&hex::encode(c.id)).history.last().unwrap().sequence_number;
+    let checks = async {
+        // what the start asks for has been asked for
+        for _ in 0..300 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if m.node.stale_joined_ledgers.lock().unwrap().is_empty() {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        assert_eq!(tip(), earlier.last().unwrap().sequence_number);
+        wire.cut.send(true).unwrap();
+        wire.settled(&m, false).await;
+        publish_old(&net, std::slice::from_ref(last)).await;
+        wire.cut.send(false).unwrap();
+        wire.settled(&m, true).await;
+        for _ in 0..600 {
+            if tip() == last.sequence_number {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("still at {} of {}", tip(), last.sequence_number);
+    };
+    tokio::select! {
+        r = m.node.run() => panic!("the run loop ended: {r:?}"),
+        _ = checks => {}
+    }
+}

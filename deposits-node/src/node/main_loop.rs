@@ -262,16 +262,7 @@ impl Node {
         // This recovers any updates that were deferred (mark_ledger_dirty) but not
         // flushed before the previous shutdown. Safe because reimport_joined_ledger()
         // already checks if fetched data is newer than local tip.
-        {
-            let ledgers = self.handler.ledgers.lock().unwrap();
-            let mut stale = self.stale_joined_ledgers.lock().unwrap();
-            for lid in ledgers.keys() {
-                stale.insert(lid.clone());
-            }
-            if !stale.is_empty() {
-                tracing::info!("Seeded {} ledgers for background catch-up", stale.len());
-            }
-        }
+        self.catch_up_all();
 
         // Set up per-ledger filters for polling and interested ledger set
         if !ledger_ids.is_empty() {
@@ -818,6 +809,16 @@ impl Node {
         })
         .await
         .ok()?
+    }
+
+    /// Have the background gap-fill ask the relays for what is newer of every ledger we hold.
+    pub(crate) fn catch_up_all(&self) {
+        let ledgers = self.handler.ledgers.lock().unwrap();
+        let mut stale = self.stale_joined_ledgers.lock().unwrap();
+        stale.extend(ledgers.keys().cloned());
+        if !stale.is_empty() {
+            tracing::info!("Seeded {} ledgers for background catch-up", stale.len());
+        }
     }
 
     /// Re-import a joined ledger from Nostr, replacing any stale local copy.
@@ -1947,6 +1948,7 @@ impl Node {
         // plus a slow heartbeat as a backstop for silent REQ drops (where the
         // socket stays up but the relay forgot our subscription).
         let mut was_relay_connected = true;
+        let mut connections = self.nostr.connections_made().await;
         let mut last_sub_refresh = tokio::time::Instant::now();
         let poll_interval = tokio::time::Duration::from_secs(30); // Safety net only — subscriptions handle real-time delivery
 
@@ -2413,8 +2415,16 @@ impl Node {
                     // self-heal a dropped REQ on its own.
                     {
                         let connected = self.nostr.any_relay_connected().await;
-                        let reconnected = connected && !was_relay_connected;
+                        let made = self.nostr.connections_made().await;
+                        let reconnected = connected && (!was_relay_connected || made > connections);
                         was_relay_connected = connected;
+                        if reconnected {
+                            connections = made;
+                            // The subscription starts at now. What was published while the relay was
+                            // away shows as a gap only when something newer comes, and behind an
+                            // operator gone silent nothing does (one-vault devnet, 2026-12-30).
+                            self.catch_up_all();
+                        }
                         let backstop_due =
                             last_sub_refresh.elapsed() >= std::time::Duration::from_secs(60);
                         let r = if reconnected || backstop_due {
