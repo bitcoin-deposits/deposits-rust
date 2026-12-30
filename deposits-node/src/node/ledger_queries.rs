@@ -443,6 +443,19 @@ impl Node {
         use bitcoin::OutPoint;
         use deposits_core::QuorumState;
 
+        // DEP-23: this node does not yet build the first vault of a ledger.  What follows funds a
+        // vault of the earlier design and names no standby, which every key refuses once the
+        // funding is already spent.  Refused here, before the ledger wallet is touched.
+        if ledger_arc.read().unwrap().state.quorum_state == QuorumState::PreQuorum
+            && deposits_core::types::ruleset_one_vault(&new_ruleset_name)
+        {
+            return Err(Error::Protocol(format!(
+                "first_quorum_unsupported: this node cannot open the first quorum of a ledger \
+                 under '{}'; nothing was spent",
+                new_ruleset_name
+            )));
+        }
+
         // --- Phase 2: build the activation tx on the per-ledger wallet ---
         //
         // Each ledger has its own BDK wallet rooted at a per-ledger
