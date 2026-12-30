@@ -832,13 +832,11 @@ impl Node {
         // Uses a cache (target_ledger_id → our_member_ledger_key) to avoid the
         // expensive O(N) history TLV-decode scan on every cosign request.
         let member_ledger_hash: [u8; 32] = {
-            // Fast path: check cache
-            let cached_key = self
-                .cosign_member_cache
-                .lock()
-                .unwrap()
-                .get(&request.ledger_id)
-                .cloned();
+            // The one our seat there names; else (we hold no replica that seats us) what was found before
+            let cached_key = self.seat_ledger(&request.ledger_id).or_else(|| {
+                let cache = self.cosign_member_cache.lock().unwrap();
+                cache.get(&request.ledger_id).cloned()
+            });
 
             let member_key =
                 if let Some(key) = cached_key {
@@ -1622,10 +1620,15 @@ impl Node {
         // Auto-detect which of OUR ledgers is bound to the requesting ledger.
         // By ledger id alone: a seat on another of this operator's ledgers is no seat on this one.
         let member_ledger_hash: [u8; 32] = {
+            let seat = self.seat_ledger(&request.ledger_id);
             let ledgers = self.handler.ledgers.lock().unwrap();
             let mut found_hash = None;
 
-            for arc in ledgers.values() {
+            for (id, arc) in ledgers.iter() {
+                // the one our seat there names, if it names one
+                if seat.as_ref().is_some_and(|s| s != id) {
+                    continue;
+                }
                 let ledger = arc.read().unwrap();
 
                 // Only look at ledgers where we are the operator
@@ -1640,7 +1643,7 @@ impl Node {
                     .iter()
                     .any(|jq| jq.ledger_id == request.ledger_id);
 
-                if has_join {
+                if has_join || seat.is_some() {
                     found_hash = Some(
                         ledger
                             .history

@@ -351,7 +351,9 @@ impl super::Node {
     /// The tip of the ledger of ours that declared itself to `ledger_id` (a `QuorumJoin`):
     /// what our cosignature there cites (§2).
     pub(crate) fn declared_tip(&self, ledger_id: &str, operator: &PublicKey) -> Result<[u8; 32], String> {
-        let cached = self.cosign_member_cache.lock().unwrap().get(ledger_id).cloned();
+        let cached = self
+            .seat_ledger(ledger_id)
+            .or_else(|| self.cosign_member_cache.lock().unwrap().get(ledger_id).cloned());
         let ledgers = self.handler.ledgers.lock().unwrap();
         let key = cached
             .filter(|k| ledgers.contains_key(k))

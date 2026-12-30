@@ -1298,12 +1298,10 @@ impl Node {
 
         // Find our member ledger hash (same lookup as cosign_offer)
         let member_ledger_hash: [u8; 32] = {
-            let cached_key = self
-                .cosign_member_cache
-                .lock()
-                .unwrap()
-                .get(&request.ledger_id)
-                .cloned();
+            let cached_key = self.seat_ledger(&request.ledger_id).or_else(|| {
+                let cache = self.cosign_member_cache.lock().unwrap();
+                cache.get(&request.ledger_id).cloned()
+            });
             let member_key = if let Some(key) = cached_key {
                 key
             } else {

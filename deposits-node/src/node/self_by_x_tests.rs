@@ -253,3 +253,36 @@ async fn a_02_member_seated_as_03_cosigns_as_the_member_it_is() {
 async fn a_03_member_seated_as_02_cosigns_as_the_member_it_is() {
     cosigns(true).await;
 }
+
+/// A member that operates several ledgers, each joined to this operator, cites the tip of the one
+/// its seat names, in every cosignature: the takers look for what it cites on that ledger, and
+/// took none that cited another (one-vault devnet, 2026-12-30).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_of_several_ledgers_cites_the_one_its_seat_names() {
+    let s = Seated::with(false, false).await;
+    for m in &s.ms {
+        for i in 0..6 {
+            let mut other = Chain::open(&m.kp, &format!("bcrt1qother{i}"), 0, 0);
+            let join = LedgerOperation::QuorumJoin {
+                operator_id: s.op.pk(),
+                ledger_id: s.id.clone(),
+                membership_expires: EXPIRY,
+            };
+            other.push(&m.kp, join, 23 + i, &[]);
+            m.hold(&other);
+        }
+    }
+    let seat_tip = |m: &TestNode| {
+        let named = hex::encode(Chain::open(&m.kp, "bcrt1qown", 0, 0).id);
+        m.ledger(&named).history.last().unwrap().content_hash
+    };
+    for m in &s.ms {
+        assert_eq!(m.node.declared_tip(&s.id, &s.op.pk()).unwrap(), seat_tip(m), "a vault record's");
+    }
+    let u = s.credit().await;
+    assert!(u.cosignatures.len() >= 2, "{} cosignatures", u.cosignatures.len());
+    for c in &u.cosignatures {
+        let m = s.ms.iter().find(|m| x(&m.pk()) == x(&c.cosigner_pubkey)).expect("a member's");
+        assert_eq!(c.member_ledger_hash, seat_tip(m), "an update's");
+    }
+}

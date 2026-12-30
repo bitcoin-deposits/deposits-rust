@@ -89,6 +89,24 @@ impl super::Node {
         same_party(k, &self.node_id)
     }
 
+    /// The ledger of ours that our seat on `ledger_id` names: the one a taker of our cosignature
+    /// there looks for what it cites in. A node that operates more than one ledger may have joined
+    /// from another before (the first with a `QuorumJoin` was cited, and no cosignature of ours was
+    /// taken: one-vault devnet, 2026-12-30). `None` where our replica seats us nowhere, or by a
+    /// ledger we do not operate.
+    pub(crate) fn seat_ledger(&self, ledger_id: &str) -> Option<String> {
+        let ledgers = self.handler.ledgers.lock().unwrap();
+        let named = {
+            let l = ledgers.get(ledger_id)?.read().unwrap();
+            // the vault's keys first; one staged is seated only by the QuorumBegin it cosigns
+            let s = &l.state;
+            let mut seats = s.vault_key_members().into_iter().chain(s.next_quorum_members.iter());
+            seats.find(|m| self.is_me(&m.pubkey)).map(|m| m.ledger_id.clone())?
+        };
+        let ours = ledgers.get(&named)?.read().unwrap();
+        self.is_me(&ours.operator_key()).then_some(named)
+    }
+
     /// This node's key as it writes it on the ledger held as `l` ([`key_form_in`]): for a caller
     /// that holds `l`'s lock.
     pub(crate) fn key_in(&self, l: &deposits_core::ledger::Ledger) -> PublicKey {
