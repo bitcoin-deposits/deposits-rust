@@ -5,7 +5,8 @@
 //! - `.at`: the newest `created_at` asked for so far.
 //! - `.settled`: of each update the [`Reader`](deposits_core::chain::Reader) has let go of, in the
 //!   chain's order, its chain hash and what a lock or a credit in it came to ([`Fact`]).
-//! - `.state`: the state after the last of those, and the updates that come after it.
+//! - `.state`: the state after the last of those, the updates that come after it, and those before
+//!   it that stage or seat a quorum.
 //!
 //! The last two stand for a chain that was checked once. They are used only as a pair that fits (a
 //! hash of `.settled` is in `.state`), written by a program that judges as this one does
@@ -25,7 +26,7 @@ type Hash = [u8; 32];
 
 /// Which rules a kept chain was judged by. Raise it with any change to what a reader takes as the
 /// ledger: `deposits_core::{chain, acceptance}`, the ledger's state and its conformance.
-pub const JUDGES: &str = concat!(env!("CARGO_PKG_VERSION"), "/1");
+pub const JUDGES: &str = concat!(env!("CARGO_PKG_VERSION"), "/2");
 
 /// A row of `.settled`: the chain hash, a letter, two values.
 const ROW: usize = 97;
@@ -82,6 +83,15 @@ pub struct Facts {
     locked: HashMap<Hash, Hash>,
     ended: HashMap<Hash, Ended>,
     credited: HashSet<Hash>,
+    /// The updates that stage or seat a quorum, in the chain's order: what a wallet warns of in a
+    /// quorum is read off all of them, however long ago (cl-deposits' wallet, which kept the newest
+    /// updates alone, warned of seats agreed to long before: one-vault devnet, 2026-12-30).
+    seats: Vec<SignedLedgerUpdate>,
+}
+
+fn seats_someone(u: &SignedLedgerUpdate) -> bool {
+    use deposits_core::vault_spend::op_is;
+    op_is(&u.message, 43) || op_is(&u.message, 12) // QuorumAddMember, QuorumBegin
 }
 
 impl Facts {
@@ -110,6 +120,10 @@ impl Facts {
         }
     }
 
+    /// Those of the settled part that stage or seat a quorum.
+    pub fn seats(&self) -> &[SignedLedgerUpdate] {
+        &self.seats
+    }
     pub fn ended(&self, transfer: &Hash) -> Option<Ended> {
         self.ended.get(transfer).copied()
     }
@@ -159,6 +173,8 @@ struct State {
     sha256: String,
     /// How much of `.log` had been read.
     log: u64,
+    /// [`Facts::seats`] of what is settled.
+    seats: Vec<SignedLedgerUpdate>,
     reader: KeptReader,
 }
 
@@ -212,6 +228,7 @@ impl Files {
             hashes.push(hash);
             facts.note(fact);
         }
+        facts.seats = state.seats;
         (self.digest, self.rows) = (digest, state.settled);
         Ok((state.reader, hashes, facts, state.log))
     }
@@ -246,16 +263,18 @@ impl Files {
         f.sync_data()?;
         self.digest.input(&rows);
         self.rows += updates.len();
+        facts.seats.extend(updates.iter().filter(|u| seats_someone(u)).cloned());
         Ok(())
     }
 
-    /// Keep what to go on from, `log` bytes of the log having been read.
-    pub fn keep(&self, reader: KeptReader, log: u64) -> std::io::Result<()> {
+    /// Keep what to go on from, `log` bytes of the log having been read; `facts`: of all that is settled.
+    pub fn keep(&self, reader: KeptReader, log: u64, facts: &Facts) -> std::io::Result<()> {
         let state = State {
             judges: JUDGES.into(),
             settled: self.rows,
             sha256: sha256::Hash::from_engine(self.digest.clone()).to_string(),
             log,
+            seats: facts.seats.clone(),
             reader,
         };
         crate::forward::write_durably(&self.path("state"), &serde_json::to_vec(&state)?)

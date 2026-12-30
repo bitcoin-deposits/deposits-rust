@@ -356,7 +356,7 @@ impl LedgerView {
         if files.rows() != self.reader.settled() {
             return; // not all of it was written
         }
-        if let Err(e) = files.keep(kept, self.log) {
+        if let Err(e) = files.keep(kept, self.log, &self.facts) {
             tracing::warn!("ledger {}: its state is not kept: {e}", self.ledger_id);
         }
     }
@@ -862,6 +862,13 @@ impl LedgerView {
         self.ledger().ok()
     }
 
+    /// What the quorums of the verified chain are judged by: the updates in memory, and before them
+    /// those let go of that stage or seat a quorum.
+    fn seating_chain(&self) -> Option<Vec<deposits_core::SignedLedgerUpdate>> {
+        let l = self.verified()?;
+        Some(self.facts.seats().iter().chain(&l.history).cloned().collect())
+    }
+
     /// Why nothing is paid into the ledger by `what` when `on` (decisions 1 and 2, the user's; see
     /// [`refuse_flagged_quorum`]): the warnings of the QuorumBegin in force of a seat nobody can show
     /// was agreed to. An exit is never refused.
@@ -870,12 +877,12 @@ impl LedgerView {
         if !on || what == Paying::Exit {
             return None;
         }
-        let l = self.verified()?;
-        let in_force = (l.history.iter())
+        let chain = self.seating_chain()?;
+        let in_force = (chain.iter())
             .filter(|u| deposits_core::vault_spend::op_is(&u.message, 12))
             .map(|u| u.sequence_number)
             .max()?;
-        let flagged: Vec<String> = seat_warnings(&l.history, &self.ledger_id)
+        let flagged: Vec<String> = seat_warnings(&chain, &self.ledger_id)
             .into_iter()
             .filter(|w| w.seq == in_force && matches!(w.kind, K::Unconsented))
             .map(|w| w.line())
@@ -892,8 +899,8 @@ impl LedgerView {
     /// What the quorums the chain it holds seats give cause to think about, as sentences (DEP-04 "What a
     /// wallet warns of in a quorum", [`deposits_core::seat_warnings`]): said, nothing refused.
     pub fn seat_warnings(&self) -> Vec<String> {
-        self.verified().map_or_else(Vec::new, |l| {
-            (deposits_core::seat_warnings::seat_warnings(&l.history, &self.ledger_id).iter()).map(|w| w.line()).collect()
+        self.seating_chain().map_or_else(Vec::new, |chain| {
+            (deposits_core::seat_warnings::seat_warnings(&chain, &self.ledger_id).iter()).map(|w| w.line()).collect()
         })
     }
 
@@ -1366,6 +1373,38 @@ mod tests {
             let want = c["warnings"].as_array().unwrap().iter().filter(unconsented).count();
             assert_eq!(lines.len(), want, "{}: {lines:?}", c["name"]);
         }
+    }
+
+    /// The same warnings from a wallet that let go of all but the newest updates, and from one that
+    /// starts again from what that one kept.
+    #[test]
+    fn a_kept_chain_gives_the_warnings_the_whole_of_it_does() {
+        use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
+        use deposits_core::TlvDecode;
+        let path = format!("{}/../deposits-core/tests/vectors/seat_warnings.json", env!("CARGO_MANIFEST_DIR"));
+        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let mut let_go = 0;
+        for c in v["cases"].as_array().unwrap() {
+            let id = c["ledger_id"].as_str().unwrap();
+            let bytes = |h: &serde_json::Value| hex::decode(h.as_str().unwrap()).unwrap();
+            let us: Vec<Vec<u8>> = c["updates"].as_array().unwrap().iter().map(bytes).collect();
+            let decoded: Vec<_> = us.iter().map(|b| SignedLedgerUpdate::tlv_decode(b).unwrap()).collect();
+            let whole = LedgerView::of(id, &decoded).seat_warnings();
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::create_dir(dir.path().join("chains")).unwrap();
+            let log: String = us.iter().map(|b| BASE64.encode(b) + "\n").collect();
+            std::fs::write(dir.path().join(format!("chains/{id}.log")), log).unwrap();
+            for start in ["judging the log", "started again", "and again"] {
+                let mut view = LedgerView::empty(id);
+                view.keep = 1;
+                view.files = Some(Files::new(dir.path(), id));
+                view.load();
+                let held = view.verified().expect("verified").history.len();
+                let_go += (held < us.len()) as usize;
+                assert_eq!(view.seat_warnings(), whole, "{start}, {held} of {}: {}", us.len(), c["name"]);
+            }
+        }
+        assert!(let_go >= 6, "updates were let go of: {let_go}");
     }
 
     /// What reading a long ledger costs: the first time, when it starts again, for each update more,
