@@ -45,12 +45,22 @@ test.describe('request-payment page', () => {
     expect(r.amt).toBe(50_000);
   });
 
-  test('markPaid flips the UI to paid and hides the invoice/QR', async ({ page }) => {
+  // Whoever has the invoice knows its payment hash, the payer first of all.
+  for (const [what, hash, amount, says] of [
+    ['an unsigned credit with its payment hash', '11'.repeat(32), 50_000, /NOT verified/],
+    ['a credit of the same amount, with no hash to look for', null, 50_000, /waiting/],
+    ["another invoice's credit", '22'.repeat(32), 50_000, /waiting/],
+  ]) test(`${what} does not make it say paid`, async ({ page }) => {
+    await page.routeWebSocket(/^wss:/, ws => ws.onMessage(m => {
+      const [type, id] = JSON.parse(m);
+      if (type === 'REQ') ws.send(JSON.stringify(['EVENT', id, { kind: 9100, tags: [], content: buildCredit('11'.repeat(32), 50_000) }]));
+    }));
     await page.goto(`/request-payment.html#ledger=${HEX}`);
-    await page.evaluate(() => window.__rp.markPaid());
-    await expect(page.locator('#status')).toHaveClass(/paid/);
-    expect(await page.locator('#qr-wrap').evaluate(el => el.style.display)).toBe('none');
-    expect(await page.locator('#copy').evaluate(el => el.style.display)).toBe('none');
+    await page.evaluate(([h, a]) => { document.getElementById('result').classList.add('show'); window.__rp.watchPayment('dep', h, a); }, [hash, amount]);
+    await page.waitForTimeout(500);
+    await expect(page.locator('#status')).toHaveText(says);
+    await expect(page.locator('#status')).not.toHaveClass(/paid/);
+    expect(await page.locator('#qr-wrap').evaluate(el => el.style.display)).not.toBe('none');
   });
 });
 

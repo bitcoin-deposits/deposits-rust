@@ -2,6 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'sha256-XqyQBaP08ztrFQVj/oqsK/6UiGj9+0aiPnHj3tigbhA='; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self' wss: ws:; base-uri 'none'; form-action 'none'">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>Update · Deposits Explorer</title>
   <style>
@@ -426,13 +427,13 @@ function renderEventCard(event, idCheck, sigOk) {
     <div class="card">
       <h3>nostr event</h3>
       <dl class="kv">
-        <dt>kind</dt><dd>${event.kind} <span class="ann">(${event.kind === 9100 ? 'KIND_LEDGER_UPDATE' : event.kind === 39100 ? 'KIND_LEDGER_ADVERTISE' : 'other'})</span></dd>
-        <dt>created at</dt><dd>${new Date(event.created_at * 1000).toISOString().replace('T', ' ').slice(0, 19)} UTC <span class="ann">(${event.created_at})</span></dd>
+        <dt>kind</dt><dd>${escapeHtml(event.kind)} <span class="ann">(${event.kind === 9100 ? 'KIND_LEDGER_UPDATE' : event.kind === 39100 ? 'KIND_LEDGER_ADVERTISE' : 'other'})</span></dd>
+        <dt>created at</dt><dd>${new Date(event.created_at * 1000).toISOString().replace('T', ' ').slice(0, 19)} UTC <span class="ann">(${escapeHtml(event.created_at)})</span></dd>
         <dt>pubkey</dt><dd class="mono">${escapeHtml(event.pubkey)}</dd>
         <dt>signature</dt><dd class="mono">${escapeHtml(event.sig)} <span class="ann">${sigBadge}</span></dd>
         <dt>id</dt><dd class="mono">${escapeHtml(event.id)} <span class="ann">${idBadge}</span></dd>
         <dt>tags</dt><dd>${tagsHtml}</dd>
-        <dt>content</dt><dd class="muted">${event.content.length} chars (base64 — decoded below)</dd>
+        <dt>content</dt><dd class="muted">${escapeHtml(event.content.length)} chars (base64 — decoded below)</dd>
       </dl>
     </div>`;
 }
