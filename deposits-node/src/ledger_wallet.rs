@@ -311,12 +311,6 @@ impl LedgerWallet {
         // value that the QuorumBegin operation will record.
         ruleset_name: &str,
     ) -> Result<(TaprootReservesCreateResult, TaprootReservesInfo), Error> {
-        use bdk_wallet::bitcoin::ecdsa::Signature as BtcEcdsaSignature;
-        use bdk_wallet::bitcoin::hashes::Hash as _;
-        use bdk_wallet::bitcoin::sighash::{EcdsaSighashType, SighashCache};
-        use bdk_wallet::bitcoin::Witness;
-        use deposits_signer_api::{KeyPath, SigPurpose, SigRole, SignContext};
-
         if quorum_members.len() != member_expiries.len() {
             return Err(Error::Wallet(
                 "Quorum members and expiries must have same length".to_string(),
@@ -344,6 +338,65 @@ impl LedgerWallet {
             .map_err(|e| Error::Wallet(format!("build taproot reserves: {:?}", e)))?;
         let new_script_pubkey = taproot_output.script_pubkey();
 
+        let (tx, vout) = self.pay_to_script(
+            signer,
+            new_script_pubkey.clone(),
+            amount_sats,
+            fee_rate_sat_per_vb,
+        )?;
+        let new_outpoint = OutPoint {
+            txid: tx.compute_txid(),
+            vout,
+        };
+        let amount_sats = tx.output[vout as usize].value.to_sat();
+        let new_info = TaprootReservesInfo {
+            outpoint: new_outpoint,
+            amount: amount_sats,
+            operator: self.operator_pubkey,
+            quorum_members: quorum_members.clone(),
+            quorum_expiry: first_expiry,
+            ledger_hash,
+            taproot_output: taproot_output.clone(),
+            ruleset_name: ruleset_name.to_string(),
+            confirmed: false,
+        };
+        tracing::info!(
+            "LedgerWallet[{}] built activation tx: {}sat → {}, Q={}, expiry block {}",
+            &self.ledger_id[..16.min(self.ledger_id.len())],
+            amount_sats,
+            new_outpoint,
+            quorum_members.len(),
+            first_expiry,
+        );
+        let result = TaprootReservesCreateResult {
+            outpoint: new_outpoint,
+            address: taproot_output.address.clone(),
+            amount: amount_sats,
+            tx,
+            taproot_output,
+            quorum_expiry: first_expiry,
+            ledger_hash,
+        };
+        Ok((result, new_info))
+    }
+
+    /// A signed transaction of this wallet's own coins that pays `new_script_pubkey`: `amount_sats`
+    /// of them, or with `None` all of them less the fee (sized to the inputs spent). Returns it
+    /// with the index of that output. Nothing is broadcast and the wallet's view is unchanged:
+    /// [`Self::broadcast`] sends it.
+    pub fn pay_to_script(
+        &self,
+        signer: &dyn Signer,
+        new_script_pubkey: bdk_wallet::bitcoin::ScriptBuf,
+        amount_sats: Option<u64>,
+        fee_rate_sat_per_vb: f32,
+    ) -> Result<(Transaction, u32), Error> {
+        use bdk_wallet::bitcoin::ecdsa::Signature as BtcEcdsaSignature;
+        use bdk_wallet::bitcoin::hashes::Hash as _;
+        use bdk_wallet::bitcoin::sighash::{EcdsaSighashType, SighashCache};
+        use bdk_wallet::bitcoin::Witness;
+        use deposits_signer_api::{KeyPath, SigPurpose, SigRole, SignContext};
+
         // Build the PSBT (no sign yet). Drop the BDK lock as soon as we
         // have the PSBT — manual per-input signing only needs the PSBT
         // itself, not the wallet.
@@ -365,7 +418,7 @@ impl LedgerWallet {
             ));
             tx_builder
                 .finish()
-                .map_err(|e| Error::Wallet(format!("build activation tx: {}", e)))?
+                .map_err(|e| Error::Wallet(format!("build the payment: {}", e)))?
         };
 
         // Manually sign every input by walking the PSBT's bip32_derivation
@@ -466,49 +519,39 @@ impl LedgerWallet {
 
         let tx = psbt
             .extract_tx()
-            .map_err(|e| Error::Wallet(format!("extract activation tx: {}", e)))?;
+            .map_err(|e| Error::Wallet(format!("extract the payment: {}", e)))?;
 
         let vout = tx
             .output
             .iter()
             .position(|o| o.script_pubkey == new_script_pubkey)
-            .ok_or_else(|| {
-                Error::Wallet("Taproot reserves output not in activation tx".to_string())
-            })? as u32;
-        let new_outpoint = OutPoint {
-            txid: tx.compute_txid(),
-            vout,
+            .ok_or_else(|| Error::Wallet("the output paid is not in the transaction".to_string()))?
+            as u32;
+        Ok((tx, vout))
+    }
+
+    /// A test's stand-in for a sync: `tx`, which pays an address this wallet has revealed, is
+    /// confirmed at `height`.
+    #[cfg(test)]
+    pub(crate) fn see_confirmed(&self, tx: Transaction, height: u32) {
+        use bdk_wallet::bitcoin::hashes::Hash as _;
+        use bdk_wallet::chain::{BlockId, ConfirmationBlockTime};
+        let block = BlockId {
+            height,
+            hash: bdk_wallet::bitcoin::BlockHash::from_byte_array([height as u8; 32]),
         };
-        let amount_sats = tx.output[vout as usize].value.to_sat();
-        let new_info = TaprootReservesInfo {
-            outpoint: new_outpoint,
-            amount: amount_sats,
-            operator: self.operator_pubkey,
-            quorum_members: quorum_members.clone(),
-            quorum_expiry: first_expiry,
-            ledger_hash,
-            taproot_output: taproot_output.clone(),
-            ruleset_name: ruleset_name.to_string(),
-            confirmed: false,
-        };
-        tracing::info!(
-            "LedgerWallet[{}] built activation tx: {}sat → {}, Q={}, expiry block {}",
-            &self.ledger_id[..16.min(self.ledger_id.len())],
-            amount_sats,
-            new_outpoint,
-            quorum_members.len(),
-            first_expiry,
-        );
-        let result = TaprootReservesCreateResult {
-            outpoint: new_outpoint,
-            address: taproot_output.address.clone(),
-            amount: amount_sats,
-            tx,
-            taproot_output,
-            quorum_expiry: first_expiry,
-            ledger_hash,
-        };
-        Ok((result, new_info))
+        let mut wallet = self.inner.lock().unwrap();
+        let mut update = bdk_wallet::Update::default();
+        update.chain = Some(wallet.latest_checkpoint().insert(block));
+        update.tx_update.anchors.insert((
+            ConfirmationBlockTime {
+                block_id: block,
+                confirmation_time: 0,
+            },
+            tx.compute_txid(),
+        ));
+        update.tx_update.txs.push(std::sync::Arc::new(tx));
+        wallet.apply_update(update).unwrap();
     }
 
     /// Persist the Taproot reserves entry. Call after the activation tx
@@ -1340,6 +1383,58 @@ mod tests {
             "error should explain the refusal, got: {}",
             msg
         );
+    }
+
+    /// `pay_to_script` pays the script it is given from this wallet's coins and no other: the
+    /// amount asked with change back to the wallet, or everything less the fee.
+    #[test]
+    fn pay_to_script_pays_the_script_named() {
+        use bdk_wallet::bitcoin::{
+            absolute::LockTime, hashes::Hash as _, transaction::Version, Amount, OutPoint,
+            ScriptBuf, Sequence, Transaction, TxIn, TxOut, Txid, Witness,
+        };
+        let tmp = TempDir::new().unwrap();
+        let w = open(3, "L3", tmp.path());
+        let funding = Transaction {
+            version: Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: OutPoint::new(Txid::from_byte_array([7; 32]), 0),
+                script_sig: Default::default(),
+                sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+                witness: Witness::new(),
+            }],
+            output: vec![TxOut {
+                value: Amount::from_sat(1_000_000),
+                script_pubkey: w.get_new_address().unwrap().script_pubkey(),
+            }],
+        };
+        let coin = OutPoint::new(funding.compute_txid(), 0);
+        w.see_confirmed(funding, 100);
+        assert_eq!(w.balance_sats().unwrap(), 1_000_000);
+        // a 34-byte P2TR script, as a vault's is
+        let mut script = vec![0x51, 0x20];
+        script.extend([0x33; 32]);
+        let script = ScriptBuf::from_bytes(script);
+
+        let (tx, vout) = w.pay_to_script(&signer(), script.clone(), Some(400_000), 5.0).unwrap();
+        assert_eq!(tx.output[vout as usize].script_pubkey, script);
+        assert_eq!(tx.output[vout as usize].value.to_sat(), 400_000);
+        assert_eq!(tx.input.len(), 1);
+        assert_eq!(tx.input[0].previous_output, coin);
+        assert_eq!(tx.input[0].witness.len(), 2, "signed: a signature and its key");
+        assert_eq!(tx.output.len(), 2, "and the change");
+        // nothing was sent, and the wallet holds what it held
+        assert_eq!(w.balance_sats().unwrap(), 1_000_000);
+
+        let (all, vout) = w.pay_to_script(&signer(), script.clone(), None, 5.0).unwrap();
+        assert_eq!(all.output.len(), 1);
+        assert_eq!(all.output[vout as usize].script_pubkey, script);
+        let paid = all.output[0].value.to_sat();
+        assert!(paid < 1_000_000 && paid > 1_000_000 - 2_000, "everything less a fee: {paid}");
+
+        let short = w.pay_to_script(&signer(), script, Some(2_000_000), 5.0);
+        assert!(short.is_err(), "more than it holds");
     }
 
     #[test]

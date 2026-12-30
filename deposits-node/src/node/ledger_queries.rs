@@ -306,6 +306,33 @@ impl Node {
                 .clone()
         };
 
+        // DEP-23: a ledger with no quorum yet is opened on the one vault of the keys staged
+        // (vault_opening.rs), which refuses whatever it cannot seat before anything is spent.
+        // What follows is the earlier design's, for a ledger that began under it.
+        if ledger_arc.read().unwrap().state.quorum_state == deposits_core::QuorumState::PreQuorum {
+            return self
+                .open_one_vault(
+                    ledger_id,
+                    super::vault_opening::OpeningAsk {
+                        collateral_bps,
+                        amount_sats,
+                        expiry_blocks: expiry_blocks_override,
+                        ruleset: requested_ruleset.map(str::to_string),
+                    },
+                )
+                .await;
+        }
+        // A one-vault ledger that has a quorum is rotated by a record its vault's keys sign
+        // (`rotate_one_vault`), and while a removal's move is unconfirmed by nobody: never by
+        // funding another vault from the ledger's wallet.
+        if ledger_arc.read().unwrap().state.is_one_vault() {
+            return Err(Error::Protocol(
+                "this ledger's vault is rotated by a record of DEP-23, not funded anew; nothing \
+                 was spent"
+                    .to_string(),
+            ));
+        }
+
         let (
             quorum_members,
             member_ledger_ids,
@@ -442,19 +469,6 @@ impl Node {
         use crate::wallet::{TaprootReservesCreateResult, TaprootReservesInfo};
         use bitcoin::OutPoint;
         use deposits_core::QuorumState;
-
-        // DEP-23: this node does not yet build the first vault of a ledger.  What follows funds a
-        // vault of the earlier design and names no standby, which every key refuses once the
-        // funding is already spent.  Refused here, before the ledger wallet is touched.
-        if ledger_arc.read().unwrap().state.quorum_state == QuorumState::PreQuorum
-            && deposits_core::types::ruleset_one_vault(&new_ruleset_name)
-        {
-            return Err(Error::Protocol(format!(
-                "first_quorum_unsupported: this node cannot open the first quorum of a ledger \
-                 under '{}'; nothing was spent",
-                new_ruleset_name
-            )));
-        }
 
         // --- Phase 2: build the activation tx on the per-ledger wallet ---
         //

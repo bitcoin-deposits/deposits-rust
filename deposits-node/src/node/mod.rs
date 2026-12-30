@@ -1006,6 +1006,7 @@ pub(crate) mod built_on;
 #[cfg(test)]
 mod built_on_tests;
 pub mod one_vault;
+pub(crate) mod vault_opening;
 pub(crate) mod vault_recorder;
 pub(crate) mod vault_rotation;
 #[cfg(test)]
@@ -1013,6 +1014,8 @@ mod vault_recorder_tests;
 mod vault_watch;
 #[cfg(test)]
 mod vault_rotation_tests;
+#[cfg(test)]
+mod vault_opening_tests;
 pub mod operations;
 pub(crate) mod promise_policy;
 pub(crate) mod ln_settle;

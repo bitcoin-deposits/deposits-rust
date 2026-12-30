@@ -204,11 +204,9 @@ async fn quorum_begin(args: &[String]) -> Result<(), Box<dyn std::error::Error>>
         println!("  Quorum Members: {}", count);
     }
     if let Some(expiry) = result.get("quorum_expiry").and_then(|v| v.as_u64()) {
-        println!("  First Expiry Block: {}", expiry);
-        println!("\nSpending tiers:");
-        println!("  Tier 0: Majority of quorum + operator (immediate)");
-        println!("  Tier 1: Operator only (after block {})", expiry);
-        println!("  Tier 2: Emergency recovery (extended timeout)");
+        println!("  Quorum Expiry Block: {}", expiry);
+        // DEP-23 §3: one multisig of the keys seated, no timelock, and none of them ours
+        println!("\nThe vault opens to a majority of its keys (members and standbys) and nothing else.");
     }
 
     Ok(())

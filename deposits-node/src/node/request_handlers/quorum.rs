@@ -1147,6 +1147,8 @@ impl Node {
 
         // DEP-23: a one-vault ledger's vault is rotated by the record its keys sign
         if self.rotates_one_vault(&ledger_id) {
+            // the opening it was kept for is recorded: what a crash left of it goes
+            crate::node::vault_opening::forget_opening(&self.data_dir, &ledger_id);
             return self.process_one_vault_rotation(&ledger_id, request).await;
         }
 
