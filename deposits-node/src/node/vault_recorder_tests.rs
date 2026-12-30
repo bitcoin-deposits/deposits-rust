@@ -461,6 +461,15 @@ async fn a_removal_that_cannot_pay_its_way_takes_the_splice_in_its_recorder_name
     let splice = w.net.chain.fund(me.script(), 2_000);
     w.net.mine(1, &w.nodes());
     let outpoint = (splice.txid.to_byte_array(), splice.vout);
+    // one our chain does not show, and one that pays another key, are refused when named
+    let e = me.node.set_removal_splice(&w.id, (outpoint.0, outpoint.1 + 7)).unwrap_err();
+    assert!(e.contains("is not an unspent output our chain shows"), "{e}");
+    let other = w.nodes().into_iter().find(|n| !std::ptr::eq(*n, me)).unwrap().script();
+    let others = w.net.chain.fund(other, 2_000);
+    w.net.mine(1, &w.nodes());
+    let e = me.node.set_removal_splice(&w.id, (others.txid.to_byte_array(), others.vout)).unwrap_err();
+    assert!(e.contains("does not pay our own key"), "{e}");
+    assert!(me.node.removal_splice(&w.id).is_none());
     me.node.set_removal_splice(&w.id, outpoint).expect("a key of the vault names a splice-in");
     let u = me.node.drive_removal(&w.id).await.expect("the removal is recorded");
     let LedgerOperation::QuorumRemoval {

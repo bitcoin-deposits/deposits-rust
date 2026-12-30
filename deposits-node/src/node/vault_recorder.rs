@@ -765,6 +765,7 @@ impl super::Node {
         if !state.is_one_vault() || self.vault_key_in(&state).is_none() {
             return Err("we hold no key of this ledger's vault: no removal of it is ours to record".into());
         }
+        self.check_named_splice(outpoint)?;
         let mut all = read_splices(&self.data_dir, REMOVAL_SPLICES);
         all.insert(
             ledger_id.to_string(),

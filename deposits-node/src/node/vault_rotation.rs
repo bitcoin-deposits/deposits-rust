@@ -382,6 +382,34 @@ impl super::Node {
     /// §8.5: name the outpoint (ours, confirmed: DEP-20 §4) that brings `ledger_id`'s
     /// collateral at our first rotation of it. The watch rotates with it once the staged
     /// quorum's notice has run. Returns whether that rotation is due now.
+    /// An outpoint named for a splice-in, as our chain shows it now: refused if it is not an
+    /// unspent output there, or pays another script than our own key's. One mistyped was found
+    /// only when its move was due, with one window less to name another (one-vault devnet,
+    /// 2026-12-30). Its depth is not asked (it may be named before it is deep), nor its size:
+    /// what a move needs is known when the move is built.
+    pub(crate) fn check_named_splice(&self, outpoint: ([u8; 32], u32)) -> Result<(), String> {
+        let chain = self.chain();
+        let o = Outpoint {
+            txid: outpoint.0,
+            vout: outpoint.1,
+        };
+        let Some(out) = chain.unspent_output(&o)? else {
+            return Err(format!(
+                "the outpoint {}:{} is not an unspent output our chain shows: nothing is named",
+                hex::encode(outpoint.0),
+                outpoint.1
+            ));
+        };
+        if !chain.own_output(&self.node_id, &out.destination) {
+            return Err(format!(
+                "the outpoint {}:{} does not pay our own key: nothing is named",
+                hex::encode(outpoint.0),
+                outpoint.1
+            ));
+        }
+        Ok(())
+    }
+
     pub(crate) fn set_seat_splice(
         &self,
         ledger_id: &str,
@@ -394,6 +422,7 @@ impl super::Node {
         if !state.seated.as_ref().is_some_and(|s| self.is_me(&s.key)) {
             return Err("we hold no seat on this ledger that awaits its first rotation".into());
         }
+        self.check_named_splice(outpoint)?;
         let mut all = read_splices(&self.data_dir, SEAT_SPLICES);
         all.insert(
             ledger_id.to_string(),
