@@ -697,12 +697,14 @@ async fn a_conflict_found_on_the_relay_is_disputed() {
     assert!(until(20, || disputed(&m, &c)).await);
 }
 
-/// A dispute fork is signed by its author: the member's own key, never the operator's.
+/// Under the rulesets before one vault a dispute fork is signed by its author: the member's own key,
+/// never the operator's. (Under one vault nobody forks: `own_dispute_enter.json`.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_forks_updates_are_its_authors() {
     let net = TestNet::new(100).await;
     let (_, c) = member(&net, 1, 0).await;
-    let state = state_of(&c.updates);
+    let mut state = state_of(&c.updates);
+    state.active_ruleset_name = "strict-lottery-v8".into();
     let enter = |by: &Keypair| {
         let mut f = c.clone();
         let op = LedgerOperation::DisputeEnter {
