@@ -1249,6 +1249,7 @@ impl super::Node {
         self.drive_removals().await;
         self.drive_seats().await;
         self.drive_first_rotations().await;
+        self.drive_owed_entries().await;
     }
 
     /// Our whole copy of `ledger_id` and the state it folds to.

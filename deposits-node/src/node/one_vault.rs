@@ -1901,6 +1901,66 @@ fn keep_grounds(data_dir: &std::path::Path, pending: &Pending) {
     }
 }
 
+/// A proof this node has still to enter on its own ledger (DEP-23 §5), kept in
+/// `<data-dir>/owed_entries.json`: the grounds it came with are gone as soon as somebody's removal
+/// stands, and the entry is owed all the same.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct OwedEntry {
+    /// The ledger we declared where the accused is served; it, or another of ours, takes the entry.
+    pub declared: String,
+    pub last_valid_seq: u64,
+    pub broadcast: deposits_core::fraud::FraudBroadcast,
+}
+
+fn owed_file(data_dir: &std::path::Path) -> std::path::PathBuf {
+    data_dir.join("owed_entries.json")
+}
+
+/// One writer of any node's list at a time.
+fn owed_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn read_owed(data_dir: &std::path::Path) -> Vec<OwedEntry> {
+    let Ok(bytes) = std::fs::read(owed_file(data_dir)) else {
+        return Vec::new();
+    };
+    serde_json::from_slice(&bytes).unwrap_or_else(|e| {
+        tracing::warn!("{}: not read: {e}", owed_file(data_dir).display());
+        Vec::new()
+    })
+}
+
+/// The entries the node at `data_dir` still owes.
+pub(crate) fn owed_entries(data_dir: &std::path::Path) -> Vec<OwedEntry> {
+    let _one = owed_lock();
+    read_owed(data_dir)
+}
+
+/// Change the list of the node at `data_dir`: none left, no file.
+fn change_owed(data_dir: &std::path::Path, change: impl FnOnce(&mut Vec<OwedEntry>)) {
+    let _one = owed_lock();
+    let mut owed = read_owed(data_dir);
+    change(&mut owed);
+    let file = owed_file(data_dir);
+    let done = if owed.is_empty() {
+        match std::fs::remove_file(&file) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
+    } else {
+        let tmp = file.with_extension("json.tmp");
+        serde_json::to_vec(&owed)
+            .map_err(std::io::Error::other)
+            .and_then(|j| std::fs::write(&tmp, j))
+            .and_then(|()| std::fs::rename(&tmp, &file))
+    };
+    if let Err(e) = done {
+        tracing::warn!("{}: not written: {e}", file.display());
+    }
+}
+
 /// The grounds the node at `data_dir` holds for a removal on `ledger_id`.
 pub fn removal_grounds(data_dir: &std::path::Path, ledger_id: &str) -> Option<RemovalGrounds> {
     let key = grounds_key(data_dir, ledger_id);
@@ -1949,6 +2009,9 @@ impl super::Node {
         let key = grounds_key(&self.data_dir, ledger_id);
         let mut pending = grounds_of(&self.data_dir);
         let fresh = !pending.contains_key(&key);
+        if let Some(p) = proof {
+            self.owe_entry(ledger_id, p, last_valid_seq);
+        }
         let g = pending
             .entry(key)
             .or_insert_with(|| RemovalGrounds {
@@ -1986,6 +2049,111 @@ impl super::Node {
                 last_valid_seq,
                 reason.map(|r| format!(", {r}")).unwrap_or_default(),
             );
+        }
+    }
+}
+
+impl super::Node {
+    /// DEP-23 §5: a key of `ledger_id`'s vault that holds a proof against its operator or a key of
+    /// it owes a `DisputeEnter` on its own ledger. One for each fault, in whichever forms its
+    /// proof comes (DEP-06), and never for a proof against ourselves.
+    fn owe_entry(&self, ledger_id: &str, fault: [u8; 32], last_valid_seq: u64) {
+        let Some(broadcast) = super::inbound::known_broadcasts_of(&[fault]).into_iter().next() else {
+            return;
+        };
+        let accused = (hex::decode(&broadcast.proof.accused).ok())
+            .and_then(|b| PublicKey::from_slice(&b).ok());
+        if accused.is_none_or(|k| self.is_me(&k)) {
+            return;
+        }
+        let declared = {
+            let ledgers = self.handler.ledgers.lock().unwrap();
+            let Some(l) = ledgers.get(ledger_id) else { return };
+            let l = l.read().unwrap();
+            if !l.state.is_one_vault() {
+                return;
+            }
+            let ours = (l.state.vault_key_members().into_iter()).find(|m| self.is_me(&m.pubkey));
+            match ours {
+                Some(m) => m.ledger_id.clone(),
+                None => return,
+            }
+        };
+        change_owed(&self.data_dir, |owed| {
+            if !owed.iter().any(|o| o.broadcast.proof.same_fault() == fault) {
+                owed.push(OwedEntry { declared, last_valid_seq, broadcast });
+            }
+        });
+    }
+
+    /// The ledger of ours an entry goes on: the one declared, if we still operate it, else any
+    /// other of ours that can take an update.
+    fn entry_ledger(&self, declared: &str) -> Option<String> {
+        let height = self.wallet.get_block_height().unwrap_or(0);
+        let ledgers = self.handler.ledgers.lock().unwrap();
+        let takes = |id: &str| {
+            id.len() == 64
+                && ledgers.get(id).is_some_and(|l| {
+                    let l = l.read().unwrap();
+                    l.state.is_one_vault()
+                        && l.state.vacant.is_none()
+                        && self.is_me(&l.state.operator_key)
+                        && super::carried::takes_join(&l.state, &l.state.operator_key, height)
+                })
+        };
+        if takes(declared) {
+            return Some(declared.to_string());
+        }
+        let mut others: Vec<&String> = ledgers.keys().filter(|id| takes(id)).collect();
+        others.sort();
+        others.first().map(|id| id.to_string())
+    }
+
+    /// Record the `DisputeEnter`s we owe. One that cannot be recorded now (no quorum answers, no
+    /// ledger of ours takes it) stays owed for the next pass.
+    pub(crate) async fn drive_owed_entries(&self) {
+        for o in owed_entries(&self.data_dir) {
+            let fault = o.broadcast.proof.same_fault();
+            let Some(own) = self.entry_ledger(&o.declared) else {
+                continue;
+            };
+            let entered = (self.handler.ledgers.lock().unwrap().get(&own)).is_some_and(|l| {
+                (l.read().unwrap().history.iter()).any(|u| {
+                    self.is_me(&u.operator_id)
+                        && deposits_core::fraud_one_vault::disclosed_proof(u)
+                            .is_some_and(|p| p.same_fault() == fault)
+                })
+            });
+            if !entered {
+                let Ok(body) = serde_json::to_string(&o.broadcast) else {
+                    continue;
+                };
+                let hash = o.broadcast.proof.proof_hash();
+                let op = LedgerOperation::DisputeEnter {
+                    last_valid_sequence: o.last_valid_seq,
+                    reason: o.broadcast.proof.proof_type.dispute_reason().to_string(),
+                    anchor_block_hash: None,
+                    anchor_block_height: None,
+                    fraud_proof_hash: Some(hash),
+                    fraud_proof: Some(body),
+                };
+                if let Err(e) = self.commit_operation(&own, op).await {
+                    tracing::warn!(
+                        "DisputeEnter for proof {} not recorded yet: {e}",
+                        hex::encode(&hash[..4])
+                    );
+                    continue;
+                }
+                tracing::warn!(
+                    "DisputeEnter recorded on our ledger {}…: it carries the {} proof {}",
+                    &own[..16],
+                    o.broadcast.proof.proof_type.dispute_reason(),
+                    hex::encode(&hash[..4])
+                );
+            }
+            change_owed(&self.data_dir, |owed| {
+                owed.retain(|x| x.broadcast.proof.same_fault() != fault)
+            });
         }
     }
 }

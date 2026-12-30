@@ -816,12 +816,15 @@ pub fn verify_dispute_dereliction(
             )
         });
     }
-    // 7. its answer: a DisputeEnter carrying the proof, on its declared ledger, in time
+    // 7. its answer: a DisputeEnter carrying the proof, on its declared ledger, in time. In
+    // whichever form (DEP-06: one fault earns one entry): by its hash, a discloser that wrote the
+    // proof with another parity byte convicted a key that had entered it.
+    let fault = original.same_fault();
     let answered = l_chain.iter().any(|u| {
         seen < u.sequence_number
             && u.sequence_number <= active.sequence_number
             && same_x(&u.operator_id, &mk)
-            && disclosed_proof(u).is_some_and(|p| p.proof_hash() == h)
+            && disclosed_proof(u).is_some_and(|p| p.same_fault() == fault)
     });
     if answered {
         return no(

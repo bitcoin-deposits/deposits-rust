@@ -226,6 +226,37 @@ async fn a_key_records_the_removal_of_an_operator_that_signed_twice() {
         .hold_removal_grounds_on_proof(&w.id, n - 1, proof.same_fault(), "equivocation")
         .await
         .unwrap();
+    // §5 "Where a proof is entered": on our own ledger, once, whatever form the proof comes in
+    let own = one_vault::owed_entries(&me.node.data_dir)[0].declared.clone();
+    let entries = || {
+        (me.ledger(&own).history.iter())
+            .filter_map(deposits_core::fraud_one_vault::disclosed_proof)
+            .collect::<Vec<_>>()
+    };
+    assert!(entries().is_empty());
+    me.node.drive_owed_entries().await;
+    assert_eq!(entries().len(), 1);
+    assert_eq!(entries()[0].proof_hash(), proof.proof_hash());
+    assert!(one_vault::owed_entries(&me.node.data_dir).is_empty(), "nothing is owed any more");
+    let mut form = proof.clone();
+    form.accused = format!(
+        "{}{}",
+        if form.accused.starts_with("02") { "03" } else { "02" },
+        &form.accused[2..]
+    );
+    assert_ne!(form.proof_hash(), proof.proof_hash());
+    super::inbound::remember_broadcast(&deposits_core::fraud::FraudBroadcast {
+        proof: form.clone(),
+        embedding: None,
+        causal_chain: Vec::new(),
+    });
+    me.node
+        .hold_removal_grounds_on_proof(&w.id, n - 1, form.same_fault(), "equivocation")
+        .await
+        .unwrap();
+    me.node.drive_owed_entries().await;
+    assert_eq!(entries().len(), 1, "one fault, one entry");
+    assert_eq!(me.ledger(&own).state.dispute_state, deposits_core::types::DisputeState::Normal);
     // the grounds and the proof they stand on are on disk: a node started on these files
     // (here, a copy of them in another directory) holds them as this one does
     let kept = me.node.data_dir.join("removal_grounds.json");

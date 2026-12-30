@@ -147,6 +147,23 @@ fn a_linked_dispute_dereliction() {
     ));
 }
 
+/// DEP-06 "One fault earns one entry": a key that entered a proof has answered whoever discloses
+/// the same fault in another form of it.
+#[test]
+fn a_proof_entered_in_another_form_is_entered() {
+    let v: Value = serde_json::from_str(include_str!("vectors/answered_dereliction.json")).unwrap();
+    let cases = v["cases"].as_array().unwrap();
+    assert_eq!(cases.len(), 2);
+    for c in cases {
+        let name = c["name"].as_str().unwrap();
+        let proof: FraudProof = serde_json::from_value(c["proof"].clone()).unwrap();
+        assert_eq!(hex::encode(proof.proof_hash()), c["hash"].as_str().unwrap(), "{name}: its hash");
+        let (d, m) = (updates(&c["defrauded_ledger"]), updates(&c["member_ledger"]));
+        let got = verify_dispute_dereliction(&proof, &m, &m, &d, None, None);
+        assert_eq!(verdict(&got), c["verdict"].as_str().unwrap(), "{name}: {got:?}");
+    }
+}
+
 /// DEP-23 §10 on a proof that a spend challenge lapsed: a key acts on one only when its own
 /// challenge window has ended, so its dereliction's window opens then, and at visibility when it
 /// never challenged the spend. The original is taken as proven (its verifier is deposits-core's).
