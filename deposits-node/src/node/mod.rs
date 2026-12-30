@@ -36,9 +36,10 @@ use crate::nostr::{InboundMessage, NostrTransport};
 use crate::wallet::Wallet;
 use crate::Error;
 
-/// Maximum number of quorum members a node will accept on its ledger.
+/// Maximum number of keys a node will stage for its ledger, members and standbys: the largest shape of
+/// DEP-23 §2 is 7 + 4 (at 8 a 5 + 4 could not be staged: one-vault devnet, 2026-12-30).
 /// Beyond this limit, add_quorum_member requests will be rejected.
-pub const MAX_QUORUM_MEMBERS: usize = 8;
+pub const MAX_QUORUM_MEMBERS: usize = 11;
 
 /// Default `quorum_expiry` window applied by `quorum begin` when the
 /// operator doesn't pass `--quorum-expiry-blocks`. 4320 blocks ≈ 30
