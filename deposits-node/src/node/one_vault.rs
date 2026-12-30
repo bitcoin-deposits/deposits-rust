@@ -115,14 +115,20 @@ fn hex8(b: &[u8]) -> String {
 
 thread_local! {
     /// The spend being judged ([`super::Node::answer_rebuilds`]): what each of its inputs
-    /// spends, and the sats the proof's evidence says that held (0 where it says nothing).
-    static JUDGED_SPEND: std::cell::RefCell<Vec<(Outpoint, u64)>> =
+    /// spends, and the sats and the script the proof's evidence says that held (0 and empty
+    /// where it says nothing).
+    static JUDGED_SPEND: std::cell::RefCell<Vec<(Outpoint, u64, Vec<u8>)>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// How the error starts of a move that is not built because the spend being judged is not
+/// the record's move, whatever our chain shows: a verdict ("not rebuilt"), where any other
+/// failure to build is none.
+const NOT_THE_MOVE: &str = "not the record's move: ";
+
 /// Run `f` with `inputs` as the spend being judged: the vault a record's move spent is then
 /// the rung that spend names, whatever our chain still shows of it.
-pub(crate) fn judging_spend<R>(inputs: Vec<(Outpoint, u64)>, f: impl FnOnce() -> R) -> R {
+pub(crate) fn judging_spend<R>(inputs: Vec<(Outpoint, u64, Vec<u8>)>, f: impl FnOnce() -> R) -> R {
     let prev = JUDGED_SPEND.with(|c| c.replace(inputs));
     let r = f();
     JUDGED_SPEND.with(|c| c.replace(prev));
@@ -172,7 +178,7 @@ pub fn named_vault(chain: &dyn Chain, history: &[SignedLedgerUpdate]) -> Result<
         if found.is_none() {
             let judged = JUDGED_SPEND.with(|c| c.borrow().clone());
             for (i, txid) in r.rungs.iter().enumerate() {
-                if let Some((o, said)) = judged.iter().find(|(o, _)| *o == at(txid)) {
+                if let Some((o, said, _)) = judged.iter().find(|(o, _, _)| *o == at(txid)) {
                     found = Some((*o, if i == 0 { recorded } else { held(o, *said)? }));
                     break;
                 }
@@ -201,6 +207,13 @@ pub fn named_vault(chain: &dyn Chain, history: &[SignedLedgerUpdate]) -> Result<
 /// holding what the record says (DEP-20 §4). `depth` is the policy depth of DEP-03
 /// §QuorumBegin wherever the record is still to be signed; a final record's splice-in was
 /// asked for that depth before it was cosigned, and is asked only to be confirmed.
+///
+/// A judge of a spend (DEP-06 §Spend challenge) does not ask for it unspent: a move that has
+/// confirmed has spent its own splice-in, and a judge that looked for it among the unspent
+/// outputs rebuilt no move with a splice-in once it was in a block (signet rehearsal,
+/// 2026-12-30: no verdict here, and every cl-deposits key challenged the rotation). It reads
+/// what the outpoint held from the spend being judged, whose signatures commit to it, else
+/// from the transaction that made it.
 fn splice_in(
     chain: &dyn Chain,
     outpoint: &Option<([u8; 32], u32)>,
@@ -218,6 +231,39 @@ fn splice_in(
         txid: *txid,
         vout: *vout,
     };
+    let judged = JUDGED_SPEND.with(|c| c.borrow().clone());
+    if !judged.is_empty() {
+        let Some((_, said, script)) = judged.iter().find(|(j, _, _)| *j == o) else {
+            return Err(format!(
+                "{NOT_THE_MOVE}the spend does not spend the splice-in {}:{vout} its record names",
+                hex8(txid)
+            ));
+        };
+        let made = if *said > 0 && !script.is_empty() { None } else { chain.output(&o)? };
+        let amount = match (*said, &made) {
+            (said, _) if said > 0 => said,
+            (_, Some(out)) => out.amount,
+            _ => {
+                return Err(format!(
+                    "our chain shows nothing of the splice-in {}:{vout}, spent or not",
+                    hex8(txid)
+                ))
+            }
+        };
+        if *amount_msats != Some(amount * 1000) {
+            return Err(format!("{NOT_THE_MOVE}splice_in_amount_msats is not the outpoint's value"));
+        }
+        let destination = if script.is_empty() {
+            made.map(|out| out.destination).unwrap_or_default()
+        } else {
+            script.clone()
+        };
+        return Ok(Some(Splice {
+            outpoint: o,
+            amount,
+            destination,
+        }));
+    }
     let info = chain
         .unspent_output(&o)?
         .ok_or_else(|| format!("splice-in outpoint {}:{vout} is spent or unknown", hex8(txid)))?;
@@ -1606,20 +1652,23 @@ impl super::Node {
         prevouts: &[String],
     ) -> Result<bool, String> {
         use bitcoin::hashes::Hash as _;
-        let inputs: Vec<(Outpoint, u64)> = tx
+        let inputs: Vec<(Outpoint, u64, Vec<u8>)> = tx
             .input
             .iter()
             .enumerate()
             .map(|(i, input)| {
-                let said = (prevouts.len() == tx.input.len())
-                    .then(|| prevouts[i].split(':').next().and_then(|s| s.parse::<u64>().ok()))
+                let (said, script) = (prevouts.len() == tx.input.len())
+                    .then(|| {
+                        let (sats, script) = prevouts[i].split_once(':')?;
+                        Some((sats.parse::<u64>().ok()?, hex::decode(script).ok()?))
+                    })
                     .flatten()
-                    .unwrap_or(0);
+                    .unwrap_or_default();
                 let o = Outpoint {
                     txid: input.previous_output.txid.to_byte_array(),
                     vout: input.previous_output.vout,
                 };
-                (o, said)
+                (o, said, script)
             })
             .collect();
         judging_spend(inputs, || self.answer_rebuilds_judged(ledger_id, answer, tx))
@@ -1655,8 +1704,15 @@ impl super::Node {
                 rotation_ladder(&*chain, &history, &state, &op, answer.block_height, anchor, 1)
             }
             _ => return Ok(false),
-        }
-        .map_err(|e| format!("the move of {short}'s record at seq {seq} was not rebuilt: {e}"))?;
+        };
+        let ladder = match ladder {
+            Ok(ladder) => ladder,
+            // the spend is not the move this record builds: a verdict, with no chain asked
+            Err(e) if e.starts_with(NOT_THE_MOVE) => return Ok(false),
+            Err(e) => {
+                return Err(format!("the move of {short}'s record at seq {seq} was not rebuilt: {e}"))
+            }
+        };
         let spend = chain.tx_unsigned_bytes(&MoveTx(bitcoin::consensus::serialize(tx)))?;
         for rung in &ladder.rungs {
             if chain.tx_unsigned_bytes(rung)? == spend {

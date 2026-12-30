@@ -351,6 +351,28 @@ async fn the_seated_key_stages_a_quorum_rotates_with_its_collateral_and_operates
     assert_eq!(tx.output[0].value.to_sat(), (amount + collateral_amount) / 1000);
     w.net.mine(1, &w.nodes());
 
+    // DEP-06 §Spend challenge: the move has confirmed, and its splice-in is spent with it. A
+    // key that judges the spend afterwards rebuilds it all the same: from the record and from
+    // the spend, with what the proof's evidence says its inputs held or with none.
+    assert!(w.net.chain.spender(splice).is_some(), "the splice-in is spent");
+    let held = |o: bitcoin::OutPoint| {
+        let out = w.net.chain.output(o);
+        format!("{}:{}", out.value.to_sat(), hex::encode(out.script_pubkey.as_bytes()))
+    };
+    let prevouts = vec![held(old_vault), held(splice)];
+    for n in w.nodes() {
+        assert_eq!(
+            n.node.answer_rebuilds(id, &qb, &tx),
+            Ok(true),
+            "the rotation's record answers for its move once the splice-in is spent"
+        );
+        assert_eq!(n.node.answer_rebuilds_spending(id, &qb, &tx, &prevouts), Ok(true));
+    }
+    // a spend of the vault that does not spend the splice-in the record names is not its move
+    let mut other = tx.clone();
+    other.input[1].previous_output.vout += 1;
+    assert_eq!(winner.node.answer_rebuilds(id, &qb, &other), Ok(false));
+
     // the succession is over
     for n in w.nodes() {
         let l = n.ledger(id);

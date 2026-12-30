@@ -673,6 +673,23 @@ async fn a_splice_in_is_asked_for_the_policy_depth_before_a_record_names_it() {
     let u = attempt().await.expect("three blocks deep, the removal is recorded");
     assert_eq!(u.cosignatures.len(), 3, "T of the vault's keys, ours counted");
     depth(&w.nodes(), None);
+
+    // DEP-06 §Spend challenge: the move confirms, and its splice-in is spent with it. A key
+    // that judges the spend afterwards rebuilds it from the record and from the spend itself.
+    me.node.drive_vault_duties().await;
+    let tx = w.net.chain.spender(w.vault()).expect("the removal's move is broadcast");
+    assert_eq!(tx.input[1].previous_output, splice);
+    w.net.mine(1, &w.nodes());
+    assert!(chain.unspent_output(&crate::vault_chain::Outpoint { txid: outpoint.0, vout: outpoint.1 }).unwrap().is_none());
+    assert_eq!(
+        me.node.answer_rebuilds(&w.id, &u, &tx),
+        Ok(true),
+        "the removal's record answers for its move once the splice-in is spent"
+    );
+    // a spend of the vault that does not spend the splice-in the record names is not its move
+    let mut other = tx.clone();
+    other.input[1].previous_output.vout += 1;
+    assert_eq!(me.node.answer_rebuilds(&w.id, &u, &other), Ok(false));
 }
 
 /// DEP-23 §5: a key that holds a proof against a winner seated and not yet passed over asks
