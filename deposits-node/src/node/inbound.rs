@@ -1884,12 +1884,27 @@ impl Node {
                     vault,
                     &seats,
                 );
-                match (found, &spend) {
+                // DEP-06 §Spend challenge: a spend our own key signed is one we rebuilt from a
+                // final record before we signed it. It has an answer whatever our judge finds
+                // now, and we take no proof over it, against any of its signers.
+                let ours = spend.as_ref().is_some_and(|tx| {
+                    own_signature_on(&self.node_id, tx, prevouts, vault)
+                });
+                let rebuilt = match (found, &spend) {
                     (Some(answer), Some(tx)) => {
                         self.answer_rebuilds_spending(spent_ledger_id, answer, tx, prevouts)
                     }
                     _ => Ok(false),
+                };
+                if ours && !matches!(rebuilt, Ok(true)) {
+                    tracing::error!(
+                        "VAULT SPEND JUDGEMENT DISAGREES WITH OUR OWN CONDUCT: {}'s spend {} is one we signed, and our judge finds nothing that answers it ({rebuilt:?}); no proof over it is taken",
+                        &spent_ledger_id[..8.min(spent_ledger_id.len())],
+                        hex::encode(&txid[..8]),
+                    );
+                    return Ok(true);
                 }
+                rebuilt
             };
             deposits_core::vault_spend::verify_unauthorized_vault_spend(
                 &broadcast.proof,
@@ -2756,6 +2771,35 @@ pub(crate) enum Judged {
     NotYet,
     /// It stands and was acted on, or it is not ours to judge.
     Done,
+}
+
+/// DEP-06 §Spend challenge, "Why this cannot frame an honest signer": whether the signature of
+/// `us` verifies in the witness of `tx`'s spend of `vault`, with `prevouts` as a proof carries
+/// them (`sats:script_pubkey_hex` for each input). A key signs a rung only for a final record
+/// that names it, and only as the byte-identical rebuild from its own replica. Mirrors
+/// cl-deposits' `own-signed-spend-p`.
+pub(crate) fn own_signature_on(
+    us: &bitcoin::secp256k1::PublicKey,
+    tx: &bitcoin::Transaction,
+    prevouts: &[String],
+    vault: &deposits_core::vault_spend::SpentVault,
+) -> bool {
+    let outs: Option<Vec<bitcoin::TxOut>> = prevouts
+        .iter()
+        .map(|p| {
+            let (sats, script) = p.split_once(':')?;
+            Some(bitcoin::TxOut {
+                value: bitcoin::Amount::from_sat(sats.parse().ok()?),
+                script_pubkey: bitcoin::ScriptBuf::from_bytes(hex::decode(script).ok()?),
+            })
+        })
+        .collect();
+    let Some(outs) = outs.filter(|o| o.len() == tx.input.len()) else {
+        return false;
+    };
+    let x = us.x_only_public_key().0;
+    deposits_core::vault_spend::vault_spend_signers(tx, &outs, vault)
+        .is_some_and(|(signers, _)| signers.contains(&x))
 }
 
 /// DEP-06 §Enter: the accused operator never signs a `DisputeEnter` on its own

@@ -372,6 +372,16 @@ async fn the_seated_key_stages_a_quorum_rotates_with_its_collateral_and_operates
     let mut other = tx.clone();
     other.input[1].previous_output.vout += 1;
     assert_eq!(winner.node.answer_rebuilds(id, &qb, &other), Ok(false));
+    // each key that signed the move knows its own signature on it, and no other key does: such
+    // a key takes no proof over the spend (DEP-06 §Spend challenge)
+    let history = winner.ledger(id).history.clone();
+    let before: Vec<_> =
+        history.iter().filter(|u| u.sequence_number < qb.sequence_number).cloned().collect();
+    let made = super::one_vault::latest_vault_record(&before).expect("a vault").0.sequence_number;
+    let spent = deposits_core::vault_spend::spent_vault(&history, made).expect("the spent vault");
+    let own = |n: &TestNode| super::inbound::own_signature_on(&n.pk(), &tx, &prevouts, &spent);
+    assert_eq!(w.nodes().iter().filter(|n| own(n)).count(), 3, "the three keys that signed it");
+    assert!(!w.nodes().iter().any(|n| super::inbound::own_signature_on(&n.pk(), &other, &prevouts, &spent)));
 
     // the succession is over
     for n in w.nodes() {
