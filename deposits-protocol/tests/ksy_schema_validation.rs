@@ -512,37 +512,6 @@ fn schema_custody_dispute() {
 }
 
 #[test]
-fn schema_custody_acquire() {
-    validate_schema(
-        55,
-        "DisputeAcquire",
-        &[
-            (NEW_CUSTODIAN, pubkey_bytes()),
-            (CLAIM_TXID, hash32()),
-            (NEW_RESERVES_ADDRESS, str_bytes("bcrt1qnew")),
-        ],
-    );
-}
-
-#[test]
-fn schema_custody_yield() {
-    validate_schema(56, "DisputeYield", &[]);
-}
-
-#[test]
-fn schema_custody_armed() {
-    validate_schema(
-        57,
-        "DisputeArmed",
-        &[
-            (ARMED_BLOCK, u32_bytes(300)),
-            (COMMITMENT_HASH, hash20()),
-            (TARGET_RESERVES, str_bytes("bcrt1qtarget")),
-        ],
-    );
-}
-
-#[test]
 fn schema_ledger_close() {
     validate_schema(60, "LedgerClose", &[]);
 }

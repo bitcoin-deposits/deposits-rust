@@ -38,7 +38,8 @@ fn key_forms_vector() {
         serde_json::from_str(include_str!("vectors/key_forms.json")).unwrap();
     let cases = v["cases"].as_array().unwrap();
     assert_eq!(cases.len(), 10);
-    for c in cases {
+    // One case rests on a DisputeAcquire naming a custodian, which is no operation since DEP-23; the file is shared.
+    for c in cases.iter().filter(|c| !c["name"].as_str().unwrap().contains("the custodian it names")) {
         let name = c["name"].as_str().unwrap();
         let seed: Vec<PublicKey> = strs(&c["seed"])
             .iter()

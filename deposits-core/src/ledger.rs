@@ -217,6 +217,18 @@ pub enum CheckpointOutcome {
 /// Updates between checkpoints.
 pub const CHECKPOINT_EVERY: u64 = 1024;
 
+/// DEP-02 §Reading a record: an operator judges its own operation as read from the bytes it would
+/// sign, so what no member can read is refused here, not after asking them all to cosign it.
+fn read_as_a_member_does(operation: LedgerOperation) -> DepositsResult<LedgerOperation> {
+    use crate::tlv::{TlvDecode, TlvEncode};
+    LedgerOperation::tlv_decode(&operation.tlv_encode()).map_err(|e| {
+        DepositsError::ProtocolViolation {
+            violation_type: "operation_form".to_string(),
+            details: format!("{e:?}"),
+        }
+    })
+}
+
 /// DEP-02 §Block height and hash: the header an operator signs an update with after a
 /// predecessor at (`height`, `hash`): never below it (a reorganisation that lowered our tip
 /// leaves us at its height, with its hash), and always naming a block: `block_hash`, else (no
@@ -1369,6 +1381,7 @@ impl Ledger {
             ));
         }
         let (block_height, block_hash) = self.signing_header(block_height, block_hash);
+        let operation = read_as_a_member_does(operation)?;
 
         // Validate the operation
         self.validate_operation(&operation)?;
@@ -1468,6 +1481,7 @@ impl Ledger {
                 "Cannot append to closed ledger".to_string(),
             ));
         }
+        let operation = read_as_a_member_does(operation)?;
         let (block_height, block_hash) = self.signing_header(block_height, block_hash);
         self.check_quorum_begin_at(&operation, block_height)?;
 
@@ -3037,279 +3051,6 @@ mod tests {
                 .unwrap_or_else(|e| panic!("{name}: setup op {o} refused: {e:?}"));
         }
         ledger
-    }
-
-    /// DEP-06 "A claim after the claimant's own yield" (ruled 2026-11-23, the advantage rule),
-    /// `claim_after_yield.json` (shared with cl-deposits and the spec), the fold half: the fork
-    /// is `self`'s (its `parent_pubkey`); after its ops, one acquire by `self` or another
-    /// participant, taken (`accept`, custodian of record its author) or refused. The binding
-    /// half is deposits-node's `claim_after_yield_matches_the_shared_vector`.
-    #[test]
-    fn claim_after_yield_fold_vector() {
-        let v: serde_json::Value =
-            serde_json::from_str(include_str!("../tests/vectors/claim_after_yield.json")).unwrap();
-        let (me, other) = (test_pubkey(), test_pubkey_2());
-        let cases = v["cases"].as_array().unwrap();
-        assert!(cases.len() >= 8);
-        for case in cases {
-            let name = case["name"].as_str().unwrap();
-            let mut ledger = cay_fork(case, me, other);
-            assert_eq!(ledger.state.parent_pubkey, me, "{name}");
-            let custodian = if case["acquire_by"] == "self" { me } else { other };
-            let got = ledger.append_operation_with_block(
-                LedgerOperation::DisputeAcquire {
-                    new_custodian: custodian,
-                    claim_txid: [4; 32],
-                    new_reserves_address: String::new(),
-                    confiscation_txid: None,
-                },
-                100,
-                [0u8; 32],
-            );
-            assert_eq!(
-                if got.is_ok() { "accept" } else { "reject" },
-                case["fold"].as_str().unwrap(),
-                "{name}: {got:?}"
-            );
-            if got.is_ok() {
-                assert_eq!(ledger.state.operator_key, custodian, "{name}: custodian of record");
-                assert_eq!(ledger.state.dispute_state, deposits_protocol::DisputeState::Normal);
-            }
-        }
-    }
-
-    /// DEP-06 "What a yield must say" (`yield-evidence-v9`), `yield_evidence.json`, the fold
-    /// half: an entered, armed fork under the case's ruleset takes the case's yield or refuses
-    /// it (under v9, exactly one reason; earlier rulesets, any). The judge half is
-    /// deposits-node's `yield_evidence_matches_the_shared_vector`.
-    #[test]
-    fn yield_evidence_fold_vector() {
-        use bitcoin::hashes::Hash as _;
-        use std::str::FromStr as _;
-        let v: serde_json::Value =
-            serde_json::from_str(include_str!("../tests/vectors/yield_evidence.json")).unwrap();
-        let cases = v["cases"].as_array().unwrap();
-        assert!(cases.len() >= 35);
-        for case in cases {
-            let name = case["name"].as_str().unwrap();
-            let r = &case["reasons"];
-            let txid = |k: &str| {
-                r[k].as_str()
-                    .map(|t| bitcoin::Txid::from_str(t).unwrap().to_byte_array())
-            };
-            let hash = |k: &str| -> Option<[u8; 32]> {
-                r[k].as_str()
-                    .map(|h| hex::decode(h).unwrap().try_into().unwrap())
-            };
-            let reestablished = hash("reestablished");
-            let mut l = Ledger::new_as_operator(test_pubkey(), test_pubkey_2().to_string(), 0);
-            l.state.quorum_state = QuorumState::Active;
-            l.state.active_ruleset_name = case["ruleset"].as_str().unwrap().to_string();
-            for op in [
-                LedgerOperation::DisputeEnter {
-                    last_valid_sequence: 0,
-                    reason: "equivocation".into(),
-                    anchor_block_hash: None,
-                    anchor_block_height: None,
-                    fraud_proof_hash: None,
-                    fraud_proof: None,
-                },
-                LedgerOperation::DisputeArmed {
-                    armed_block: 100,
-                    commitment_hash: [1; 20],
-                    target_reserves: "t".into(),
-                    replacement_collateral: None,
-                    rearm_round: None,
-                },
-            ] {
-                l.append_operation_with_block(op, 100, [0; 32]).unwrap();
-            }
-            let got = l.append_operation_with_block(
-                LedgerOperation::DisputeYield {
-                    lost_to: txid("lost_to"),
-                    reestablished,
-                    excluded_by: txid("excluded_by"),
-                    superseded_by: hash("superseded_by"),
-                },
-                100,
-                [0; 32],
-            );
-            assert_eq!(
-                if got.is_ok() { "accept" } else { "reject" },
-                case["fold"].as_str().unwrap(),
-                "{name}: {got:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn dispute_yield_states_vector() {
-        let v: serde_json::Value =
-            serde_json::from_str(include_str!("../tests/vectors/dispute_yield_states.json"))
-                .unwrap();
-        let state_name = |s: deposits_protocol::DisputeState| match s {
-            deposits_protocol::DisputeState::Normal => "normal",
-            deposits_protocol::DisputeState::Disputed => "disputed",
-            deposits_protocol::DisputeState::Armed => "armed",
-            deposits_protocol::DisputeState::Tombstoned => "tombstoned",
-        };
-        let arm =
-            |commit: u8, collateral: bool, round: Option<u32>| LedgerOperation::DisputeArmed {
-                armed_block: 100,
-                commitment_hash: [commit; 20],
-                target_reserves: "t".into(),
-                replacement_collateral: collateral.then_some(
-                    crate::messages::ReplacementCollateral {
-                        txid: [3; 32],
-                        vout: 0,
-                        amount: 50_000,
-                    },
-                ),
-                rearm_round: round,
-            };
-        let cases = v["cases"].as_array().unwrap();
-        assert!(cases.len() >= 10, "every dispute state, armed and un-armed");
-        for case in cases {
-            let name = case["name"].as_str().unwrap();
-            let mut ledger = Ledger::new_as_operator(test_pubkey(), test_pubkey_2().to_string(), 0);
-            ledger.state.quorum_state = QuorumState::Active;
-            for o in case["ops"].as_array().unwrap() {
-                let op = match o["op"].as_str().unwrap() {
-                    "enter" => LedgerOperation::DisputeEnter {
-                        last_valid_sequence: 0,
-                        reason: o["reason"].as_str().unwrap().into(),
-                        anchor_block_hash: None,
-                        anchor_block_height: None,
-                        fraud_proof_hash: None,
-                        fraud_proof: None,
-                    },
-                    "arm" => arm(0x11, true, None),
-                    "arm_bare" => arm(0x11, false, None),
-                    "arm_round_2" => arm(0x22, true, Some(2)),
-                    "yield" => LedgerOperation::dispute_yield(),
-                    "acquire" => LedgerOperation::DisputeAcquire {
-                        new_custodian: test_pubkey_2(),
-                        claim_txid: [4; 32],
-                        new_reserves_address: String::new(),
-                        confiscation_txid: None,
-                    },
-                    other => panic!("{name}: unknown op {other}"),
-                };
-                ledger
-                    .append_operation_with_block(op, 100, [0u8; 32])
-                    .unwrap_or_else(|e| panic!("{name}: setup op {o} refused: {e:?}"));
-            }
-            assert_eq!(
-                state_name(ledger.state.dispute_state),
-                case["state_before"].as_str().unwrap(),
-                "{name}: state before the yield"
-            );
-            let got =
-                ledger.append_operation_with_block(LedgerOperation::dispute_yield(), 100, [0u8; 32]);
-            assert_eq!(
-                if got.is_ok() { "accept" } else { "reject" },
-                case["yield"].as_str().unwrap(),
-                "{name}: {got:?}"
-            );
-            if let Some(after) = case["state_after"].as_str() {
-                assert_eq!(
-                    state_name(ledger.state.dispute_state),
-                    after,
-                    "{name}: state after"
-                );
-            }
-        }
-    }
-
-    /// DEP-03 re-arm shape and DEP-06 Phase 4 re-arm rounds (TLV 366), against the vector
-    /// shared with cl-deposits: `prior` is the fork's latest arm, then an optional yield or
-    /// acquire, then `next` must be taken (the state gate and the arm rules) or refused.
-    #[test]
-    fn rearm_vector() {
-        use crate::tlv::TlvEncode;
-        let v: serde_json::Value =
-            serde_json::from_str(include_str!("../tests/vectors/dispute_rearm.json")).unwrap();
-        let arm = |c: &serde_json::Value| LedgerOperation::DisputeArmed {
-            armed_block: 100,
-            commitment_hash: hex::decode(c["commitment"].as_str().unwrap())
-                .unwrap()
-                .try_into()
-                .unwrap(),
-            target_reserves: "t".into(),
-            replacement_collateral: c["collateral"].as_bool().unwrap().then_some(
-                crate::messages::ReplacementCollateral {
-                    txid: [3; 32],
-                    vout: 0,
-                    amount: 50_000,
-                },
-            ),
-            rearm_round: c["round"].as_u64().map(|r| r as u32),
-        };
-        let cases = v["cases"].as_array().unwrap();
-        assert!(
-            cases.len() >= 13,
-            "the vector carries the re-arm round cases"
-        );
-        for case in cases {
-            let mut ledger = Ledger::new_as_operator(test_pubkey(), test_pubkey_2().to_string(), 0);
-            ledger.state.quorum_state = QuorumState::Active;
-            if let Some(r) = case["ruleset"].as_str() {
-                ledger.state.active_ruleset_name = r.to_string();
-            }
-            ledger.state.dispute_state = deposits_protocol::DisputeState::Armed;
-            ledger.state.arm_round = Some(case["prior"]["round"].as_u64().unwrap_or(1) as u32);
-            if case["yield_between"].as_bool() == Some(true) {
-                ledger.state.dispute_state = deposits_protocol::DisputeState::Tombstoned;
-            }
-            if case["acquire_between"].as_bool() == Some(true) {
-                ledger.state.dispute_state = deposits_protocol::DisputeState::Normal;
-            }
-            ledger.history = vec![SignedLedgerUpdate {
-                message: arm(&case["prior"]).tlv_encode(),
-                message_type: 1,
-                operator_id: test_pubkey(),
-                ledger_id: [9u8; 32],
-                sequence_number: 5,
-                previous_hash: [0u8; 32],
-                content_hash: [5u8; 32],
-                block_height: 100,
-                block_hash: [0u8; 32],
-                operator_signature: [7u8; 64],
-                cosignatures: Vec::new(),
-            }];
-            if case["enter_between"].as_bool() == Some(true) {
-                ledger
-                    .append_operation_with_block(
-                        LedgerOperation::DisputeEnter {
-                            last_valid_sequence: 6,
-                            reason: "equivocation".into(),
-                            anchor_block_hash: None,
-                            anchor_block_height: None,
-                            fraud_proof_hash: None,
-                            fraud_proof: None,
-                        },
-                        100,
-                        [0u8; 32],
-                    )
-                    .unwrap();
-            }
-            let next = arm(&case["next"]);
-            let got = if ledger.dispute_state_allows(&next) {
-                ledger.validate_operation(&next)
-            } else {
-                Err(DepositsError::ProtocolViolation {
-                    violation_type: "dispute_state_violation".into(),
-                    details: format!("{:?}", ledger.state.dispute_state),
-                })
-            };
-            assert_eq!(
-                got.is_ok(),
-                case["ok"].as_bool().unwrap(),
-                "{}: {:?}",
-                case["name"],
-                got
-            );
-        }
     }
 
     #[test]

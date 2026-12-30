@@ -3803,58 +3803,6 @@ mod reimport_branch_tests {
         );
     }
 
-    /// The legitimate shape the continuity rule must keep: a dispute fork off the honest chain,
-    /// opened by a disputant's DisputeEnter, run by the disputant (DisputeArmed), resolved by its
-    /// DisputeAcquire naming the disputant, and continued by the new custodian (QuorumBegin and
-    /// on). The honest branch past the fork point is deeper; the acquire branch is taken.
-    #[test]
-    fn a_dispute_winner_branch_is_still_taken() {
-        use deposits_core::messages::LedgerOperation;
-        let (honest, winner) = (7u8, 50u8);
-        let g = child(None, 1);
-        let a = child(Some(&g), 2);
-        // The honest operator keeps going.
-        let h1 = child(Some(&a), 3);
-        let h2 = child(Some(&h1), 4);
-        let h3 = child(Some(&h2), 5);
-        let h4 = child(Some(&h3), 6);
-        let enter = child_by(
-            Some(&a),
-            0x10,
-            winner,
-            Some(LedgerOperation::DisputeEnter {
-                last_valid_sequence: 1,
-                reason: "expired".into(),
-                anchor_block_hash: None,
-                anchor_block_height: None,
-                fraud_proof_hash: None,
-                fraud_proof: None,
-            }),
-        );
-        let armed = child_by(Some(&enter), 0x11, winner, None);
-        let acquire = child_by(
-            Some(&armed),
-            0x12,
-            winner,
-            Some(LedgerOperation::DisputeAcquire {
-                new_custodian: pubkey(winner),
-                claim_txid: [3u8; 32],
-                new_reserves_address: "bcrt1q".into(),
-                confiscation_txid: None,
-            }),
-        );
-        let begin = child_by(Some(&acquire), 0x13, winner, None);
-        let all = vec![g, a, h1, h2, h3, h4, enter, armed, acquire, begin];
-        assert_eq!(
-            seqs_and_tags(&best_chain_from_genesis(
-                &all,
-                &HashSet::new(),
-                Some(&pubkey(honest))
-            )),
-            vec![(0, 1), (1, 2), (2, 0x10), (3, 0x11), (4, 0x12), (5, 0x13)]
-        );
-    }
-
     /// Continuity applies inside a branch too: a disputant's fork whose later updates switch to a
     /// third key stops where the switch is, so it is not the deeper branch.
     #[test]

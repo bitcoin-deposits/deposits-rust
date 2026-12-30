@@ -3032,6 +3032,7 @@ pub async fn exit(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             (
                 "exit_request",
                 deposits_core::messages::LedgerOperation::ExitRequest {
+                    skipped: Vec::new(),
                     deposit_id,
                     amount: amount_sats * 1000,
                     exit_address: spk.to_bytes(),

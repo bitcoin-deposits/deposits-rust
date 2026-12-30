@@ -132,6 +132,7 @@ pub(super) fn migrates(
     let signers: Vec<&Keypair> = keys.iter().collect();
     let tip = net.chain.tip();
     let notice = LedgerOperation::DormancyNotice {
+        skipped: Vec::new(),
         rotation_height: tip - 1,
         migration_receiver: Some(accept.operator_id),
         manifest_hash: Some(manifest_hash(std::slice::from_ref(e))),
@@ -198,6 +199,7 @@ pub(super) fn forged(
     let mut c = Chain::open(&liar, "bcrt1qliar", 0, 0);
     c.id = id;
     let notice = LedgerOperation::DormancyNotice {
+        skipped: Vec::new(),
         rotation_height: 5,
         migration_receiver: Some(accept.operator_id),
         manifest_hash: Some(manifest_hash),

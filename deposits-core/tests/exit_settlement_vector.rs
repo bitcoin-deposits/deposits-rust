@@ -209,6 +209,7 @@ fn exit_fold_semantics() {
     )
     .unwrap();
     let req = |amount, expires: Option<u32>, nonce| LedgerOperation::ExitRequest {
+        skipped: Vec::new(),
         deposit_id: dep,
         amount,
         exit_address: [vec![0x51, 0x20], vec![0x77; 32]].concat(),

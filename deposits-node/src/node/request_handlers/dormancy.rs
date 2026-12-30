@@ -525,6 +525,7 @@ impl Node {
                         }
                     };
                 let op = LedgerOperation::DormancyNotice {
+                    skipped: Vec::new(),
                     rotation_height: rotation_height as u32,
                     migration_receiver: receiver,
                     manifest_hash,

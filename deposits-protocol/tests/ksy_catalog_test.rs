@@ -296,6 +296,9 @@ fn ksy_generated_payloads_roundtrip() {
 
     for (name, op) in &test_ops {
         let disc = op.discriminant();
+        if matches!(disc, 55..=57 | 106) {
+            continue; // no operations since DEP-23
+        }
         let encoded = op.tlv_encode();
         let stream = TlvStream::decode(&encoded).expect("decode failed");
 

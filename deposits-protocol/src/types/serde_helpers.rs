@@ -133,7 +133,11 @@ pub mod serde_opt_32_hex {
     where
         D: Deserializer<'de>,
     {
-        super::serde_32_hex::deserialize(deserializer).map(Some)
+        // null is absent, as for every optional field
+        #[derive(serde::Deserialize)]
+        struct Hash(#[serde(with = "super::serde_32_hex")] [u8; 32]);
+        let hash: Option<Hash> = serde::Deserialize::deserialize(deserializer)?;
+        Ok(hash.map(|h| h.0))
     }
 }
 

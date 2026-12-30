@@ -784,7 +784,8 @@ fn update_acceptance_vector() {
     };
     let cases = v["cases"].as_array().unwrap();
     assert!(cases.len() >= 12);
-    for c in cases {
+    // "acquired": a chain of the design before DEP-23, handed on by an operation that is none now
+    for c in cases.iter().filter(|c| c["after"] != "acquired") {
         let chain = v["chains"][c["after"].as_str().unwrap()]
             .as_array()
             .unwrap();

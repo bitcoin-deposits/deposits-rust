@@ -422,47 +422,6 @@ fn custody_dispute() {
 }
 
 #[test]
-fn custody_armed() {
-    test_roundtrip(&LedgerOperation::DisputeArmed {
-        armed_block: 300,
-        commitment_hash: [0xab; 20],
-        target_reserves: "bcrt1qtarget".into(),
-        replacement_collateral: None,
-        rearm_round: None,
-    });
-}
-
-#[test]
-fn custody_armed_with_replacement_collateral() {
-    test_roundtrip(&LedgerOperation::DisputeArmed {
-        armed_block: 300,
-        commitment_hash: [0xab; 20],
-        target_reserves: "bcrt1qtarget".into(),
-        replacement_collateral: Some(deposits_protocol::ReplacementCollateral {
-            txid: h32(),
-            vout: 7,
-            amount: 25_000_000,
-        }),
-        rearm_round: None,
-    });
-}
-
-#[test]
-fn custody_acquire() {
-    test_roundtrip(&LedgerOperation::DisputeAcquire {
-        new_custodian: pk(),
-        claim_txid: h32(),
-        new_reserves_address: "bcrt1qnew".into(),
-        confiscation_txid: None,
-    });
-}
-
-#[test]
-fn custody_yield() {
-    test_roundtrip(&LedgerOperation::dispute_yield());
-}
-
-#[test]
 fn ledger_close() {
     test_roundtrip(&LedgerOperation::LedgerClose);
 }

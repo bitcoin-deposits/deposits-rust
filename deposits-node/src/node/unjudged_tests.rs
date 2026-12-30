@@ -47,6 +47,7 @@ pub(super) fn opened(c: &mut Chain, by: &Keypair, all: &[&Keypair], descriptor: 
 
 pub(super) fn exit(deposit_id: [u8; 16], stack: Vec<Vec<u8>>) -> LedgerOperation {
     LedgerOperation::ExitRequest {
+        skipped: Vec::new(),
         deposit_id,
         amount: 1_000_000,
         exit_address: [&[0, 20][..], &[5; 20]].concat(),

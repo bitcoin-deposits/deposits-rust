@@ -2966,36 +2966,6 @@ mod late_proof_tests {
         (fork, me, hash, b.proof.evidence)
     }
 
-    #[test]
-    fn a_fork_entered_and_armed_on_the_proof_is_found() {
-        let (fork, me, hash, _) = ref6_fork();
-        assert!(armed_on_proof_in([fork.as_slice()], &me, &hash, None));
-        assert!(
-            !armed_on_proof_in([fork.as_slice()], &me, &[7u8; 32], None),
-            "another proof"
-        );
-        let other: bitcoin::secp256k1::PublicKey =
-            "02c30c1b294a94885384ff612fb8b3ad81115338797655ad66610cf4c83dda0253"
-                .parse()
-                .unwrap();
-        assert!(
-            !armed_on_proof_in([fork.as_slice()], &other, &hash, None),
-            "another member's fork"
-        );
-        // Entered but not armed yet: the proof may still arm it.
-        let entered: Vec<SignedLedgerUpdate> = fork
-            .iter()
-            .filter(|u| {
-                !matches!(
-                    LedgerOperation::tlv_decode(&u.message),
-                    Ok(LedgerOperation::DisputeArmed { .. })
-                )
-            })
-            .cloned()
-            .collect();
-        assert!(!armed_on_proof_in([entered.as_slice()], &me, &hash, None));
-    }
-
     /// DEP-03 §When the set is final, locally: the re-sent proof opens no dispute of the
     /// confiscated 12bc96d2, a fresh one on an unconfiscated vault still does, and a proof of an
     /// unauthorised spend of the vault is never refused for the spend having happened.

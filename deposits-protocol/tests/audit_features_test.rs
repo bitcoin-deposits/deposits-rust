@@ -100,7 +100,7 @@ fn quorum_add_member_with_timing_params_tlv_roundtrip() {
         max_fee_period: Some(2016),
         membership_until: Some(900_000),
         dispute_response_blocks: Some(144),
-        dispute_arm_blocks: Some(144),
+        dispute_arm_blocks: None,
         service_response_blocks: Some(72),
         max_transfer_timeout_blocks: Some(1008),
         max_descriptor_bytes: Some(500),
@@ -148,7 +148,7 @@ fn quorum_add_member_with_timing_params_tlv_roundtrip() {
             assert_eq!(max_fee_period, Some(2016));
             assert_eq!(membership_until, Some(900_000));
             assert_eq!(dispute_response_blocks, Some(144));
-            assert_eq!(dispute_arm_blocks, Some(144));
+            assert_eq!(dispute_arm_blocks, None);
             assert_eq!(service_response_blocks, Some(72));
             assert_eq!(max_transfer_timeout_blocks, Some(1008));
             assert_eq!(max_descriptor_bytes, Some(500));
@@ -267,7 +267,7 @@ fn quorum_add_member_binary_roundtrip_with_timing_params() {
         max_fee_period: Some(4032),
         membership_until: Some(950_000),
         dispute_response_blocks: Some(144),
-        dispute_arm_blocks: Some(144),
+        dispute_arm_blocks: None,
         service_response_blocks: Some(72),
         max_transfer_timeout_blocks: Some(1008),
         max_descriptor_bytes: Some(500),

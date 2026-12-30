@@ -43,6 +43,13 @@ fn every_reading_names_one_custodian() {
         let (name, id, updates) = case(&whole);
         let read = standing(&updates, &id).ok();
         let who = read.as_ref().map(|r| r.ledger.state.operator_key.to_string());
+        if name == "a ledger a member disputed and acquired" {
+            // The design before DEP-23 handed it to the member. A DisputeAcquire is no operation
+            // now, and moves nobody's ledger: only the vault's removal and an OperatorSeat do.
+            let opened = updates.iter().find(|u| u.sequence_number == 0).unwrap().operator_id.to_string();
+            assert_eq!(who.as_deref(), Some(opened.as_str()), "{name}");
+            continue;
+        }
         assert_eq!(who.as_deref(), c["custodian"].as_str(), "{name}");
         let disputers: Vec<String> =
             read.iter().flat_map(|r| &r.disputers).map(|k| k.to_string()).collect();
@@ -68,6 +75,8 @@ fn only_a_chain_read_to_its_end_is_verified() {
             | "beside it: a stranger's lock, the operator's alone, and one with a bad signature" => {
                 assert!(read.unwrap().open_end.is_some(), "{name}")
             }
+            // ledgers of the design before DEP-23, handed on by an operation that is none now
+            n if n.to_lowercase().contains("acquire") || n.contains("custody changes") || n == "the same, 66 of them" => {}
             _ => assert_eq!(read.unwrap().open_end, None, "{name}"),
         }
     }

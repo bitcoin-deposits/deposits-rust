@@ -5398,91 +5398,6 @@ mod load_tests {
         }
     }
 
-    /// A restart reads a custody-transferred ledger back as it was written: the winner's run
-    /// is the main chain, not a fork-branch artifact. Before, every restart dropped seq 13..17
-    /// and left `history` (and the dispute's updates with it) at seq 12 until a reimport.
-    #[test]
-    fn a_restart_keeps_the_custody_transfer_reimport_adopted() {
-        let data = tempfile::tempdir().unwrap();
-        let ledgers_dir = data.path().join("ledgers");
-        std::fs::create_dir_all(&ledgers_dir).unwrap();
-        std::fs::write(
-            ledgers_dir.join(format!("{CUSTODY_TRANSFER_ID}.jsonl")),
-            CUSTODY_TRANSFER_LOG,
-        )
-        .unwrap();
-        // The restart path: the whole data directory, as `DepositsHandler::new` loads it.
-        let ledgers = DepositsHandler::load_ledgers_from_disk(&data.path().to_path_buf());
-        let l = ledgers[CUSTODY_TRANSFER_ID].read().unwrap();
-        let seqs: Vec<u64> = l.history.iter().map(|u| u.sequence_number).collect();
-        assert_eq!(seqs, (0..=17).collect::<Vec<u64>>());
-        let winner = l.history[13].operator_id;
-        assert_eq!(hex::encode(&winner.serialize()[..4]), "023d42a6");
-        assert!(l.history[..13].iter().all(|u| u.operator_id != winner));
-        assert!(l.history[13..].iter().all(|u| u.operator_id == winner));
-        let ops: Vec<&str> = l.history[13..].iter().map(op_name).collect();
-        assert_eq!(ops, ["enter", "armed", "yield", "armed", "acquire"]);
-        for w in l.history.windows(2) {
-            assert_eq!(
-                w[1].previous_hash,
-                w[0].chain_hash(),
-                "seq {}",
-                w[1].sequence_number
-            );
-        }
-        assert_eq!(l.state.sequence, 17);
-        assert_eq!(l.state.chain_tip_hash, l.history[17].chain_hash());
-        // The state is the one `reimport_joined_ledger` built when it wrote this log: the
-        // same chain through `Ledger::from_export`.
-        let open = l.history[0].clone();
-        let Ok(LedgerOperation::LedgerOpen {
-            operator_id,
-            reserves_id,
-            genesis_block,
-            ..
-        }) = <LedgerOperation as deposits_core::tlv::TlvDecode>::tlv_decode(&open.message)
-        else {
-            panic!("seq 0 is not a LedgerOpen");
-        };
-        let mut id = [0u8; 32];
-        id.copy_from_slice(&hex::decode(CUSTODY_TRANSFER_ID).unwrap());
-        let imported = deposits_core::ledger::Ledger::from_export(
-            deposits_core::validation::LedgerExport::new(
-                id,
-                genesis_block,
-                operator_id,
-                reserves_id,
-                l.history.clone(),
-                0,
-            ),
-        )
-        .expect("reimport's import of the same chain");
-        // Less the QuorumBegin anchor, which only the loader's replay records (as for any
-        // ledger, custody transfer or not).
-        let state_of = |s: &LedgerState| {
-            let mut v = serde_json::to_value(s).unwrap();
-            for k in [
-                "quorum_begin_block",
-                "quorum_begin_sequence",
-                "quorum_begin_hash",
-            ] {
-                v.as_object_mut().unwrap().remove(k);
-            }
-            v
-        };
-        assert_eq!(state_of(&l.state), state_of(&imported.state));
-        assert_eq!(l.state.operator_key, winner);
-        assert_eq!(l.state.quorum_begin_sequence, Some(12));
-        // The dispute's own updates are in the history a reader of it sees.
-        let scope = deposits_core::rotation_order::dispute_scope(&l.history);
-        assert!(scope
-            .iter()
-            .any(|u| u.operator_id == winner && op_name(u) == "enter"));
-        assert!(scope
-            .iter()
-            .any(|u| u.operator_id == winner && op_name(u) == "acquire"));
-    }
-
     /// The heal the filter was written for still holds: a foreign run with no acquire for its
     /// author (the same log less its DisputeAcquire) is a fork-branch artifact and is dropped.
     #[test]
@@ -6983,8 +6898,8 @@ mod tests {
     /// in-memory history from the FRONT, so a ledger at its retain window that takes N appends
     /// and a compaction is back at the same LENGTH with N new updates in it. A cache keyed on
     /// the length (the old key, reproduced here as the negative control) answers from before
-    /// the appends: it misses the QuorumJoin and the DisputeAcquire that arrived across the
-    /// trim. Keyed on the tip (`ScanMark`), both caches see them.
+    /// the appends: it misses the QuorumJoin that arrived across the trim. Keyed on the tip
+    /// (`ScanMark`), the cache sees it.
     #[test]
     fn caches_keyed_on_the_tip_survive_a_trim_that_keeps_the_length() {
         use crate::node::ledger_queries::operator_of_cached;
@@ -7044,29 +6959,13 @@ mod tests {
             }
             c.joined.clone().unwrap()
         };
-        // The old operator cache: (result, length scanned to), scanning past it.
-        let op_by_len = |c: &mut Option<(bool, usize)>, h: &[SignedLedgerUpdate]| -> bool {
-            let from = match *c {
-                Some((r, n)) if r || n == h.len() => return r,
-                Some((_, n)) => n.min(h.len()),
-                None => 0,
-            };
-            let r = h[from..].iter().any(|u| {
-                u.message_type == 55 && matches!(LedgerOperation::tlv_decode(&u.message),
-                    Ok(LedgerOperation::DisputeAcquire { new_custodian, .. }) if deposits_core::acceptance::same_party(&new_custodian, &us))
-            });
-            *c = Some((r, h.len()));
-            r
-        };
-
         let (mut old_j, mut new_j) = (ByLen::default(), JoinedCache::default());
-        let (mut old_o, mut new_o) = (None, None);
+        let mut new_o = None;
         {
             let l = arc.read().unwrap();
             assert_eq!(l.history.len(), 10);
             assert!(by_len(&mut old_j, &l.history).is_empty());
             assert!(by_tip(&mut new_j, &l.history).is_empty());
-            assert!(!op_by_len(&mut old_o, &l.history));
             let e = operator_of_cached(new_o, &l, &us);
             assert!(!e.0);
             new_o = Some(e);
@@ -7119,7 +7018,7 @@ mod tests {
             "joined cache keyed on the tip"
         );
         let e = operator_of_cached(new_o, &l, &us);
-        assert!(e.0, "operator cache keyed on the tip sees the acquire");
+        assert!(!e.0, "a DisputeAcquire is no operation since DEP-23, and hands us nothing");
         assert_eq!(e.1, ScanMark::tip(&l.history));
         // And then hit: the same tip answers from the cache.
         assert!(new_j.fresh(1, [(ledger_id.clone(), ScanMark::tip(&l.history))]));
@@ -7129,10 +7028,6 @@ mod tests {
         assert!(
             by_len(&mut old_j, &l.history).is_empty(),
             "the old joined cache misses the QuorumJoin (stale)"
-        );
-        assert!(
-            !op_by_len(&mut old_o, &l.history),
-            "the old operator cache misses the acquire (stale)"
         );
     }
 

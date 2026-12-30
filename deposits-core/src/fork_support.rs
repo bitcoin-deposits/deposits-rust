@@ -512,35 +512,4 @@ pub fn named_below_own_promise(
 mod tests {
     use super::*;
 
-    /// A custodian's first `QuorumBegin` is cosigned by those it seats, not by the quorum of the
-    /// operator it won the ledger from (second_dispute.json, its second dispute's chain).
-    #[test]
-    fn a_custodians_first_quorum_is_judged_by_its_own_members() {
-        let v: serde_json::Value =
-            serde_json::from_str(include_str!("../tests/vectors/second_dispute.json")).unwrap();
-        let updates: Vec<SignedLedgerUpdate> = v["updates"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|u| {
-                SignedLedgerUpdate::tlv_decode(&hex::decode(u.as_str().unwrap()).unwrap()).unwrap()
-            })
-            .collect();
-        let by_hash: HashMap<_, _> = updates.iter().map(|u| (u.chain_hash(), u)).collect();
-        let entry = updates.iter().find(|u| enter_lvs(u) == Some(17)).unwrap();
-        let mut chain = vec![(*by_hash[&entry.previous_hash]).clone()];
-        while chain.last().unwrap().sequence_number > 0 {
-            chain.push((*by_hash[&chain.last().unwrap().previous_hash]).clone());
-        }
-        chain.reverse();
-        let begins: Vec<u64> = chain
-            .iter()
-            .filter(|u| matches!(op_of(u), Some(LedgerOperation::QuorumBegin { .. })))
-            .map(|u| u.sequence_number)
-            .collect();
-        assert_eq!(begins, [4, 13, 17]);
-        for from in [13, 17] {
-            assert_eq!(stands_through(&chain, entry.previous_hash, from, None), 17, "{from}");
-        }
-    }
 }

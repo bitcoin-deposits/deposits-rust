@@ -458,6 +458,7 @@ async fn rotate_first<'a>(
 fn exit_request(asked: u64, to: &[u8], height: u32) -> LedgerOperation {
     deposits_core::signing::sign_op(
         LedgerOperation::ExitRequest {
+            skipped: Vec::new(),
             deposit_id: deposit_of(1).1,
             amount: asked,
             exit_address: to.to_vec(),
@@ -651,6 +652,7 @@ async fn a_rotation_past_a_dormancy_notice_names_the_notice_it_consumes() {
     let height = chain.height().unwrap();
     let wait = winner.ledger(id).state.dormancy_notice_blocks;
     let notice = LedgerOperation::DormancyNotice {
+        skipped: Vec::new(),
         rotation_height: height + wait,
         migration_receiver: None,
         manifest_hash: None,

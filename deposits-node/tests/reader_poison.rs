@@ -139,6 +139,9 @@ fn reader_poison_vector() {
             .iter()
             .map(|h| U::tlv_decode(&hex::decode(h.as_str().unwrap()).unwrap()).unwrap())
             .collect();
+        if set.iter().any(|u| u.message.starts_with(&[0, 1, 55])) {
+            continue; // a ledger handed on by an operation that is none since DEP-23
+        }
         for order in ["as given", "reversed"] {
             let l = deposits_core::chain::verified_ledger(&set, id)
                 .unwrap_or_else(|e| panic!("{name}, {order}: {e}"));
