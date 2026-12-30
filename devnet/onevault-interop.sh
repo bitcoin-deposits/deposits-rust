@@ -27,6 +27,8 @@
 #                    are killed and restarted on the way (RESTARTS=0: none are), and then
 #                    devnet/onevault-interop-splice.sh runs on a second ledger (SPLICE=0: not):
 #                    a rotation and two removals that take a splice-in
+#   OPEN=rust        the Rust node opens the ledger and funds its first vault, every key of it a cl
+#                    node: devnet/onevault-interop-open.sh, in the place of the steps below
 #   ONLY=splice      with ACT=1: the second ledger's steps alone
 #
 # Every step is read back from the cl nodes' control sockets, from bitcoind, or from the relay's
@@ -186,6 +188,8 @@ w=t['vin'][0]['txinwitness']; keys=re.findall('20([0-9a-f]{64})(?:ac|ba)', w[-2]
 print(' '.join(k for k, s in zip(reversed(keys), w[:-2]) if s))"; }
 
 [ "$ACT" = 1 ] && [ "${ONLY:-}" = splice ] && { source "$HERE/devnet/onevault-interop-splice.sh"; finish; }
+# OPEN=rust: the Rust node opens a ledger of its own on a vault of cl keys, in the place of steps a on
+[ "${OPEN:-}" = rust ] && { source "$HERE/devnet/onevault-interop-open.sh"; finish; }
 
 step "a  op seats 3 members and 2 standbys, one of them the Rust key, on a funded vault"
 for n in "${CL_KEYS[@]}"; do OWN[$n]=$(own_ledger "$n"); done
