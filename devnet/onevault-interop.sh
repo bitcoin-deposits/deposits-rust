@@ -84,7 +84,8 @@ spender() { local t; for t in $(bcli getrawmempool | jq_ "print(' '.join(t))"); 
 in_block() { [ "$(txj "$1" | jq_ "print(t.get('confirmations', 0) >= 1)")" = True ]; }
 # confirm TXID: mine its block, or with a ticker wait for the block that takes it
 confirm() { if [ "$EVERY" -gt 0 ]; then wait_for "$(blocks 2)" in_block "$1"; else mine 1; fi; }
-own_ledger() { local l; l=$(cld_ctl "$1" "(:info)" | grep -oE '\(:ID "[0-9a-f]{64}" :OWNED T' | head -1 | grep -oE '[0-9a-f]{64}')
+# the ledger a node opened for itself, not one whose seat a succession drew it into (it operates those too)
+own_ledger() { local l; l=$(cld_ctl "$1" "(:info)" | grep -oE '\(:ID "[0-9a-f]{64}" :OWNED T[^)]*:RESERVES-ID "genesis:'"$1"'"' | head -1 | grep -oE '[0-9a-f]{64}' | head -1)
                [ -n "$l" ] || l=$(sx "$(cld_ctl "$1" "(:open-ledger :reserves-id \"genesis:$1\")")" ":LEDGER"); echo "$l"; }
 stage() { okp "$(CLD_CTL_TIMEOUT=120 cld_ctl op "(:add-member :ledger \"$L\" :member \"$1\" :member-ledger \"$2\" :role $3 :succession-max-msat 100000000000)")"; }
 W="$CLD_SRC/devnet/cld-wallet.sh"
