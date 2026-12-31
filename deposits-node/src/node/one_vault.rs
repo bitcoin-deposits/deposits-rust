@@ -1110,6 +1110,28 @@ pub struct SuccessionRound {
     pub removal_hash: [u8; 32],
 }
 
+/// What the ended rounds of a succession were read from: the replica's chain tip, the height
+/// the removal's move confirmed at, the staging we cosigned complete, and the chain's windows.
+type RoundsStamp = ([u8; 32], u32, Option<(PublicKey, u32)>, u32, u32, u32);
+
+/// The rounds of one ledger's succession that have ended, oldest first: each its deciding
+/// block, the height it ended at and the key it drew. A round that has ended reads the same
+/// ever after from the same replica and the same confirmed move, and working one out folds the
+/// ledger again; a ledger nobody takes gains a round every succession window, and each pass of
+/// the vault duties worked out all of them, for every such ledger. Under another stamp the
+/// rounds are worked out afresh.
+#[derive(Default)]
+pub struct EndedRounds {
+    stamp: Option<RoundsStamp>,
+    rounds: Vec<(u32, u32, Option<PublicKey>)>,
+}
+
+fn ended_rounds() -> &'static std::sync::Mutex<std::collections::HashMap<String, EndedRounds>> {
+    static S: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, EndedRounds>>> =
+        std::sync::OnceLock::new();
+    S.get_or_init(Default::default)
+}
+
 fn cosigned_stagings() -> &'static std::sync::Mutex<std::collections::HashMap<String, (PublicKey, u32)>>
 {
     static S: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, (PublicKey, u32)>>> =
@@ -1167,6 +1189,7 @@ pub fn succession_round(
     at: &dyn Fn(u64) -> Result<LedgerState, String>,
     cosigned: Option<(PublicKey, u32)>,
     height: u32,
+    mut kept: Option<&mut EndedRounds>,
 ) -> Result<Option<SuccessionRound>, String> {
     use deposits_core::acceptance::same_party;
     let decode = |u: &SignedLedgerUpdate| LedgerOperation::tlv_decode(&u.message).ok();
@@ -1212,7 +1235,24 @@ pub fn succession_round(
     };
     let mut drawn: Vec<PublicKey> = Vec::new();
     let mut deciding = moved + d;
-    for round in 1u32.. {
+    let mut first = 1u32;
+    // the rounds kept as ended, while they were read from what we read now; a round has ended
+    // for `height` when `height` has reached its end, and the ones before it too
+    let stamp: RoundsStamp = (state.chain_tip_hash, moved, cosigned, d, s, w);
+    if let Some(k) = kept.as_deref_mut() {
+        if k.stamp != Some(stamp) {
+            *k = EndedRounds {
+                stamp: Some(stamp),
+                rounds: Vec::new(),
+            };
+        }
+        for (_, end, winner) in k.rounds.iter().take_while(|r| r.1 <= height) {
+            drawn.extend(*winner);
+            deciding = *end;
+            first += 1;
+        }
+    }
+    for round in first.. {
         let here = |drawn| SuccessionRound {
             round,
             deciding,
@@ -1264,6 +1304,11 @@ pub fn succession_round(
         }
         match deposits_core::onevault::round_end(deciding, winner.is_some(), staged, rotated) {
             Some(end) if height >= end => {
+                if let Some(k) = kept.as_deref_mut() {
+                    if k.rounds.len() + 1 == round as usize {
+                        k.rounds.push((deciding, end, winner));
+                    }
+                }
                 drawn.extend(winner);
                 deciding = end;
             }
@@ -1325,7 +1370,24 @@ impl super::Node {
         let cosigned = (cosigned_stagings().lock().unwrap())
             .get(&grounds_key(&self.data_dir, ledger_id))
             .copied();
-        succession_round(&*self.chain(), history, state, &at, cosigned, height)
+        // taken out while the rounds are worked out, so nothing is held across the fold and
+        // the chain's answers; two callers at once each work them out, and one's are kept
+        let key = grounds_key(&self.data_dir, ledger_id);
+        let mut kept = (ended_rounds().lock().unwrap().remove(&key)).unwrap_or_default();
+        let chain = self.chain();
+        let r = succession_round(&*chain, history, state, &at, cosigned, height, Some(&mut kept));
+        // every reading in a test is made twice, from the kept rounds and afresh
+        #[cfg(test)]
+        {
+            let fresh = succession_round(&*chain, history, state, &at, cosigned, height, None);
+            assert_eq!(
+                format!("{r:?}"),
+                format!("{fresh:?}"),
+                "rounds kept as ended read differently from rounds worked out afresh"
+            );
+        }
+        ended_rounds().lock().unwrap().insert(key, kept);
+        r
     }
 
     /// DEP-23 §5 and §8.4: what a key of the vault verifies, on its own replica and chain,
