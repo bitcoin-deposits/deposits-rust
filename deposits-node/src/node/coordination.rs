@@ -118,10 +118,7 @@ impl Node {
             .responder_pubkey
             .map(|p| p.to_hex()[..16].to_string())
             .unwrap_or_else(|| "?".to_string());
-        let draft = collector
-            .cosign_data
-            .as_deref()
-            .and_then(super::cosign_restage::cosign_data_height);
+        let draft = collector.draft_height();
         if super::cosign_restage::is_stale_refusal(reason) {
             let ours = self.wallet.get_block_height().unwrap_or(0);
             tracing::warn!(
@@ -133,6 +130,23 @@ impl Node {
                 reason
             );
             collector.note_stale_refusal(reason, ours);
+            // Our tip is the periodic pass's, up to a minute old, and the draft is dated by it: a
+            // cosigner that says the chain is past the draft is most likely right. So the tip is
+            // read, off the run loop and once a round; the round waited out its 30 s otherwise,
+            // and the client's request with it (blocks every 4 s, 2027-01-01).
+            if draft.is_some_and(|d| ours <= d)
+                && !collector
+                    .tip_read
+                    .swap(true, std::sync::atomic::Ordering::AcqRel)
+            {
+                let (wallet, collector) = (self.wallet.clone(), collector.clone());
+                tokio::task::spawn_blocking(move || match wallet.sync_block_height() {
+                    Ok(()) => {
+                        collector.wake_if_passed(wallet.get_block_height().unwrap_or(0));
+                    }
+                    Err(e) => tracing::warn!("Our tip, which a cosigner says is old, was not read: {e}"),
+                });
+            }
         } else {
             tracing::info!(
                 "Cosign refused by {} for request {} (draft block_height {:?}): {}",

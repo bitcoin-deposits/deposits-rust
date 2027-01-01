@@ -505,3 +505,60 @@ fn write_ahead_refuses_to_redate_what_we_signed_or_recorded() {
         "a sequence the signed journal holds"
     );
 }
+
+/// A refusal of a draft as too old, which our own tip does not bear out yet, has the operator read its
+/// tip and end the round, not wait its deadline out: the tip is the periodic pass's, up to a minute
+/// old, and with blocks a few seconds apart every draft was dated by it, refused by every member and
+/// asked for again 30 s later, past the client's patience.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusal_as_too_old_has_our_tip_read() {
+    let net = super::test_net::TestNet::new(800).await;
+    let op = net.node(1).await;
+    op.node.wallet.fetch_block_info().unwrap();
+    let round = |id: &str| {
+        let mut data = vec![0u8; 80];
+        data[40..44].copy_from_slice(&800u32.to_le_bytes());
+        let c = Arc::new(super::CosignCollector::for_data(2, data));
+        op.node
+            .pending_cosign_requests
+            .lock()
+            .unwrap()
+            .insert(id.to_string(), ("l".into(), c.clone()));
+        c
+    };
+    let refuse = |id: &str, tip: u32| {
+        op.node
+            .handle_cosign_response_only(crate::nostr::LedgerResponse {
+                success: false,
+                result: None,
+                error: Some(format!(
+                    "node: block_height 800 is more than 12 below our tip {tip}"
+                )),
+                request_id: id.into(),
+                ledger_id: "l".into(),
+                event_id: String::new(),
+                timestamp: 0,
+                responder_pubkey: None,
+                delegation: None,
+            })
+    };
+
+    // The chain has not moved: the cosigner is wrong, and the round waits for the others.
+    let c = round("wrong");
+    refuse("wrong", 813);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), c.notify.notified())
+            .await
+            .is_err(),
+        "a cosigner that is wrong about the chain ends no round"
+    );
+
+    net.chain.mine(13);
+    assert_eq!(op.node.wallet.get_block_height().unwrap(), 800, "the periodic pass has not run");
+    let c = round("right");
+    refuse("right", 813);
+    tokio::time::timeout(Duration::from_secs(5), c.notify.notified())
+        .await
+        .expect("the round ends once our tip is read");
+    assert_eq!(op.node.wallet.get_block_height().unwrap(), 813);
+}

@@ -196,6 +196,8 @@ struct CosignCollector {
     /// Refusals of this draft's height as too old (`cosign_restage::is_stale_refusal`), and the
     /// last such reason: the round reports them so the draft is re-staged rather than resent.
     stale_refusals: std::sync::Mutex<(usize, String)>,
+    /// Whether a refusal of this round has had us read our tip again (`note_cosign_refusal`).
+    tip_read: std::sync::atomic::AtomicBool,
     /// Whose signatures count, when a quorum cosigns this update. An update carrying anyone
     /// else's is refused whole, so a signature from outside, valid or not, must never be taken:
     /// any key that answered a round would otherwise stop the ledger.
@@ -211,6 +213,7 @@ impl CosignCollector {
             seen_pubkeys: std::sync::Mutex::new(std::collections::HashSet::new()),
             notify: tokio::sync::Notify::new(),
             stale_refusals: std::sync::Mutex::new((0, String::new())),
+            tip_read: std::sync::atomic::AtomicBool::new(false),
             eligible: std::sync::OnceLock::new(),
         }
     }
@@ -288,13 +291,25 @@ impl CosignCollector {
             s.0 += 1;
             s.1 = reason.to_string();
         }
-        let draft = self
-            .cosign_data
-            .as_deref()
-            .and_then(cosign_restage::cosign_data_height);
-        if draft.is_some_and(|d| cosign_restage::draft_is_stale(our_height, d, true)) {
+        self.wake_if_passed(our_height);
+    }
+
+    /// Wakes the waiting round when our tip has moved past the draft.
+    fn wake_if_passed(&self, our_height: u32) -> bool {
+        let passed = self
+            .draft_height()
+            .is_some_and(|d| cosign_restage::draft_is_stale(our_height, d, true));
+        if passed {
             self.notify.notify_one();
         }
+        passed
+    }
+
+    /// The `block_height` of the draft this round is for.
+    fn draft_height(&self) -> Option<u32> {
+        self.cosign_data
+            .as_deref()
+            .and_then(cosign_restage::cosign_data_height)
     }
 
     /// (count, last reason) of stale-height refusals.
