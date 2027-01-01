@@ -32,6 +32,8 @@ pub(crate) struct Watched {
     height: Option<u32>,
     /// How many times in a row a removal that was ours to record was not recorded, by ledger.
     failed: std::collections::HashMap<String, u32>,
+    /// The ledgers whose next try ([`Self::next_try`]) has yet to come.
+    retrying: std::collections::HashSet<String>,
 }
 
 /// How long after its `n`th failure in a row a removal is tried again: 5 s, doubling, to the
@@ -44,6 +46,18 @@ impl Watched {
     /// Whether a block can make a duty due: grounds wait for a turn, a succession for a block.
     fn pending(&self) -> bool {
         !self.grounds.is_empty() || self.tips.iter().any(|t| t.3)
+    }
+
+    /// The removal on `ledger_id` failed: how long until it is tried again, or `None` when a
+    /// try is on its way. Every block brings a pass of its own, and a pass that fails asks
+    /// for a try: one each would never end, and their number would grow with the chain.
+    fn next_try(&mut self, ledger_id: &str) -> Option<std::time::Duration> {
+        if !self.retrying.insert(ledger_id.to_string()) {
+            return None;
+        }
+        let n = self.failed.entry(ledger_id.to_string()).or_insert(0);
+        *n += 1;
+        Some(retry_after(*n))
     }
 }
 
@@ -120,15 +134,13 @@ impl super::Node {
     /// A removal on `ledger_id` that was ours to record now was not recorded: look again soon,
     /// each time later ([`retry_after`]), not at the next periodic turn.
     pub(crate) fn retry_removal_soon(self: &Arc<Self>, ledger_id: &str) {
-        let n = {
-            let mut seen = self.vault_watch.lock().unwrap();
-            let n = seen.failed.entry(ledger_id.to_string()).or_insert(0);
-            *n += 1;
-            *n
+        let Some(wait) = self.vault_watch.lock().unwrap().next_try(ledger_id) else {
+            return;
         };
-        let node = Arc::clone(self);
+        let (node, id) = (Arc::clone(self), ledger_id.to_string());
         tokio::spawn(async move {
-            tokio::time::sleep(retry_after(n)).await;
+            tokio::time::sleep(wait).await;
+            node.vault_watch.lock().unwrap().retrying.remove(&id);
             node.handler.want_vault_duties();
         });
     }
@@ -168,6 +180,16 @@ mod tests {
     fn a_removal_that_failed_is_tried_again_soon_and_then_later() {
         let secs: Vec<u64> = (1..=7).map(|n| super::retry_after(n).as_secs()).collect();
         assert_eq!(secs, [5, 10, 20, 40, 60, 60, 60]);
+    }
+
+    #[test]
+    fn one_try_at_a_time_is_on_its_way_for_a_ledger() {
+        let mut w = Watched::default();
+        assert_eq!(w.next_try("a").map(|d| d.as_secs()), Some(5));
+        assert_eq!(w.next_try("a"), None, "a block's pass failed before that try came");
+        assert_eq!(w.next_try("b").map(|d| d.as_secs()), Some(5), "another ledger has its own");
+        w.retrying.remove("a");
+        assert_eq!(w.next_try("a").map(|d| d.as_secs()), Some(10), "and the next comes later");
     }
 
     #[test]
