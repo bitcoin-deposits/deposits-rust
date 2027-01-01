@@ -977,10 +977,12 @@ impl Node {
         // never happened (cl-deposits docs/REDTEAM.md finding #2). And a
         // relay that carries it is not enough: nostr-sdk drops any received
         // event over 70 kB (RelayLimits MAX_EVENT_SIZE), so a member on this
-        // client never sees it. Past CONSENT_HISTORY_MAX (~1 kB of base64 per
-        // update) we send the LedgerOpen-rooted prefix plus `ledger_sequence`;
-        // the member's import keeps any longer replica it already holds and
-        // gap-fills the rest like any other update gap. cl-deposits sends 40.
+        // client never sees it. Past CONSENT_HISTORY_MAX updates, or
+        // CONSENT_HISTORY_CHARS of base64 (a count alone is no bound: the
+        // updates of a vault of nine keys average 1.8 kB), we send the
+        // LedgerOpen-rooted prefix plus `ledger_sequence`; the member's import
+        // keeps any longer replica it already holds and gap-fills the rest
+        // like any other update gap. cl-deposits has the same two bounds.
         const CONSENT_HISTORY_MAX: usize = 40;
         let (history_b64, tip_seq): (Vec<String>, u64) = {
             use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
@@ -1020,11 +1022,8 @@ impl Node {
                     .read_persisted_history_prefix(our_ledger_id, CONSENT_HISTORY_MAX as u64)
                     .unwrap_or_default(),
             };
-            let sent = prefix
-                .iter()
-                .map(|u| BASE64.encode(u.tlv_encode()))
-                .collect();
-            (sent, tip)
+            let sent = prefix.iter().map(|u| BASE64.encode(u.tlv_encode()));
+            (within_consent_history_chars(sent), tip)
         };
 
         let mut params = serde_json::json!({
@@ -1308,6 +1307,41 @@ pub(crate) fn cosign_piggyback(
 ) -> &[deposits_core::SignedLedgerUpdate] {
     let end = history.partition_point(|u| u.sequence_number < seq);
     &history[end.saturating_sub(max)..end]
+}
+
+/// How much base64 the history in a consent request may come to: the event's
+/// other fields and its JSON fit beside it under nostr-sdk's 70 kB.
+const CONSENT_HISTORY_CHARS: usize = 48_000;
+
+/// The updates a consent request carries: as many of `encoded`, from the
+/// first, as fit in `CONSENT_HISTORY_CHARS`; the first (LedgerOpen) always.
+fn within_consent_history_chars(encoded: impl Iterator<Item = String>) -> Vec<String> {
+    let mut sum = 0;
+    encoded
+        .enumerate()
+        .take_while(|(i, u)| {
+            sum += u.len();
+            *i == 0 || sum <= CONSENT_HISTORY_CHARS
+        })
+        .map(|(_, u)| u)
+        .collect()
+}
+
+#[cfg(test)]
+mod consent_history_tests {
+    use super::*;
+
+    #[test]
+    fn a_consent_request_is_bounded_by_size_not_by_count_alone() {
+        let of = |size: usize, n: usize| {
+            within_consent_history_chars(std::iter::repeat("A".repeat(size)).take(n)).len()
+        };
+        assert_eq!(of(1_000, 40), 40);
+        assert_eq!(of(2_000, 40), 24);
+        // LedgerOpen is what the member validates the ledger from
+        assert_eq!(of(CONSENT_HISTORY_CHARS + 1, 2), 1);
+        assert_eq!(of(1, 0), 0);
+    }
 }
 
 #[cfg(test)]
