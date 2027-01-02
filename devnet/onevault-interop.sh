@@ -31,6 +31,8 @@
 #                    stops: devnet/onevault-interop-silent.sh, in the place of the steps below
 #   OPEN=rust        the Rust node opens the ledger and funds its first vault, every key of it a cl
 #                    node: devnet/onevault-interop-open.sh, in the place of the steps below
+#   THEFT=1          with OPEN=rust: the vault is then taken by three of its keys, and the operator and
+#                    the honest members stop (devnet/onevault-interop-theft.sh)
 #   ONLY=splice      with ACT=1: the second ledger's steps alone
 #
 # Every step is read back from the cl nodes' control sockets, from bitcoind, or from the relay's

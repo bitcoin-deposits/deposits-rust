@@ -16,6 +16,8 @@
 #      rotation after it: a cl key records the operator's removal as expired, the others sign, and
 #      its move confirms.  The ledger is vacant on every key.
 #
+#   THEFT=1        in the place of step r, three of the keys take the vault:
+#                  devnet/onevault-interop-theft.sh
 #   OPEN_SATS      what the ledger's wallet is paid (default 50010000)
 #   OPEN_RATIO     the share of the vault that is collateral (default 0.6)
 
@@ -126,6 +128,7 @@ STAGED=$((SEQP + 5))
 check "the five cl keys hold the ledger at sequence $STAGED" wait_for 90 at_seq "$STAGED"
 check "the Rust node logged the first QuorumBegin it committed" rust_logged "Committed the first QuorumBegin of ledger ${L:0:8}"
 # EXPIRE=1: the quorum this rotation seats lasts EXPIRY_BLOCKS, for step r
+[ "${THEFT:-0}" = 1 ] && EXPIRE=0
 EXPIRE=${EXPIRE:-$([ "$EVERY" -gt 0 ] && echo 0 || echo 1)}; EXPIRY_BLOCKS=${EXPIRY_BLOCKS:-30}
 if [ "$EXPIRE" = 1 ]; then begin --quorum-expiry-blocks "$EXPIRY_BLOCKS"; else begin; fi
 QSEQ=$((STAGED + 1)); H_ROT=$(bcli getblockcount)
@@ -153,6 +156,7 @@ check "w1 is credited 100000 sats more under the rotated vault" pay_in "w1-$RUN"
 check "m1 holds it: the ledger owes $((OBL1 - 50000000 + 100000000)) msat" wait_for 60 owes "$((OBL1 - 50000000 + 100000000))"
 check "the five cl keys agree on the tip" wait_for 60 agree_all
 
+[ "${THEFT:-0}" = 1 ] && source "$HERE/devnet/onevault-interop-theft.sh"
 if [ "$EXPIRE" = 1 ]; then
 step "r  the quorum runs out with no rotation after it: the vault's keys remove the operator as expired"
 EXP=$(lf m1 :EXPIRY); [ -n "$EXP" ] || EXP=$((H_ROT + EXPIRY_BLOCKS))
