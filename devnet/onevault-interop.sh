@@ -27,6 +27,8 @@
 #                    are killed and restarted on the way (RESTARTS=0: none are), and then
 #                    devnet/onevault-interop-splice.sh runs on a second ledger (SPLICE=0: not):
 #                    a rotation and two removals that take a splice-in
+#   SILENT=1         after the rotation the operator records another, sends no rung of it and
+#                    stops: devnet/onevault-interop-silent.sh, in the place of the steps below
 #   OPEN=rust        the Rust node opens the ledger and funds its first vault, every key of it a cl
 #                    node: devnet/onevault-interop-open.sh, in the place of the steps below
 #   ONLY=splice      with ACT=1: the second ledger's steps alone
@@ -285,6 +287,7 @@ check "the vault holds the books less rung 1's extra fee" eq "$(bcli gettxout "$
 # the vault the steps below remove the operator from is the one rung 1 made
 BUMPED_SATS=$((BOOKS / 1000 - FEE0)); R0=$RUNG1
 
+[ "${SILENT:-0}" = 1 ] && { source "$HERE/devnet/onevault-interop-silent.sh"; finish; }
 [ "$ACT" = 1 ] && { source "$HERE/devnet/onevault-interop-act.sh"; [ "${SPLICE:-1}" = 1 ] && source "$HERE/devnet/onevault-interop-splice.sh"; finish; }
 
 step "d  the operator equivocates: the vault's keys remove it, the Rust key among them"
