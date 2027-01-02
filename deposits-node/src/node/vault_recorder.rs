@@ -1100,9 +1100,10 @@ impl super::Node {
             return None;
         }
         // §4, §5: a removal of the operator goes against the vault on chain, and passes over
-        // the records whose moves were never sent
+        // the records whose moves were never sent. A removal that stands at our tip did what
+        // one is for, its move sent yet or not
         let over = match super::unsent::unsent_in(&self.handler, ledger_id, None) {
-            Ok(over) => over,
+            Ok(over) => over.filter(|_| live.vacant.is_none()),
             Err(e) => {
                 tracing::debug!("{short}…: our chain does not say whether its newest move was sent: {e}");
                 None
@@ -1412,7 +1413,7 @@ impl super::Node {
         for id in one_vault::grounds_held(&self.data_dir) {
             self.drive_removal(&id).await;
         }
-        let ours: Vec<(String, SignedLedgerUpdate)> = {
+        let ours: Vec<(String, SignedLedgerUpdate, bool)> = {
             let ledgers = self.handler.ledgers.lock().unwrap();
             ledgers
                 .iter()
@@ -1429,12 +1430,14 @@ impl super::Node {
                         LedgerOperation::QuorumRemoval { .. } | LedgerOperation::QuorumBegin { .. }
                     ) && self.is_me(&u.operator_id)
                         && !one_vault::record_rungs(&op).is_empty())
-                    .then(|| (id.clone(), u.clone()))
+                    .then(|| {
+                        (id.clone(), u.clone(), l.created_at.contains_key(&u.content_hash))
+                    })
                 })
                 .collect()
         };
         let chain = self.chain();
-        for (id, u) in ours {
+        for (id, u, published) in ours {
             let Ok(op) = LedgerOperation::tlv_decode(&u.message) else {
                 continue;
             };
@@ -1443,6 +1446,16 @@ impl super::Node {
                 .any(|t| matches!(chain.tx_height(t), Ok(Some(_))));
             if confirmed {
                 continue;
+            }
+            // our copy took the record after its recorder had stopped waiting: nobody else has it
+            if !published && matches!(op, LedgerOperation::QuorumRemoval { .. }) {
+                match self.nostr.broadcast_ledger_update_at(&u, None).await {
+                    Ok((_, ts)) => self.handler.record_created_at(&id, u.content_hash, ts),
+                    Err(e) => {
+                        tracing::debug!("the removal at seq {} on {}… is not published: {e}", u.sequence_number, &id[..16]);
+                        continue;
+                    }
+                }
             }
             if let Err(e) = self.sign_vault_move(&id, &u).await {
                 tracing::debug!("the move of seq {} on {}… still waits: {e}", u.sequence_number, &id[..16]);

@@ -193,6 +193,14 @@ async fn an_operator_that_sends_no_rung_of_its_rotation_is_removed_from_the_vaul
     let spend = w.net.chain.spender(w.vault()).expect("its move spends the vault on chain");
     let rungs = one_vault::record_rungs(&LedgerOperation::tlv_decode(&r.message).unwrap());
     assert_eq!(spend.compute_txid().to_byte_array(), rungs[0]);
+    // its move not sent, the removal stands all the same: nobody records another in its place
+    w.net.chain.evict(spend.compute_txid());
+    assert_eq!(u.unsent(me), Some(u.qb));
+    me.node.note_removal_grounds(id, u.qb, None, Some("operator_inactive"));
+    w.net.mine(30, &w.nodes());
+    assert!(me.node.drive_removal(id).await.is_none());
+    assert_eq!(me.ledger(id).state.chain_tip_hash, r.chain_hash());
+    w.net.chain.accept(spend.clone());
     // what was dropped is kept, over a restart too, and nothing more is signed on it
     for n in &w.m {
         let p = unsent::passed(&n.node.data_dir, id).expect("kept");
