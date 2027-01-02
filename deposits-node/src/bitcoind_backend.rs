@@ -219,6 +219,15 @@ impl BitcoindRpcBackend {
         if !resp.status().is_success() {
             let status = resp.status();
             let body = resp.text().unwrap_or_default();
+            // bitcoind sends what it reports of a call with a failing status: an answer, not a
+            // request to make again, unless it is warming up (-28)
+            if let Ok(BitcoindRpcResponse { error: Some(e), .. }) =
+                serde_json::from_str::<BitcoindRpcResponse<serde_json::Value>>(&body)
+            {
+                if e.code != -28 {
+                    return Ok(BitcoindRpcResponse { result: None, error: Some(e) });
+                }
+            }
             return Err(Error::Wallet(format!(
                 "bitcoind {} returned {}: {}",
                 method, status, body
@@ -957,8 +966,9 @@ mod tests {
                             return;
                         }
                         let out = answer(&String::from_utf8(body).unwrap());
+                        let status = if out.contains("\"error\":{") { "500 Internal Server Error" } else { "200 OK" };
                         let resp = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
                             out.len(),
                             out
                         );
@@ -1186,6 +1196,23 @@ mod tests {
         assert!(backend("http://127.0.0.1:1".into())
             .get_tip_height()
             .is_err());
+    }
+
+    /// What bitcoind reports of a call comes with status 500 and is its answer: a transaction it
+    /// does not know is asked for once, and is no failure to read.
+    #[test]
+    fn an_error_bitcoind_reports_is_its_answer() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static ASKED: AtomicUsize = AtomicUsize::new(0);
+        let url = stub_rpc_of(|_| {
+            ASKED.fetch_add(1, Ordering::Relaxed);
+            r#"{"result":null,"error":{"code":-5,"message":"No such mempool or blockchain transaction. Use gettransaction for wallet transactions."},"id":"deposits-node"}"#.into()
+        });
+        let b = BitcoindRpcBackend::new(url, "u", "p").unwrap();
+        let id: bitcoin::Txid = bitcoin::hashes::Hash::from_byte_array([7; 32]);
+        assert!(b.get_tx(&id).unwrap().is_none());
+        assert_eq!(b.get_tx_block_height(&id).unwrap(), None);
+        assert_eq!(ASKED.load(Ordering::Relaxed), 2, "once each");
     }
 
     #[test]
