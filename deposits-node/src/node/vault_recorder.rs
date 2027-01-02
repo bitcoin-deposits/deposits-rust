@@ -623,12 +623,15 @@ impl super::Node {
 
     /// DEP-06 §Acting on a proof: the ledger as it stands at its last conforming update by
     /// what we hold (our copy, what is beside it, the relays), which a removal extends. Our
-    /// copy first takes the branch that leads there when it is on another.
+    /// copy first takes the branch that leads there when it is on another. `over`: the records
+    /// the removal passes over, whose moves were never sent; it extends the ledger from before
+    /// them, and our copy stays as it is until the removal is recorded.
     pub(crate) async fn removal_base(
         &self,
         ledger_id: &str,
+        over: Option<&super::unsent::Unsent>,
     ) -> Result<(Vec<SignedLedgerUpdate>, LedgerState), String> {
-        let view = self.view_with_relays(ledger_id, None).await?;
+        let view = self.view_with_relays(ledger_id, None, over).await?;
         if let Some(s) = view.standing.as_ref().filter(|s| !s.double.is_empty()) {
             self.note_double(ledger_id, &s.double);
         }
@@ -642,7 +645,7 @@ impl super::Node {
                 .1
                 .chain_tip_hash,
         };
-        self.settle_removal_anchor(ledger_id, seq, hash, None).await?;
+        self.settle_removal_anchor(ledger_id, seq, hash, None, over).await?;
         let (history, state) = self.replica_before(ledger_id, seq + 1)?;
         if state.chain_tip_hash != hash {
             return Err("our copy did not reach the update the removal extends".into());
@@ -663,10 +666,11 @@ impl super::Node {
         if of_party(&terms.removed, &me) {
             return Err("the grounds convict our own key: another key records".into());
         }
-        if terms.reason == Some(2) {
-            self.attest_absent(ledger_id, state).await?;
-        }
         let chain = self.chain();
+        let passes = self.passed_over_by(ledger_id, state.sequence + 1)?;
+        if terms.reason == Some(2) {
+            self.check_absent(ledger_id, state, passes.as_ref(), chain.height()?).await?;
+        }
         let draft = removal_draft(state, terms);
         let mut spliced = None;
         let op = match with_move(&*chain, history, state, draft.clone(), self.deposit_depth()) {
@@ -695,6 +699,10 @@ impl super::Node {
             }
             built => built?,
         };
+        // §4: what we record binds us as what we sign does
+        if let Some(u) = &passes {
+            super::unsent::note_signed(&self.data_dir, ledger_id, u);
+        }
         // what a signer checks of the move, before anyone is asked
         let ladder = one_vault::check_removal_move(
             &*chain,
@@ -790,44 +798,6 @@ impl super::Node {
         if all.remove(ledger_id).is_some() {
             let _ = write_splices(&self.data_dir, REMOVAL_SPLICES, &all);
         }
-    }
-
-    /// §5 check 3, §10: we say an operator is absent only when the relays show our copy of
-    /// its ledger whole, asked by the operator's name.
-    pub(crate) async fn attest_absent(
-        &self,
-        ledger_id: &str,
-        state: &LedgerState,
-    ) -> Result<(), String> {
-        let operator = state
-            .seated_operator()
-            .ok_or("the ledger has no operator to attest absent")?;
-        let live = (self.handler.ledgers.lock().unwrap().get(ledger_id))
-            .map(|a| a.read().unwrap().next_sequence());
-        if live != Some(state.sequence + 1) {
-            return Err(format!(
-                "our copy runs past seq {}: we do not attest its operator absent",
-                state.sequence
-            ));
-        }
-        if self.stale_joined_ledgers.lock().unwrap().contains(ledger_id) {
-            return Err("our replica is behind: we do not attest its operator absent".into());
-        }
-        let read = tokio::time::timeout(
-            std::time::Duration::from_secs(15),
-            crate::nostr::updates_at_seq_by(
-                self.nostr.fetch_client(),
-                ledger_id,
-                state.sequence + 1,
-                Some(operator.x_only_public_key().0),
-                2_000,
-                32 << 20,
-            ),
-        )
-        .await
-        .map_err(|_| "it took too long".to_string())
-        .and_then(|r| r.map_err(|e| e.to_string()));
-        one_vault::absence_read(read, &operator, state.chain_tip_hash)
     }
 
     /// [`Self::sign_vault_move`] of a `QuorumRemoval` we recorded.
@@ -1129,7 +1099,18 @@ impl super::Node {
         if !live.is_one_vault() || self.operates_ledger(ledger_id) {
             return None;
         }
-        if self.vault_key_in(&live).is_none() {
+        // §4, §5: a removal of the operator goes against the vault on chain, and passes over
+        // the records whose moves were never sent
+        let over = match super::unsent::unsent_in(&self.handler, ledger_id, None) {
+            Ok(over) => over,
+            Err(e) => {
+                tracing::debug!("{short}…: our chain does not say whether its newest move was sent: {e}");
+                None
+            }
+        };
+        let of_the_vault_there =
+            (over.as_ref()).is_some_and(|u| u.keys.iter().any(|k| self.is_me(k)));
+        if self.vault_key_in(&live).is_none() && !of_the_vault_there {
             // convicted and removed, or never a key of it: nothing is ours to record
             one_vault::clear_removal_grounds(&self.data_dir, ledger_id);
             self.removal_settled(ledger_id);
@@ -1137,7 +1118,18 @@ impl super::Node {
         }
         let chain = self.chain();
         let height = chain.height().ok()?;
-        let (history, state) = match self.removal_base(ledger_id).await {
+        let passing = match &over {
+            Some(u) if of_the_vault_there => {
+                self.removal_passing_over(ledger_id, &live, &grounds, u, height).await
+            }
+            _ => Ok(None),
+        };
+        let base = match passing {
+            Ok(Some(base)) => Ok(base),
+            Ok(None) => self.removal_base(ledger_id, None).await,
+            Err(e) => Err(e),
+        };
+        let (history, state) = match base {
             Ok(base) => base,
             Err(e) => {
                 tracing::warn!("grounds for a removal on {short}…, not recording yet: {e}");
@@ -1194,6 +1186,32 @@ impl super::Node {
         }
     }
 
+    /// The ledger a removal that passes over `unsent` extends, when `grounds` ask for the removal
+    /// of its operator there (§5). `live` is the ledger at our copy's tip: what the operator
+    /// recorded on the records passed over says when it was last heard, and how long its quorum
+    /// runs.
+    async fn removal_passing_over(
+        &self,
+        ledger_id: &str,
+        live: &LedgerState,
+        grounds: &RemovalGrounds,
+        unsent: &super::unsent::Unsent,
+        height: u32,
+    ) -> Result<Option<(Vec<SignedLedgerUpdate>, LedgerState)>, String> {
+        let (history, state) = self.removal_base(ledger_id, Some(unsent)).await?;
+        let terms = removal_terms(&state, grounds, &held_proofs(&grounds.proofs), height);
+        let asked = match terms.reason {
+            Some(2) => {
+                let operator = state.seated_operator().ok_or("the ledger has no operator")?;
+                let last = super::unsent::last_signed_height(&self.handler, ledger_id, &operator);
+                height >= last + deposits_core::onevault::INACTIVITY_BLOCKS
+            }
+            Some(3) => live.quorum_expiry.is_none_or(|e| height >= e),
+            reason => reason.is_some(),
+        };
+        Ok(asked.then_some((history, state)))
+    }
+
     /// The watch's step (§5 reasons 2 and 3, §10): every ledger we hold a vault key of whose
     /// operator sits and has recorded nothing for the inactivity period, or let its quorum
     /// expire, becomes grounds for a removal, recorded in the turn order of any removal.
@@ -1203,7 +1221,7 @@ impl super::Node {
         let Ok(height) = self.chain().height() else {
             return Vec::new();
         };
-        let candidates: Vec<(String, bool, bool)> = {
+        let candidates: Vec<(String, bool, bool, bool)> = {
             let ledgers = self.handler.ledgers.lock().unwrap();
             ledgers
                 .iter()
@@ -1215,19 +1233,29 @@ impl super::Node {
                         || s.vacant.is_some()
                         || s.seated.is_some()
                         || self.is_me(&s.operator_key)
-                        || self.vault_key_in(s).is_none()
                     {
                         return None;
                     }
                     let inactive =
                         height >= s.last_height + deposits_core::onevault::INACTIVITY_BLOCKS;
                     let expired = s.quorum_expiry.is_some_and(|e| height >= e);
-                    (inactive || expired).then(|| (id.clone(), inactive, expired))
+                    let key = self.vault_key_in(s).is_some();
+                    (inactive || expired).then(|| (id.clone(), inactive, expired, key))
                 })
                 .collect()
         };
         let mut noted = Vec::new();
-        for (id, inactive, expired) in candidates {
+        for (id, inactive, expired, key) in candidates {
+            // ours too: a key of the vault on chain that a rotation never sent leaves out
+            let there = || {
+                super::unsent::unsent_in(&self.handler, &id, None)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|u| u.keys.iter().any(|k| self.is_me(k)))
+            };
+            if !key && !there() {
+                continue;
+            }
             let held = one_vault::removal_grounds(&self.data_dir, &id);
             let seq = (self.handler.ledgers.lock().unwrap().get(&id))
                 .map_or(0, |a| a.read().unwrap().state.sequence);
@@ -1246,6 +1274,7 @@ impl super::Node {
 
     /// What a key of a vault does on its own, one pass: the main loop's periodic step.
     pub(crate) async fn drive_vault_duties(self: &std::sync::Arc<Self>) {
+        self.settle_by_chain().await;
         self.drive_removals().await;
         self.drive_seats().await;
         self.drive_first_rotations().await;

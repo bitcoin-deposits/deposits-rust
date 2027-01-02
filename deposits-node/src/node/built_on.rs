@@ -362,11 +362,16 @@ pub(crate) fn double_proofs(
 
 /// The sequence nothing steps a ledger back below: the record that made its vault, or seated
 /// its operator (DEP-06 "It is never below the record that made the ledger's current vault or
-/// the `OperatorSeat` that seated its operator").
-pub(crate) fn record_floor(history: &[SignedLedgerUpdate]) -> u64 {
+/// the `OperatorSeat` that seated its operator"). The current vault is the one on chain: the
+/// records from `unsent` on, whose moves were never sent, made none ([`super::unsent`]).
+pub(crate) fn record_floor(
+    history: &[SignedLedgerUpdate],
+    unsent: Option<&super::unsent::Unsent>,
+) -> u64 {
     history
         .iter()
         .rev()
+        .filter(|u| unsent.is_none_or(|v| u.sequence_number < v.seq))
         .find(|u| {
             matches!(
                 LedgerOperation::tlv_decode(&u.message),
@@ -554,18 +559,20 @@ fn delivered_past(
 
 /// [`View`] of `ledger_id` by what this node holds now: its copy, what is beside it
 /// ([`keep_beside`]), and what the relays delivered. `took`: the lowest sequence of a faulty
-/// update, shown by a proof, that our copy took.
+/// update, shown by a proof, that our copy took. `over`: the records a removal passes over, for
+/// their moves were never sent; it then extends the update before them, at most.
 pub(crate) fn view(
     handler: &crate::handler::DepositsHandler,
     ledger_id: &str,
     took: Option<u64>,
+    over: Option<&super::unsent::Unsent>,
 ) -> Result<View, String> {
     let arc = (handler.ledgers.lock().unwrap().get(ledger_id).cloned())
         .ok_or("ledger not locally held")?;
     let (tip, floor, live_from): (u64, u64, Vec<SignedLedgerUpdate>) = {
         let l = arc.read().unwrap();
         let tip = l.history.last().map_or(0, |u| u.sequence_number);
-        (tip, record_floor(&l.history), l.history.clone())
+        (tip, record_floor(&l.history, over), l.history.clone())
     };
     let held_tip = super::one_vault::removal_grounds(handler.node_dir(), ledger_id)
         .map_or(tip, |g| g.held_tip.min(tip));
@@ -578,11 +585,16 @@ pub(crate) fn view(
         .into_iter()
         .filter(|n| *n > floor)
         .min();
+    let passing = |low: u64, high: u64| match over {
+        Some(u) => (low.min(u.seq - 1), high.min(u.seq - 1)),
+        None => (low, high),
+    };
     let Some(n) = twice_at else {
         let (low, high) = match took {
             Some(f) if f <= tip => (f - 1, f - 1),
             _ => (held_tip, tip),
         };
+        let (low, high) = passing(low, high);
         return Ok(View {
             floor,
             tip,
@@ -619,6 +631,7 @@ pub(crate) fn view(
         high = f - 1;
         low = low.min(high);
     }
+    let (low, high) = passing(low, high);
     Ok(View {
         floor,
         tip,
@@ -681,16 +694,20 @@ pub(crate) fn branch_to(
 ) -> Result<(Vec<SignedLedgerUpdate>, LedgerState), String> {
     let arc = (handler.ledgers.lock().unwrap().get(ledger_id).cloned())
         .ok_or("ledger not locally held")?;
-    let (own, floor, operator): (std::collections::HashMap<[u8; 32], u64>, u64, _) = {
+    let (own, history, operator): (std::collections::HashMap<[u8; 32], u64>, Vec<_>, _) = {
         let l = arc.read().unwrap();
         (
             (l.history.iter())
                 .map(|u| (u.chain_hash(), u.sequence_number))
                 .collect(),
-            record_floor(&l.history),
+            l.history.clone(),
             l.state.seated_operator(),
         )
     };
+    // §4, §5: below the vault on chain, never; what the removal passes over above it, our
+    // caller holds to our chain
+    let unsent = super::unsent::unsent_in(handler, ledger_id, Some(removal)).ok().flatten();
+    let floor = record_floor(&history, unsent.as_ref().filter(|u| u.seq >= removal.sequence_number));
     let mut pool = beside(handler.node_dir(), ledger_id);
     if let Some(operator) = operator {
         // from the floor: the branch may leave our copy anywhere above it
@@ -780,11 +797,13 @@ impl super::Node {
         &self,
         ledger_id: &str,
         took: Option<u64>,
+        over: Option<&super::unsent::Unsent>,
     ) -> Result<View, String> {
         let mut read: std::collections::BTreeSet<u64> = Default::default();
         loop {
             let (handler, id) = (std::sync::Arc::clone(&self.handler), ledger_id.to_string());
-            let v = tokio::task::spawn_blocking(move || view(&handler, &id, took))
+            let passed = over.cloned();
+            let v = tokio::task::spawn_blocking(move || view(&handler, &id, took, passed.as_ref()))
                 .await
                 .map_err(|e| e.to_string())??;
             if v.standing.is_none() {
@@ -828,8 +847,9 @@ impl super::Node {
         seq: u64,
         hash: [u8; 32],
         took: Option<u64>,
+        over: Option<&super::unsent::Unsent>,
     ) -> Result<(), String> {
-        let v = self.view_with_relays(ledger_id, took).await?;
+        let v = self.view_with_relays(ledger_id, took, over).await?;
         if let Some(s) = v.standing.as_ref().filter(|s| !s.double.is_empty()) {
             self.note_double(ledger_id, &s.double);
         }

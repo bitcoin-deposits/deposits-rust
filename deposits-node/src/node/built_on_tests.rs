@@ -245,7 +245,7 @@ async fn a_node_finds_what_stands_by_all_it_holds() {
     let b = on(&on(&w.good, &w.op, 8, &second), &w.op, 9, &second);
     let (an, bn) = (a.updates[w.n as usize].clone(), b.updates[w.n as usize].clone());
     let (node, id) = member(&w, &a).await;
-    let view = || built_on::view(&node.node.handler, &id, None).unwrap();
+    let view = || built_on::view(&node.node.handler, &id, None, None).unwrap();
     // no proof: the tip
     let v = view();
     assert_eq!((v.low, v.high, v.standing.is_some()), (w.n + 2, w.n + 2, false));
@@ -290,7 +290,7 @@ async fn a_copy_on_the_other_version_takes_the_standing_branch() {
         let (node, id) = member(&w, copy).await;
         held(&node, &id, &w.proof(&a.updates[w.n as usize], &tip(&spare)));
         built_on::keep_beside(&node.node.data_dir, &id, a.updates[w.n as usize..].to_vec());
-        let v = built_on::view(&node.node.handler, &id, None).unwrap();
+        let v = built_on::view(&node.node.handler, &id, None, None).unwrap();
         assert_eq!((v.low, v.high, v.off_at), (w.n + 2, w.n + 2, w.n));
         assert!(v.anchor(w.n - 1, &w.good.tip()).is_err());
         assert!(v.anchor(w.n, &tip(&spare).chain_hash()).is_err());
@@ -306,7 +306,7 @@ async fn a_copy_on_the_other_version_takes_the_standing_branch() {
             assert!(kept.iter().any(|u| u.chain_hash() == spare.tip()), "the draft it left");
         }
         // and it is on the branch now
-        let v = built_on::view(&node.node.handler, &id, None).unwrap();
+        let v = built_on::view(&node.node.handler, &id, None, None).unwrap();
         assert_eq!((v.low, v.high, v.off_at), (w.n + 2, w.n + 2, w.n + 3));
         built_on::forget(&node.node.data_dir, &id);
     }
@@ -359,7 +359,7 @@ async fn nothing_steps_back_below_the_vaults_record_or_for_an_update_no_copy_too
     let w = world().await;
     let both = [&w.m[0], &w.m[1]];
     let done = on(&on(&w.good, &w.op, 3, &both), &w.op, 4, &both);
-    let begin = built_on::record_floor(&done.updates);
+    let begin = built_on::record_floor(&done.updates, None);
     assert!(matches!(
         done.ops()[begin as usize],
         LedgerOperation::QuorumBegin { .. }
@@ -368,7 +368,7 @@ async fn nothing_steps_back_below_the_vaults_record_or_for_an_update_no_copy_too
     // two updates at the sequence of the vault's record, or below it
     for at in [begin, begin - 1] {
         built_on::note_signed_twice_at(&node.node.data_dir, &id, at);
-        let v = built_on::view(&node.node.handler, &id, None).unwrap();
+        let v = built_on::view(&node.node.handler, &id, None, None).unwrap();
         assert_eq!((v.floor, v.low, v.high), (begin, w.n + 1, w.n + 1), "at {at}");
         assert!(v.standing.is_none());
         assert!(v.anchor(begin - 1, &[0; 32]).is_err());
@@ -376,7 +376,7 @@ async fn nothing_steps_back_below_the_vaults_record_or_for_an_update_no_copy_too
     // a removal makes the vault anew: the floor is its sequence
     let mut removed = done.clone();
     removed.push(&w.m[0], super::vault_keys_tests::removal(), H, &[]);
-    assert_eq!(built_on::record_floor(&removed.updates), w.n + 2);
+    assert_eq!(built_on::record_floor(&removed.updates, None), w.n + 2);
     // and taking one drops what was held beside the ledger
     built_on::keep_beside(&node.node.data_dir, &id, [tip(&on(&w.good, &w.op, 9, &[]))]);
     assert_eq!(built_on::beside(&node.node.data_dir, &id).len(), 1);
@@ -392,10 +392,10 @@ async fn nothing_steps_back_below_the_vaults_record_or_for_an_update_no_copy_too
     let hex_of = |u: &SignedLedgerUpdate| hex::encode(u.tlv_encode());
     assert!(!built_on::took_fault(&node.node.handler, &id, &hex_of(&stray)));
     assert!(built_on::took_fault(&node.node.handler, &id, &hex_of(&done.updates[w.n as usize])));
-    let v = built_on::view(&node.node.handler, &id, None).unwrap();
+    let v = built_on::view(&node.node.handler, &id, None, None).unwrap();
     assert_eq!((v.low, v.high), (w.n + 1, w.n + 1), "the tip");
     // one the copy did take ends the ledger before it
-    let v = built_on::view(&node.node.handler, &id, Some(w.n)).unwrap();
+    let v = built_on::view(&node.node.handler, &id, Some(w.n), None).unwrap();
     assert_eq!((v.low, v.high), (w.n - 1, w.n - 1));
 }
 

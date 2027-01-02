@@ -1306,6 +1306,10 @@ impl Node {
                     );
                     return Err(Error::Protocol(format!("not replacing our replica: {why}")));
                 }
+                // DEP-23 §4: nor does a removal replace the record of a vault our chain shows
+                if let Err(why) = super::one_vault::chain_may_replace(&self.handler, ledger_id, &filtered) {
+                    return Err(Error::Protocol(format!("not replacing our replica: {why}")));
+                }
             }
 
             let export = LedgerExport::new(

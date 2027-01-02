@@ -912,6 +912,14 @@ impl DepositsHandler {
     }
 
     /// Whether `k` is this node's key, in either form (DEP-02 "Keys are compared by x").
+    /// The chain this node's ledgers keep their vaults on, as `Node::chain` gives it.
+    pub(crate) fn vault_chain(&self) -> Arc<dyn crate::vault_chain::Chain> {
+        Arc::new(crate::vault_chain::BitcoinChain::new(
+            self.wallet.network(),
+            self.wallet.chain_backend(),
+        ))
+    }
+
     pub fn is_me(&self, k: &PublicKey) -> bool {
         deposits_core::acceptance::same_party(k, &self.our_node_id)
     }

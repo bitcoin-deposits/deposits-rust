@@ -215,7 +215,7 @@ impl LedgerActor {
             match crate::node::one_vault::judge_vault_record(&self.handler, &self.ledger_id, &update)
             {
                 Ok(Some((history, state))) => {
-                    let replaced_from = {
+                    let (replaced_from, dropped) = {
                         let mut l = self.ledger.write().unwrap();
                         // where the replica it makes leaves the one we held: the record's
                         // sequence, or lower when it stands on a branch we had not taken
@@ -228,6 +228,10 @@ impl LedgerActor {
                         if l.verified_checkpoint.as_ref().is_some_and(|cp| cp.seq >= from) {
                             l.verified_checkpoint = None;
                         }
+                        let dropped: Vec<_> = (l.history.iter())
+                            .filter(|u| u.sequence_number >= from)
+                            .cloned()
+                            .collect();
                         l.history = history;
                         l.state = state;
                         l.pre_quorum_begin = None;
@@ -240,8 +244,10 @@ impl LedgerActor {
                         } else {
                             deposits_core::ledger::LedgerRole::Partner
                         };
-                        from
+                        (from, dropped)
                     };
+                    // §4: a vault record among them may yet be the ledger's, by its move
+                    crate::node::unsent::note_taken(self.handler.node_dir(), &self.ledger_id, &dropped);
                     // the chain on disk is replaced from there on
                     self.handler.replica_replaced_from(&self.ledger_id, replaced_from);
                     if let Err(e) = self.handler.persist_ledger_to_disk(&self.ledger_id) {

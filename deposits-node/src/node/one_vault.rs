@@ -96,6 +96,16 @@ pub fn record_rungs(op: &LedgerOperation) -> Vec<[u8; 32]> {
     vault_record(op).map(|r| r.rungs).unwrap_or_default()
 }
 
+/// The outputs that may hold the vault `op` made: that of each rung it names.
+pub(crate) fn vault_outputs(op: &LedgerOperation) -> Vec<Outpoint> {
+    vault_record(op)
+        .map(|r| {
+            let vout = r.new_outpoint_vout;
+            r.rungs.iter().map(|txid| Outpoint { txid: *txid, vout }).collect()
+        })
+        .unwrap_or_default()
+}
+
 /// The newest update of `history` that made a vault: a `QuorumBegin` or a `QuorumRemoval`.
 pub fn latest_vault_record(
     history: &[SignedLedgerUpdate],
@@ -1090,10 +1100,64 @@ pub fn judge_vault_record(
     let mut next = state;
     next.apply_update_in_place(update)
         .map_err(|e| format!("it does not conform: {e}"))?;
+    // §4, §5: a removal goes against the vault that is on chain. Final as it is, one that
+    // passes over the record of another vault stands only where that record's move was not sent.
+    let dropped: Vec<SignedLedgerUpdate> = {
+        let kept: std::collections::HashSet<[u8; 32]> =
+            history.iter().map(|u| u.chain_hash()).collect();
+        let l = arc.read().unwrap();
+        let first = history.first().map_or(0, |u| u.sequence_number);
+        (l.history.iter())
+            .filter(|u| u.sequence_number >= first && !kept.contains(&u.chain_hash()))
+            .cloned()
+            .collect()
+    };
+    if let Err(e) = super::unsent::may_pass_over(handler, ledger_id, update, &dropped) {
+        super::unsent::note_refused(handler.node_dir(), ledger_id, update, &dropped);
+        return Err(e);
+    }
     Ok(Some((
         history.into_iter().chain([update.clone()]).collect(),
         next,
     )))
+}
+
+/// Whether `chain`, a whole chain of `ledger_id` read from the relays, may take our copy's place
+/// where a `QuorumRemoval` leads it off ours: as [`judge_vault_record`] asks of the removal.
+pub(crate) fn chain_may_replace(
+    handler: &crate::handler::DepositsHandler,
+    ledger_id: &str,
+    chain: &[SignedLedgerUpdate],
+) -> Result<(), String> {
+    let kept: std::collections::HashSet<[u8; 32]> = chain.iter().map(|u| u.chain_hash()).collect();
+    let (ours, dropped) = {
+        let ledgers = handler.ledgers.lock().unwrap();
+        let arc = ledgers.get(ledger_id).ok_or("ledger not locally held")?;
+        let l = arc.read().unwrap();
+        if !l.state.is_one_vault() {
+            return Ok(());
+        }
+        let ours: std::collections::HashSet<[u8; 32]> =
+            l.history.iter().map(|u| u.chain_hash()).collect();
+        let dropped: Vec<SignedLedgerUpdate> =
+            l.history.iter().filter(|u| !kept.contains(&u.chain_hash())).cloned().collect();
+        (ours, dropped)
+    };
+    let Some(from) = dropped.first().map(|u| u.sequence_number) else {
+        return Ok(());
+    };
+    let removal = (chain.iter())
+        .filter(|u| u.sequence_number >= from && !ours.contains(&u.chain_hash()))
+        .find(|u| {
+            matches!(
+                LedgerOperation::tlv_decode(&u.message),
+                Ok(LedgerOperation::QuorumRemoval { .. })
+            )
+        });
+    match removal {
+        Some(u) => super::unsent::may_pass_over(handler, ledger_id, u, &dropped),
+        None => Ok(()),
+    }
 }
 
 /// Where a succession stands (DEP-23 §8.1 to §8.3), on our own chain and replica.
@@ -1464,41 +1528,15 @@ impl super::Node {
                 let _ = removal_proofs;
                 // §5 check 3, a signer's part: we say an operator is absent only of a replica
                 // we hold whole. The heights are the fold's to check.
+                // And a removal passes over the record of a vault only when, on our chain too, no
+                // rung of its move was sent ([`super::unsent`]).
+                let passes = self.passed_over_by(ledger_id, fields.sequence_number)?;
                 if *vacate_reason == Some(2) {
-                    let live_tip = self
-                        .handler
-                        .ledgers
-                        .lock()
-                        .unwrap()
-                        .get(ledger_id)
-                        .map(|a| a.read().unwrap().next_sequence());
-                    if live_tip != Some(fields.sequence_number)
-                        || self.stale_joined_ledgers.lock().unwrap().contains(ledger_id)
-                    {
-                        return Err(
-                            "our replica is not current: we do not attest its operator absent"
-                                .into(),
-                        );
-                    }
-                    // §10: and only when the relays show its ledger whole, asked by its name.
-                    let operator = state
-                        .seated_operator()
-                        .ok_or("the ledger has no operator to attest absent")?;
-                    let read = tokio::time::timeout(
-                        ABSENCE_READ,
-                        crate::nostr::updates_at_seq_by(
-                            self.nostr.fetch_client(),
-                            ledger_id,
-                            fields.sequence_number,
-                            Some(operator.x_only_public_key().0),
-                            2_000,
-                            32 << 20,
-                        ),
-                    )
-                    .await
-                    .map_err(|_| "it took too long".to_string())
-                    .and_then(|r| r.map_err(|e| e.to_string()));
-                    absence_read(read, &operator, state.chain_tip_hash)?;
+                    self.check_absent(ledger_id, &state, passes.as_ref(), fields.block_height)
+                        .await?;
+                }
+                if *vacate_reason == Some(3) && passes.is_some() {
+                    self.check_expired_there(ledger_id, fields.block_height)?;
                 }
                 let ladder = check_removal_move(
                     &*chain,
@@ -1518,6 +1556,10 @@ impl super::Node {
                         &recorder,
                         splice_witnesses,
                     )?;
+                }
+                // §4: signed, it binds us: nothing more on the branch it passes over
+                if let Some(u) = &passes {
+                    super::unsent::note_signed(&self.data_dir, ledger_id, u);
                 }
             }
             LedgerOperation::OperatorSeat {
@@ -1568,6 +1610,98 @@ impl super::Node {
 }
 
 impl super::Node {
+    /// What a removal at `seq` passes over: the unsent vault records of our copy from `seq` on,
+    /// by our own chain. `None` when it passes over no vault record; an error when it passes
+    /// over one that counts.
+    pub(crate) fn passed_over_by(
+        &self,
+        ledger_id: &str,
+        seq: u64,
+    ) -> Result<Option<super::unsent::Unsent>, String> {
+        let newest = (self.handler.ledgers.lock().unwrap().get(ledger_id))
+            .and_then(|a| latest_vault_record(&a.read().unwrap().history).map(|(u, _)| u.sequence_number));
+        if newest.is_none_or(|n| n < seq) {
+            return Ok(None);
+        }
+        match super::unsent::unsent_in(&self.handler, ledger_id, None)? {
+            Some(u) if u.seq >= seq => Ok(Some(u)),
+            _ => Err(format!(
+                "it is below the record that made the ledger's vault (seq {}), whose move our \
+                 chain does not show unsent",
+                newest.unwrap_or(0)
+            )),
+        }
+    }
+
+    /// §5 check 3, §10: we say the operator of `ledger_id` is absent at `height` only of a copy
+    /// the relays show whole, asked by the operator's name. `state` is the ledger at the update
+    /// the removal extends, which is our copy's tip, or the update before `passes`, the records
+    /// of moves never sent: then the operator was silent for the period since the newest update
+    /// we know of it, the ones it recorded there included.
+    pub(crate) async fn check_absent(
+        &self,
+        ledger_id: &str,
+        state: &LedgerState,
+        passes: Option<&super::unsent::Unsent>,
+        height: u32,
+    ) -> Result<(), String> {
+        let operator = state
+            .seated_operator()
+            .ok_or("the ledger has no operator to attest absent")?;
+        let (next, tip) = (self.handler.ledgers.lock().unwrap().get(ledger_id))
+            .map(|a| {
+                let l = a.read().unwrap();
+                (l.next_sequence(), l.state.chain_tip_hash)
+            })
+            .ok_or("ledger not locally held")?;
+        if passes.is_none() && next != state.sequence + 1 {
+            return Err(format!(
+                "our copy runs past seq {}: we do not attest its operator absent",
+                state.sequence
+            ));
+        }
+        if self.stale_joined_ledgers.lock().unwrap().contains(ledger_id) {
+            return Err("our replica is not current: we do not attest its operator absent".into());
+        }
+        if passes.is_some() {
+            let last = super::unsent::last_signed_height(&self.handler, ledger_id, &operator);
+            if height < last + deposits_core::onevault::INACTIVITY_BLOCKS {
+                return Err(format!(
+                    "the operator recorded at height {last}, on a record the removal passes over: \
+                     it is not absent for the period at {height}"
+                ));
+            }
+        }
+        let read = tokio::time::timeout(
+            ABSENCE_READ,
+            crate::nostr::updates_at_seq_by(
+                self.nostr.fetch_client(),
+                ledger_id,
+                next,
+                Some(operator.x_only_public_key().0),
+                2_000,
+                32 << 20,
+            ),
+        )
+        .await
+        .map_err(|_| "it took too long".to_string())
+        .and_then(|r| r.map_err(|e| e.to_string()));
+        absence_read(read, &operator, tip)
+    }
+
+    /// §5 check 4, of a removal that passes over records of moves never sent: the quorum the
+    /// operator declared there has lapsed too at `height`, or it still operates within a term.
+    pub(crate) fn check_expired_there(&self, ledger_id: &str, height: u32) -> Result<(), String> {
+        let expiry = (self.handler.ledgers.lock().unwrap().get(ledger_id))
+            .and_then(|a| a.read().unwrap().state.quorum_expiry);
+        match expiry {
+            Some(e) if e > height => Err(format!(
+                "the quorum its operator declared since runs to height {e}: it has not lapsed"
+            )),
+            _ => Ok(()),
+        }
+    }
+
     /// DEP-23 §5 check 1 and DEP-06 §Acting on a proof, for a `QuorumRemoval` we are asked to
     /// sign: judge the proofs it carries as we would any proof we receive, the lowest
     /// sequence first, and keep what they show; then hold the removal to the update it may
@@ -1628,7 +1762,7 @@ impl super::Node {
         op: &LedgerOperation,
     ) -> Result<(), String> {
         use deposits_core::fraud::{FraudBroadcast, FraudEvidence, FraudProof};
-        let LedgerOperation::QuorumRemoval { removal_proofs, .. } = op else {
+        let LedgerOperation::QuorumRemoval { removal_proofs, vacate_reason, .. } = op else {
             return Ok(());
         };
         let anchor = fields.sequence_number.saturating_sub(1);
@@ -1656,7 +1790,7 @@ impl super::Node {
                 let mut verdict = self.verify_fraud_grounds(&broadcast, anchor).await;
                 if twice && verdict.is_err() {
                     // one of its updates may follow a branch the relays hold and we do not
-                    self.view_with_relays(ledger_id, None).await?;
+                    self.view_with_relays(ledger_id, None, None).await?;
                     verdict = self.verify_fraud_grounds(&broadcast, anchor).await;
                 }
                 verdict.map_err(|e| format!("a removal's {kind} proof does not verify: {e}"))?;
@@ -1681,7 +1815,13 @@ impl super::Node {
         }
         // after its proofs are judged: judging one fetches the ledgers it names
         self.removal_not_early(op, fields.block_height).await?;
-        self.settle_removal_anchor(ledger_id, anchor, fields.previous_hash, took)
+        // a removal of the operator goes against the vault on chain: it may pass over records
+        // whose moves were never sent, by our own chain
+        let over = match vacate_reason {
+            Some(_) => self.passed_over_by(ledger_id, fields.sequence_number)?,
+            None => None,
+        };
+        self.settle_removal_anchor(ledger_id, anchor, fields.previous_hash, took, over.as_ref())
             .await
     }
 }

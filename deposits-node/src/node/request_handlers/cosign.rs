@@ -403,6 +403,12 @@ impl Node {
                         )),
                     );
                 }
+                // §4: nor on the branch of a record that a removal we signed passes over.
+                if vault_record_request(&request.params).is_none() {
+                    if let Some(why) = crate::node::unsent::bound(&self.data_dir, &request.ledger_id) {
+                        return (false, None, Some(format!("Ledger {}...: {why}", &request.ledger_id[..16.min(request.ledger_id.len())])));
+                    }
+                }
                 let local_seq = ledger.next_sequence();
                 if local_seq < sequence_number {
                     // Release locks before attempting recovery

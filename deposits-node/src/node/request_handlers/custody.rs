@@ -46,6 +46,13 @@ impl Node {
             _ => return refuse("the record is neither a QuorumBegin nor a QuorumRemoval".into()),
         };
 
+        // §4: a key that signed a removal signs no sibling for the same vault
+        if !removal {
+            if let Some(why) = crate::node::unsent::bound(&self.data_dir, &request.ledger_id) {
+                return refuse(why);
+            }
+        }
+
         // Our replica as it stood before the record. A removal extends the ledger's last
         // conforming update (DEP-23 §5), which may lie below our tip: what we hold from its
         // sequence on is then no part of what we judge.

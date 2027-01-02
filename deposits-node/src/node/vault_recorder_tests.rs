@@ -30,7 +30,7 @@ pub(super) struct World {
     pub id: String,
 }
 
-fn on(c: &Chain, by: &Keypair, seed: u8, height: u32, cosigners: &[&Keypair]) -> Chain {
+pub(super) fn on(c: &Chain, by: &Keypair, seed: u8, height: u32, cosigners: &[&Keypair]) -> Chain {
     let mut c = c.clone();
     let op = state(&c).fill_balance_commitments_at(open(seed), height);
     c.push(by, op, height, cosigners);
@@ -121,12 +121,12 @@ async fn world_with(col: u64, held: u64) -> World {
 }
 
 impl World {
-    fn nodes(&self) -> Vec<&TestNode> {
+    pub(super) fn nodes(&self) -> Vec<&TestNode> {
         self.m.iter().collect()
     }
 
     /// Wait until every node's copy ends on `tip`.
-    async fn all_hold(&self, tip: [u8; 32]) -> bool {
+    pub(super) async fn all_hold(&self, tip: [u8; 32]) -> bool {
         for _ in 0..200 {
             if (self.m.iter()).all(|n| n.ledger(&self.id).state.chain_tip_hash == tip) {
                 return true;
@@ -137,12 +137,12 @@ impl World {
     }
 
     /// The vault `good` names, on the chain.
-    fn vault(&self) -> bitcoin::OutPoint {
+    pub(super) fn vault(&self) -> bitcoin::OutPoint {
         super::carried::current_vault(&self.good.updates).expect("a vault").0
     }
 }
 
-fn removal(u: &SignedLedgerUpdate) -> (Option<u8>, Option<u32>, Vec<bitcoin::secp256k1::PublicKey>) {
+pub(super) fn removal(u: &SignedLedgerUpdate) -> (Option<u8>, Option<u32>, Vec<bitcoin::secp256k1::PublicKey>) {
     match LedgerOperation::tlv_decode(&u.message).unwrap() {
         LedgerOperation::QuorumRemoval { vacate_reason, vacate_height, removed_keys, .. } => {
             (vacate_reason, vacate_height, removed_keys)
@@ -478,7 +478,7 @@ async fn a_removal_that_cannot_pay_its_way_takes_the_splice_in_its_recorder_name
     assert_eq!(me.node.note_absent_operators(), vec![w.id.clone()]);
     w.net.mine(10, &w.nodes());
     assert!(me.node.drive_removal(&w.id).await.is_none(), "nothing pays the fee: not recorded");
-    let (history, base) = me.node.removal_base(&w.id).await.unwrap();
+    let (history, base) = me.node.removal_base(&w.id, None).await.unwrap();
     let grounds = one_vault::removal_grounds(&me.node.data_dir, &w.id).expect("grounds");
     let terms = super::vault_recorder::removal_terms(&base, &grounds, &[], chain.height().unwrap());
     let e = me.node.record_removal(&w.id, &history, &base, &terms).await.unwrap_err();
@@ -569,7 +569,7 @@ async fn the_keys_sign_a_removal_with_a_splice_in_only_when_its_recorder_signed_
 
     for fault in [SpliceFault::Withheld, SpliceFault::Forged] {
         splice_faults().lock().unwrap().insert(me.node.data_dir.clone(), fault);
-        let (history, base) = me.node.removal_base(&w.id).await.unwrap();
+        let (history, base) = me.node.removal_base(&w.id, None).await.unwrap();
         let grounds = one_vault::removal_grounds(&me.node.data_dir, &w.id).expect("grounds");
         let terms =
             super::vault_recorder::removal_terms(&base, &grounds, &[], chain.height().unwrap());
@@ -690,7 +690,7 @@ async fn a_splice_in_is_asked_for_the_policy_depth_before_a_record_names_it() {
         }
     };
     let attempt = || async {
-        let (history, base) = me.node.removal_base(&w.id).await.unwrap();
+        let (history, base) = me.node.removal_base(&w.id, None).await.unwrap();
         let grounds = one_vault::removal_grounds(&me.node.data_dir, &w.id).expect("grounds");
         let terms =
             super::vault_recorder::removal_terms(&base, &grounds, &[], chain.height().unwrap());

@@ -508,7 +508,7 @@ impl Node {
     /// of the one version that was built on, or the update before the fault when none or two
     /// were. What the relays hold beyond that is read when a removal is to be signed.
     pub(crate) fn equivocation_last_valid_seq(&self, ledger_id: &str, seq: u64, tip: u64) -> u64 {
-        match super::built_on::view(&self.handler, ledger_id, None) {
+        match super::built_on::view(&self.handler, ledger_id, None, None) {
             Ok(v) => v.high,
             Err(e) => {
                 tracing::debug!(

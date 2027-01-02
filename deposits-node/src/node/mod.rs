@@ -1021,6 +1021,9 @@ pub(crate) mod built_on;
 #[cfg(test)]
 mod built_on_tests;
 pub mod one_vault;
+pub(crate) mod unsent;
+#[cfg(test)]
+mod unsent_rotation_tests;
 pub(crate) mod vault_opening;
 pub(crate) mod vault_recorder;
 pub(crate) mod vault_rotation;
