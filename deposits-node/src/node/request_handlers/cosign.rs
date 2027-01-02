@@ -662,6 +662,10 @@ impl Node {
                 Some("Cosign refused: a recorder is named for what is no vault record".into()),
             );
         }
+        let asked_for = LedgerOperation::tlv_decode(fields.message).ok();
+        if let Some(why) = self.vault_taken_refusal(&request.ledger_id, asked_for.as_ref()) {
+            return (false, None, Some(why));
+        }
         if let Some(op) = &vault_record {
             let recorder = request
                 .params
@@ -1527,6 +1531,10 @@ impl Node {
         );
         if let Some(f) = self.chain_fault_known().filter(|f| f.cosign_too) {
             return (false, None, Some(format!("not yet: {}", f.why)));
+        }
+
+        if let Some(why) = self.vault_taken_refusal(&request.ledger_id, None) {
+            return (false, None, Some(why));
         }
 
         // Refuse to co-sign if the ledger is in a disputed state.

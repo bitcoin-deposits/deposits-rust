@@ -288,6 +288,9 @@ impl Node {
                 .unwrap_or([0; 32])
         };
         let operation = build(tip)?;
+        if let Some(why) = self.vault_taken_refusal(ledger_id, Some(&operation)) {
+            return Err(Error::Protocol(why));
+        }
         // The offers we signed outlive the quorum that would have opened their deposits: no member
         // is seated that takes less than we promise credits under.
         if let deposits_core::messages::LedgerOperation::QuorumAddMember {

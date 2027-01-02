@@ -2087,6 +2087,8 @@ impl Node {
                     });
                 }
 
+                self.start_vaults_taken_watch();
+
                 // Withdraw expiry disputes whose quorum came back. Its
                 // confiscation check pages the ledger's history from the relay,
                 // which on a deep ledger outlasts the 10 s cap on the periodic

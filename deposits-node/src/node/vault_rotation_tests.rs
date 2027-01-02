@@ -26,14 +26,14 @@ const HELD: u64 = 5_000_000;
 /// Five nodes that are the keys of one vault (`keys[..3]` its members, `keys[3..]` its
 /// standbys) and a sixth that is none (`fresh`), each with the ledger it declared when it
 /// joined; and the ledger they serve, two cosigned updates past its `QuorumBegin`.
-struct World {
-    net: TestNet,
-    keys: Vec<TestNode>,
+pub(super) struct World {
+    pub net: TestNet,
+    pub keys: Vec<TestNode>,
     fresh: TestNode,
     /// Every node's declared ledger, by its key.
     own: Vec<(PublicKey, String)>,
-    good: Chain,
-    id: String,
+    pub good: Chain,
+    pub id: String,
 }
 
 fn staged(c: &Chain, by: &Keypair, m: &Keypair, lid: &str, role: u8) -> LedgerOperation {
@@ -45,7 +45,7 @@ fn staged(c: &Chain, by: &Keypair, m: &Keypair, lid: &str, role: u8) -> LedgerOp
     op
 }
 
-async fn world() -> World {
+pub(super) async fn world() -> World {
     world_where(None).await
 }
 
@@ -118,7 +118,7 @@ async fn world_where(leaving: Option<(u64, Vec<u8>)>) -> World {
 }
 
 impl World {
-    fn nodes(&self) -> Vec<&TestNode> {
+    pub fn nodes(&self) -> Vec<&TestNode> {
         self.keys.iter().chain(std::iter::once(&self.fresh)).collect()
     }
 
@@ -144,7 +144,7 @@ impl World {
 
     /// The quorum lapses, a key records the operator's removal, its move confirms, and the
     /// first key a round draws takes the seat. Returns that key's node.
-    async fn seated(&self) -> &TestNode {
+    pub async fn seated(&self) -> &TestNode {
         let me = &self.keys[0];
         self.net.mine(EXPIRY - H + 1, &self.nodes());
         me.node.note_absent_operators();
@@ -420,7 +420,7 @@ async fn the_seated_key_stages_a_quorum_rotates_with_its_collateral_and_operates
 /// test above does not: `winner` stages three members (one new to the vault) and two
 /// standbys, splices in 200000 sats, `collateral` msats of them as collateral (`None`: all),
 /// and rotates once the notice has run. Returns the members and standbys it seated.
-async fn rotate_first<'a>(
+pub(super) async fn rotate_first<'a>(
     w: &'a World,
     winner: &TestNode,
     collateral: Option<u64>,

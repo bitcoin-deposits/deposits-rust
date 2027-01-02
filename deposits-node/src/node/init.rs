@@ -339,6 +339,8 @@ impl Node {
             vault_duties_running: std::sync::atomic::AtomicBool::new(false),
             vault_watch: Mutex::new(Default::default()),
             tip_watch_running: std::sync::atomic::AtomicBool::new(false),
+            vaults_taken: Mutex::new(super::vault_taken::VaultsTaken::load(&config.data_dir)),
+            vaults_taken_running: std::sync::atomic::AtomicBool::new(false),
             answer_by: Mutex::new(None),
             resync_last_broadcast: Mutex::new(HashMap::new()),
             active_ledger_tasks: Mutex::new(HashMap::new()),

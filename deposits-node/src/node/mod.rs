@@ -627,6 +627,10 @@ pub struct Node {
     pub(crate) vault_watch: Mutex<vault_watch::Watched>,
     /// A read of the chain's tip for the watch is in flight.
     pub(crate) tip_watch_running: std::sync::atomic::AtomicBool,
+    /// Ledgers whose vault was spent by a transaction no record authorises (`vault_taken`).
+    pub(crate) vaults_taken: Mutex<vault_taken::VaultsTaken>,
+    /// A pass over the vaults runs.
+    pub(crate) vaults_taken_running: std::sync::atomic::AtomicBool,
     /// Until when the signers of each challenged spend may answer (`own_window`).
     pub(crate) answer_by: Mutex<own_window::AnswerBy>,
 
@@ -1029,6 +1033,9 @@ pub(crate) mod vault_recorder;
 pub(crate) mod vault_rotation;
 #[cfg(test)]
 mod vault_recorder_tests;
+mod vault_taken;
+#[cfg(test)]
+mod vault_taken_tests;
 mod vault_watch;
 #[cfg(test)]
 mod vault_rotation_tests;

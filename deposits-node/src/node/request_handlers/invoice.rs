@@ -1253,6 +1253,9 @@ impl Node {
             &request.ledger_id[..16.min(request.ledger_id.len())]
         );
 
+        if let Some(why) = self.vault_taken_refusal(&request.ledger_id, None) {
+            return (false, None, Some(why));
+        }
         // As for an offer (DEP-23 §5): no signature for an operator we hold grounds to remove.
         if crate::node::one_vault::removal_grounds(&self.data_dir, &request.ledger_id).is_some() {
             return (

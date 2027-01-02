@@ -170,6 +170,8 @@ impl Node {
         // Start timing request processing
         let start_time = std::time::Instant::now();
 
+        let taken = self.vault_taken_request_refusal(&request.ledger_id, &request.action);
+
         // Process the request based on action
         let (success, result, error) = match request.action.as_str() {
             _ if refused.is_some() => {
@@ -177,6 +179,7 @@ impl Node {
                 tracing::warn!("Refusing a request: {}", why);
                 (false, None, Some(why))
             }
+            _ if taken.is_some() => (false, None, taken),
             "deposit_open" => self.process_deposit_open_request(&request).await,
             "make_offer" => self.process_make_offer_request(&request).await,
             "withdraw" => self.process_withdraw_request(&request).await,
@@ -257,7 +260,7 @@ impl Node {
                 } else {
                     self.process_cosign_invoice_request(&request).await
                 };
-                if !result.0 {
+                if !result.0 && !cosign_refusal_is_sent(result.2.as_deref()) {
                     tracing::info!(
                         "DROP cosign_failed: action={}, ledger={}..., error={}",
                         request.action,
@@ -1862,49 +1865,20 @@ impl Node {
             let spend: Option<bitcoin::Transaction> = hex::decode(spend_tx_hex)
                 .ok()
                 .and_then(|b| bitcoin::consensus::deserialize(&b).ok());
-            let answered = |txid: &[u8; 32],
+            let answered = |_txid: &[u8; 32],
                             anchor: &[u8; 32],
                             vault: &deposits_core::vault_spend::SpentVault,
                             _spend_height: u32|
              -> Result<bool, String> {
-                // DEP-06: a QuorumBegin answers when the ledger's operator at that update signed
-                // it. The seats are our replica's; where it does not reach the anchor, those
-                // found with the answer too, which lead to no verdict (the rebuild says so).
-                let reaches = history.iter().any(|u| u.chain_hash() == *anchor);
-                let seats: Vec<deposits_core::types::SignedLedgerUpdate> = history
-                    .iter()
-                    .chain(answer_pool.iter().filter(|_| !reaches))
-                    .filter(|u| op_is(&u.message, OPERATOR_SEAT))
-                    .cloned()
-                    .collect();
-                let found = deposits_core::vault_spend::rotation_answer(
+                self.spend_answered(
+                    spent_ledger_id,
+                    &history,
                     &answer_pool,
+                    spend.as_ref(),
                     anchor,
-                    txid,
+                    prevouts,
                     vault,
-                    &seats,
-                );
-                // DEP-06 §Spend challenge: a spend our own key signed is one we rebuilt from a
-                // final record before we signed it. It has an answer whatever our judge finds
-                // now, and we take no proof over it, against any of its signers.
-                let ours = spend.as_ref().is_some_and(|tx| {
-                    own_signature_on(&self.node_id, tx, prevouts, vault)
-                });
-                let rebuilt = match (found, &spend) {
-                    (Some(answer), Some(tx)) => {
-                        self.answer_rebuilds_spending(spent_ledger_id, answer, tx, prevouts)
-                    }
-                    _ => Ok(false),
-                };
-                if ours && !matches!(rebuilt, Ok(true)) {
-                    tracing::error!(
-                        "VAULT SPEND JUDGEMENT DISAGREES WITH OUR OWN CONDUCT: {}'s spend {} is one we signed, and our judge finds nothing that answers it ({rebuilt:?}); no proof over it is taken",
-                        &spent_ledger_id[..8.min(spent_ledger_id.len())],
-                        hex::encode(&txid[..8]),
-                    );
-                    return Ok(true);
-                }
-                rebuilt
+                )
             };
             deposits_core::vault_spend::verify_unauthorized_vault_spend(
                 &broadcast.proof,
@@ -1947,6 +1921,56 @@ impl Node {
                 .map_err(|e| format!("WinnerCollateralDeviation: {}", e))?;
         }
         Ok(())
+    }
+
+    /// DEP-06 §Spend challenge, DEP-23 §4: whether `spend` of `vault`, anchored at `anchor`, is the
+    /// move of a final record of `ledger_id`, from which we rebuild it. `history`: our replica;
+    /// `pool`: whatever may hold the record; `prevouts`: what each input spends
+    /// (`sats:script_pubkey_hex`). `Err` is no verdict.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn spend_answered(
+        &self,
+        ledger_id: &str,
+        history: &[deposits_core::types::SignedLedgerUpdate],
+        pool: &[deposits_core::types::SignedLedgerUpdate],
+        spend: Option<&bitcoin::Transaction>,
+        anchor: &[u8; 32],
+        prevouts: &[String],
+        vault: &deposits_core::vault_spend::SpentVault,
+    ) -> Result<bool, String> {
+        use bitcoin::hashes::Hash as _;
+        use deposits_core::vault_spend::{op_is, OPERATOR_SEAT};
+        let Some(tx) = spend else {
+            return Ok(false);
+        };
+        let txid = tx.compute_txid().to_byte_array();
+        // DEP-06: a QuorumBegin answers when the ledger's operator at that update signed
+        // it. The seats are our replica's; where it does not reach the anchor, those
+        // found with the answer too, which lead to no verdict (the rebuild says so).
+        let reaches = history.iter().any(|u| u.chain_hash() == *anchor);
+        let seats: Vec<deposits_core::types::SignedLedgerUpdate> = history
+            .iter()
+            .chain(pool.iter().filter(|_| !reaches))
+            .filter(|u| op_is(&u.message, OPERATOR_SEAT))
+            .cloned()
+            .collect();
+        let found = deposits_core::vault_spend::rotation_answer(pool, anchor, &txid, vault, &seats);
+        let rebuilt = match found {
+            Some(answer) => self.answer_rebuilds_spending(ledger_id, answer, tx, prevouts),
+            None => Ok(false),
+        };
+        // DEP-06 §Spend challenge: a spend our own key signed is one we rebuilt from a
+        // final record before we signed it. It has an answer whatever our judge finds
+        // now, and we take no proof over it, against any of its signers.
+        if own_signature_on(&self.node_id, tx, prevouts, vault) && !matches!(rebuilt, Ok(true)) {
+            tracing::error!(
+                "VAULT SPEND JUDGEMENT DISAGREES WITH OUR OWN CONDUCT: {}'s spend {} is one we signed, and our judge finds nothing that answers it ({rebuilt:?}); no proof over it is taken",
+                &ledger_id[..8.min(ledger_id.len())],
+                hex::encode(&txid[..8]),
+            );
+            return Ok(true);
+        }
+        rebuilt
     }
 
     /// `broadcast` verifies, and rests on somebody's silence: no verdict while a relay that may hold
@@ -3477,9 +3501,13 @@ mod recent_verified_tests {
 /// refusal is (DEP-04 §Response Format: `success: false` with an `error`; DEP-03 lets a refusing
 /// cosigner emit a diagnostic). cl's member answers every refusal; a requester that hears a
 /// member is behind stops waiting on it (cl's round settles once every signer has answered)
-/// instead of waiting out `cosign_response_seconds`.
+/// instead of waiting out `cosign_response_seconds`. So is that the vault was taken, to whatever was
+/// asked: an operator whose chain has yet to show it learns why nobody signs.
 pub(crate) fn cosign_refusal_is_sent(error: Option<&str>) -> bool {
-    error.is_some_and(|e| e.starts_with(super::request_handlers::cosign::COSIGN_STALE_PREFIX))
+    error.is_some_and(|e| {
+        e.starts_with(super::request_handlers::cosign::COSIGN_STALE_PREFIX)
+            || e.starts_with(super::vault_taken::VAULT_TAKEN)
+    })
 }
 
 /// Whether a cosign request `age_secs` old (now minus its `created_at`, so relay transit and
@@ -3504,6 +3532,7 @@ mod cosign_freshness_tests {
     #[test]
     fn a_member_behind_says_so_and_other_refusals_stay_silent() {
         assert!(cosign_refusal_is_sent(Some("Stale: have seq 6, need 7")));
+        assert!(cosign_refusal_is_sent(Some(crate::node::vault_taken::VAULT_TAKEN)));
         assert!(!cosign_refusal_is_sent(Some("Ledger 1234... deposed: x")));
         assert!(!cosign_refusal_is_sent(None));
     }

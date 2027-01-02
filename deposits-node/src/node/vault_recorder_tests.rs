@@ -39,7 +39,7 @@ pub(super) fn on(c: &Chain, by: &Keypair, seed: u8, height: u32, cosigners: &[&K
 
 /// [`with_vault`], each member having named what it would take over (§8.2): enough for this
 /// vault, so all three can be drawn.
-fn vault_of_successors(
+pub(super) fn vault_of_successors(
     net: &TestNet,
     by: &Keypair,
     name: &str,
