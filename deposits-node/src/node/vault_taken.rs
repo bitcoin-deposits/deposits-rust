@@ -164,6 +164,16 @@ enum Look {
     Spent(Spend),
 }
 
+/// The height of the block that holds `txid`; `None` where the backend knows it in none. A rung that
+/// another replaced is a transaction nobody knows, which a bitcoind with a full transaction index
+/// answers with an error of its own.
+fn block_of(chain: &dyn ChainBackend, txid: &Txid) -> Result<Option<u32>, String> {
+    match chain.get_tx_block_height(txid).map_err(|e| e.to_string()) {
+        Err(e) if e.contains("No such mempool or blockchain transaction") => Ok(None),
+        answer => answer,
+    }
+}
+
 /// Look at the vault of `records` that `seen` says we watch (else the newest on the chain).
 /// `known` is the spend we hold a verdict on: while its block stands it is not looked for again.
 fn look(
@@ -189,7 +199,7 @@ fn look(
     // The record watched, if our replica still has it and its move is on the chain; else the newest.
     let confirmed = |r: &VaultRecord| -> Result<Option<(Txid, u32)>, String> {
         for rung in &r.rungs {
-            if let Some(h) = chain.get_tx_block_height(rung).map_err(say)? {
+            if let Some(h) = block_of(chain, rung)? {
                 return Ok(Some((*rung, h)));
             }
         }
@@ -556,5 +566,48 @@ impl super::Node {
             }
         }
         Ok(pool)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::node::test_net::TestNet;
+    use bitcoin::{transaction::Version, Amount, TxIn, TxOut};
+
+    /// The vault a higher rung made is found, and its spend, where the lower one is a transaction
+    /// bitcoind answers that it has never heard of.
+    #[tokio::test]
+    async fn a_rung_nobody_knows_hides_neither_the_next_nor_an_older_vault() {
+        let net = TestNet::new(100).await;
+        let script = ScriptBuf::from_bytes([vec![0x51, 0x20], vec![7; 32]].concat());
+        let spend = |o: OutPoint| Transaction {
+            version: Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: vec![TxIn { previous_output: o, ..Default::default() }],
+            output: vec![TxOut { value: Amount::from_sat(500), script_pubkey: script.clone() }],
+        };
+        let first = net.chain.fund(script.clone(), 1_000);
+        let record = |seq, rungs| VaultRecord { seq, rungs, vout: 0, script: script.clone() };
+        let unknown = |n| Txid::from_byte_array([n; 32]);
+        let rung_1 = spend(first);
+        let records = [
+            record(1, vec![first.txid]),
+            record(2, vec![unknown(1), rung_1.compute_txid()]),
+            record(3, vec![unknown(2), unknown(3)]),
+        ];
+        net.chain.as_bitcoind.store(true, Ordering::Relaxed);
+        let at = |tip| look(&*net.chain, &records, &Seen::default(), None, tip).unwrap();
+        // neither record 3 nor 2 has a move on the chain yet
+        assert!(matches!(at(100), Look::Sound(Some(1), Some(100))));
+        net.chain.confirm(rung_1.clone());
+        assert!(matches!(at(100), Look::Sound(Some(2), Some(100))));
+        let theft = spend(OutPoint::new(rung_1.compute_txid(), 0));
+        net.chain.confirm(theft.clone());
+        net.chain.skip(SPEND_DEPTH);
+        match at(100 + SPEND_DEPTH) {
+            Look::Spent(s) => assert_eq!((s.at, s.tx, s.height), (2, theft, 100)),
+            Look::Sound(at, to) => panic!("sound: {at:?} {to:?}"),
+        }
     }
 }

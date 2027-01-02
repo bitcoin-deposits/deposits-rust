@@ -90,6 +90,8 @@ pub(crate) struct FakeChain {
     pub short: std::sync::atomic::AtomicBool,
     /// Whether it scans no block for spends, as esplora and electrum do not.
     pub no_scans: std::sync::atomic::AtomicBool,
+    /// Whether it answers for a transaction it does not know as bitcoind does: with an error.
+    pub as_bitcoind: std::sync::atomic::AtomicBool,
     /// What it names, once, as the spender of an output once that is spent: a wrong answer.
     pub wrong_spender: Mutex<Option<(OutPoint, Transaction)>>,
 }
@@ -343,7 +345,15 @@ impl ChainBackend for FakeChain {
         if self.unread.lock().unwrap().contains(txid) {
             return Err(Error::Wallet("no answer".into()));
         }
-        Ok(self.state.lock().unwrap().txs.get(txid).and_then(|t| t.1))
+        let known = self.state.lock().unwrap().txs.get(txid).map(|t| t.1);
+        if known.is_none() && self.as_bitcoind.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(Error::Wallet(
+                "bitcoind getrawtransaction returned 500 Internal Server Error: {\"result\":null,\"error\":{\"code\":-5,\
+                 \"message\":\"No such mempool or blockchain transaction. Use gettransaction for wallet transactions.\"}}"
+                    .into(),
+            ));
+        }
+        Ok(known.flatten())
     }
     fn tx_in_block(
         &self,
@@ -966,6 +976,7 @@ impl TestNet {
             lies: Default::default(),
             short: Default::default(),
             no_scans: Default::default(),
+            as_bitcoind: Default::default(),
             wrong_spender: Default::default(),
         });
         let chain_url = format!(
